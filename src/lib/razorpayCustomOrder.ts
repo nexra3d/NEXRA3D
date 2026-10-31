@@ -33,7 +33,7 @@ export async function generateRazorpayCustomOrderQr(params: {
     description,
     amount,
     deliveryType,
-    validityMinutes = 60
+    validityMinutes = 10080 // Default to 7 days (10080 minutes) to prevent premature 1-hour expiration
   } = params;
 
   const amountInPaise = Math.round(amount * 100);
@@ -223,3 +223,88 @@ export function verifyRazorpayWebhookSignature(
     return false;
   }
 }
+
+/**
+ * Checks whether a Razorpay Dynamic QR Code or associated Order has received payment.
+ * Queries QR code payments, QR entity received status, and Order payments.
+ * Works even after the 1-hour window or when QR is closed/expired.
+ */
+export async function checkRazorpayQrPayment(
+  razorpayQrId: string,
+  razorpayOrderId?: string | null
+): Promise<{ isPaid: boolean; paymentId?: string; amount?: number; method?: string }> {
+  if (!razorpayQrId || razorpayQrId.startsWith('qr_sim_')) {
+    return { isPaid: false };
+  }
+
+  const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+  const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+  if (!keyId || !keySecret || keyId === 'rzp_test_sample_key_id') {
+    return { isPaid: false };
+  }
+
+  const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+
+  try {
+    // 1. Check QR code payments list: GET /v1/payments/qr_codes/{qr_id}/payments
+    const paymentsRes = await fetch(`https://api.razorpay.com/v1/payments/qr_codes/${razorpayQrId}/payments`, {
+      headers: { Authorization: authHeader }
+    });
+    if (paymentsRes.ok) {
+      const qrPayments: any = await paymentsRes.json();
+      if (Array.isArray(qrPayments?.items) && qrPayments.items.length > 0) {
+        const captured = qrPayments.items.find((p: any) => p.status === 'captured' || p.status === 'authorized');
+        if (captured) {
+          return {
+            isPaid: true,
+            paymentId: captured.id,
+            amount: captured.amount ? captured.amount / 100 : undefined,
+            method: captured.method
+          };
+        }
+      }
+    }
+
+    // 2. Check QR code entity itself: GET /v1/payments/qr_codes/{qr_id}
+    const qrEntityRes = await fetch(`https://api.razorpay.com/v1/payments/qr_codes/${razorpayQrId}`, {
+      headers: { Authorization: authHeader }
+    });
+    if (qrEntityRes.ok) {
+      const qrEntity: any = await qrEntityRes.json();
+      const countReceived = Number(qrEntity?.payments_count_received || 0);
+      const amountReceived = Number(qrEntity?.payments_amount_received || 0);
+      if (countReceived > 0 || amountReceived > 0) {
+        return {
+          isPaid: true,
+          amount: amountReceived > 0 ? amountReceived / 100 : undefined
+        };
+      }
+    }
+
+    // 3. Check Order payments list if associated Razorpay Order ID exists: GET /v1/orders/{order_id}/payments
+    if (razorpayOrderId && !razorpayOrderId.startsWith('order_sim_')) {
+      const orderPaymentsRes = await fetch(`https://api.razorpay.com/v1/orders/${razorpayOrderId}/payments`, {
+        headers: { Authorization: authHeader }
+      });
+      if (orderPaymentsRes.ok) {
+        const orderPayments: any = await orderPaymentsRes.json();
+        if (Array.isArray(orderPayments?.items) && orderPayments.items.length > 0) {
+          const captured = orderPayments.items.find((p: any) => p.status === 'captured' || p.status === 'authorized');
+          if (captured) {
+            return {
+              isPaid: true,
+              paymentId: captured.id,
+              amount: captured.amount ? captured.amount / 100 : undefined,
+              method: captured.method
+            };
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`[Razorpay QR] Error checking payment for QR ${razorpayQrId}:`, err);
+  }
+
+  return { isPaid: false };
+}
+

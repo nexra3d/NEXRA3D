@@ -78,6 +78,17 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
   const [createIsPublic, setCreateIsPublic] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [validityMinutes, setValidityMinutes] = useState<number>(10080); // Default 7 days (10080 minutes)
+
+  // Stored Customer Profiles for Auto-Fill & Instant Re-generation
+  const [savedCustomers, setSavedCustomers] = useState<{
+    customerName: string;
+    phone: string;
+    email?: string;
+    deliveryType?: CustomOrderDeliveryType;
+    lastUsed?: number;
+  }[]>([]);
+  const [selectedSavedCustomer, setSelectedSavedCustomer] = useState<string>('');
 
   // Edit & Showcase Modal State
   const [showcaseModalOrder, setShowcaseModalOrder] = useState<CustomOrder | null>(null);
@@ -269,6 +280,124 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
     };
   }, [activeQrOrder, showcaseModalOrder, isSavingShowcase]);
 
+  // Sync and persist customer details from localStorage and custom orders
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem('nexra_admin_saved_custom_customers');
+      let parsed = stored ? JSON.parse(stored) : [];
+      if (!Array.isArray(parsed)) parsed = [];
+
+      // Extract unique customers from existing customOrders
+      const fromOrders: typeof savedCustomers = [];
+      const seenPhones = new Set<string>();
+
+      for (const ord of customOrders) {
+        const cleanP = String(ord.phone || '').trim().replace(/\D/g, '');
+        if (cleanP.length === 10 && !seenPhones.has(cleanP)) {
+          seenPhones.add(cleanP);
+          fromOrders.push({
+            customerName: ord.customerName,
+            phone: cleanP,
+            email: ord.email || undefined,
+            deliveryType: ord.deliveryType || 'STORE_PICKUP'
+          });
+        }
+      }
+
+      // Merge: priority to parsed, then fromOrders
+      const mergedMap = new Map<string, typeof savedCustomers[0]>();
+      for (const c of fromOrders) mergedMap.set(c.phone, c);
+      for (const c of parsed) mergedMap.set(c.phone, c);
+
+      const mergedList = Array.from(mergedMap.values()).sort((a, b) =>
+        (b.lastUsed || 0) - (a.lastUsed || 0)
+      );
+
+      setSavedCustomers(mergedList);
+    } catch (e) {
+      console.warn('Could not load saved customers:', e);
+    }
+  }, [customOrders]);
+
+  // Background auto-refresh every 20 seconds when on ORDERS tab to ensure status updates automatically
+  useEffect(() => {
+    if (activeTab !== 'ORDERS') return;
+    const interval = setInterval(() => {
+      if (!isSubmitting && !isSavingShowcase && !showcaseModalOrder) {
+        fetchCustomOrders();
+      }
+    }, 20000);
+    return () => clearInterval(interval);
+  }, [activeTab, isSubmitting, isSavingShowcase, showcaseModalOrder]);
+
+  // Save/Update customer details in local storage
+  const saveCustomerDetails = (customer: {
+    customerName: string;
+    phone: string;
+    email?: string;
+    deliveryType?: CustomOrderDeliveryType;
+  }) => {
+    try {
+      const cleanP = customer.phone.replace(/\D/g, '').slice(0, 10);
+      if (cleanP.length !== 10) return;
+
+      const newEntry = {
+        customerName: customer.customerName.trim(),
+        phone: cleanP,
+        email: customer.email?.trim() || undefined,
+        deliveryType: customer.deliveryType || 'STORE_PICKUP',
+        lastUsed: Date.now()
+      };
+
+      setSavedCustomers((prev) => {
+        const updated = [newEntry, ...prev.filter((c) => c.phone !== cleanP)];
+        try {
+          localStorage.setItem('nexra_admin_saved_custom_customers', JSON.stringify(updated.slice(0, 100)));
+        } catch {}
+        return updated;
+      });
+    } catch {}
+  };
+
+  // Select customer from stored list to auto-fill details
+  const handleSelectSavedCustomer = (phoneOrName: string) => {
+    setSelectedSavedCustomer(phoneOrName);
+    if (!phoneOrName) return;
+
+    const matched = savedCustomers.find(
+      (c) => c.phone === phoneOrName || c.customerName.toLowerCase() === phoneOrName.toLowerCase()
+    );
+    if (matched) {
+      setCustomerName(matched.customerName);
+      setPhone(matched.phone);
+      if (matched.email) setEmail(matched.email);
+      if (matched.deliveryType) setDeliveryType(matched.deliveryType);
+      setFormError(null);
+      setActionFeedback(`Auto-filled customer details for ${matched.customerName}!`);
+      setTimeout(() => setActionFeedback(null), 3000);
+    }
+  };
+
+  // Option at already generated QR to generate a new QR with auto-filled customer details
+  const handleGenerateNewQrForCustomer = (order: CustomOrder) => {
+    const cleanP = String(order.phone || '').replace(/\D/g, '').slice(0, 10);
+    setCustomerName(order.customerName || '');
+    setPhone(cleanP);
+    setEmail(order.email || '');
+    setDeliveryType(order.deliveryType || 'STORE_PICKUP');
+    setDescription(order.description || '');
+    setAmount('');
+    setNotes(order.notes || '');
+    setCreateCustomOrderName(order.customOrderName || '');
+    setValidityMinutes(10080); // 7 days
+    setActiveQrOrder(null);
+    setShowCreateModal(true);
+    setFormError(null);
+    setSelectedSavedCustomer(cleanP);
+    setActionFeedback(`Customer details auto-filled from Order ${order.id}! Enter new amount and generate QR.`);
+    setTimeout(() => setActionFeedback(null), 5000);
+  };
+
   // Handle Form Submission: Create Order & Generate Razorpay QR
   const handleCreateCustomOrder = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -309,7 +438,8 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
           notes: notes.trim() || undefined,
           customOrderName: createCustomOrderName.trim() || undefined,
           imageUrl: createImageUrl.trim() || undefined,
-          isPublic: createIsPublic
+          isPublic: createIsPublic,
+          validityMinutes: validityMinutes || 10080
         })
       });
 
@@ -320,6 +450,14 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
       }
 
       if (data.customOrder) {
+        // Save customer details in storage for future instant auto-fill
+        saveCustomerDetails({
+          customerName: customerName.trim(),
+          phone: cleanPhone,
+          email: email.trim() || undefined,
+          deliveryType
+        });
+
         // Prepend to orders list
         setCustomOrders((prev) => [data.customOrder, ...prev]);
 
@@ -334,6 +472,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
         setCreateCustomOrderName('');
         setCreateImageUrl('');
         setCreateIsPublic(false);
+        setSelectedSavedCustomer('');
         setShowCreateModal(false);
 
         // Open QR Presentation card
@@ -1140,20 +1279,31 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                             <span>View QR</span>
                           </button>
 
-                          {/* Verify / Check Status button if Awaiting */}
-                          {isAwaiting && (
+                          {/* Generate New QR for this customer with auto-filled details */}
+                          <button
+                            onClick={() => handleGenerateNewQrForCustomer(order)}
+                            className="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg transition-colors cursor-pointer flex items-center gap-1 text-[11px] font-semibold"
+                            title={`Generate a new QR for ${order.customerName} with details auto-filled`}
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>New QR</span>
+                          </button>
+
+                          {/* Verify / Check Status button if Awaiting or Expired (allowed even after 1 hr) */}
+                          {(isAwaiting || isExpired) && (
                             <button
                               onClick={() => handleVerifyStatus(order.id)}
                               disabled={isVerifying}
-                              className="p-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 rounded-lg transition-colors cursor-pointer"
-                              title="Check payment status with Razorpay"
+                              className="p-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 rounded-lg transition-colors cursor-pointer flex items-center gap-1 text-[11px] font-semibold"
+                              title="Check payment status with Razorpay (works even after expiry)"
                             >
                               <RefreshCw className={`w-3.5 h-3.5 ${isVerifying ? 'animate-spin' : ''}`} />
+                              <span className="hidden sm:inline">Verify</span>
                             </button>
                           )}
 
                           {/* Mark as Paid manual override for cash or in-store */}
-                          {isAwaiting && (
+                          {(isAwaiting || isExpired) && (
                             <button
                               onClick={() => handleMarkAsPaid(order.id)}
                               className="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg transition-colors cursor-pointer text-[10px] font-bold"
@@ -1468,6 +1618,44 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 </div>
               )}
 
+              {/* Stored Customer Auto-fill / Returning Customer Picker */}
+              {savedCustomers.length > 0 && (
+                <div className="bg-indigo-50/80 border border-indigo-200 rounded-xl p-3 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-950">
+                      <User className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>Select Stored Customer ({savedCustomers.length} saved)</span>
+                    </div>
+                    {customerName && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomerName('');
+                          setPhone('');
+                          setEmail('');
+                          setSelectedSavedCustomer('');
+                        }}
+                        className="text-[11px] text-slate-500 hover:text-slate-800 underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <select
+                    value={selectedSavedCustomer}
+                    onChange={(e) => handleSelectSavedCustomer(e.target.value)}
+                    className="w-full bg-white border border-indigo-300 rounded-lg p-2 text-slate-900 text-xs focus:outline-none focus:border-indigo-600 cursor-pointer font-medium"
+                  >
+                    <option value="">-- Choose a returning customer to auto-fill --</option>
+                    {savedCustomers.map((cust, idx) => (
+                      <option key={`${cust.phone}-${idx}`} value={cust.phone}>
+                        {cust.customerName} (+91 {cust.phone}){cust.email ? ` • ${cust.email}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {/* Customer Name */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1495,7 +1683,19 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                       type="tel"
                       placeholder="9876543210"
                       value={phone}
-                      onChange={(e) => setPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                      onChange={(e) => {
+                        const clean = e.target.value.replace(/\D/g, '').slice(0, 10);
+                        setPhone(clean);
+                        // Auto-fill if phone matches a stored customer exactly
+                        if (clean.length === 10) {
+                          const matched = savedCustomers.find((c) => c.phone === clean);
+                          if (matched && !customerName) {
+                            setCustomerName(matched.customerName);
+                            if (matched.email && !email) setEmail(matched.email);
+                            if (matched.deliveryType) setDeliveryType(matched.deliveryType);
+                          }
+                        }
+                      }}
                       className="w-full bg-slate-50 border border-slate-300 rounded-xl pl-11 pr-3 py-2.5 text-slate-900 placeholder-slate-400 text-xs font-mono focus:outline-none focus:border-indigo-500"
                       required
                     />
@@ -1537,6 +1737,26 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 </div>
                 <span className="text-[10px] text-slate-500 mt-1 block">
                   Amount in INR (min ₹1.00). Settles directly into your linked Razorpay bank account.
+                </span>
+              </div>
+
+              {/* QR Code Validity Duration */}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  QR Code Validity <span className="text-slate-400">(Auto-close timer)</span>
+                </label>
+                <select
+                  value={validityMinutes}
+                  onChange={(e) => setValidityMinutes(Number(e.target.value))}
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-slate-900 text-xs focus:outline-none focus:border-indigo-500 font-medium cursor-pointer"
+                >
+                  <option value={10080}>7 Days (Recommended — plenty of time for customer to pay)</option>
+                  <option value={43200}>30 Days (Extended)</option>
+                  <option value={4320}>3 Days (72 Hours)</option>
+                  <option value={1440}>1 Day (24 Hours)</option>
+                </select>
+                <span className="text-[10px] text-slate-500 mt-1 block">
+                  Prevents premature 1-hour expiration so customers can comfortably complete payments.
                 </span>
               </div>
 
@@ -1750,7 +1970,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 ) : activeQrOrder.paymentStatus === 'EXPIRED' || (activeQrOrder.paymentStatus === 'AWAITING_PAYMENT' && activeQrOrder.expiresAt && new Date(activeQrOrder.expiresAt).getTime() <= Date.now()) ? (
                   <div className="inline-flex items-center gap-1.5 bg-rose-50 text-rose-700 border border-rose-200 px-3 py-1 rounded-full text-xs font-semibold">
                     <Clock className="w-4 h-4 text-rose-600" />
-                    <span>QR Code Expired (1-Hour Limit)</span>
+                    <span>QR Code Expired</span>
                   </div>
                 ) : activeQrOrder.paymentStatus === 'CANCELLED' ? (
                   <div className="inline-flex items-center gap-1.5 bg-slate-100 text-slate-600 border border-slate-200 px-3 py-1 rounded-full text-xs font-semibold">
@@ -1763,7 +1983,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                     <span>Awaiting UPI Payment Scan</span>
                     {activeQrOrder.expiresAt && (
                       <span className="text-[11px] font-normal text-amber-600 ml-1 font-mono">
-                        (Expires {new Date(activeQrOrder.expiresAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })})
+                        (Valid till {new Date(activeQrOrder.expiresAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })})
                       </span>
                     )}
                   </div>
@@ -1849,47 +2069,62 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 )}
+
+                {/* Option to generate a new QR for this customer */}
+                <button
+                  type="button"
+                  onClick={() => handleGenerateNewQrForCustomer(activeQrOrder)}
+                  className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer text-xs shadow-xs"
+                  title={`Generate a new QR for ${activeQrOrder.customerName} with details auto-filled`}
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Generate New QR for {activeQrOrder.customerName}</span>
+                </button>
               </div>
 
               {/* Live Status Checks & Footer Buttons */}
-              <div className="pt-2 border-t border-slate-200 flex items-center justify-between">
-                {activeQrOrder.paymentStatus === 'AWAITING_PAYMENT' &&
-                 !(activeQrOrder.expiresAt && new Date(activeQrOrder.expiresAt).getTime() <= Date.now()) ? (
-                  <>
-                    <button
-                      onClick={() => handleVerifyStatus(activeQrOrder.id)}
-                      disabled={isVerifying}
-                      className="text-xs text-amber-600 hover:text-amber-700 flex items-center gap-1.5 font-semibold cursor-pointer"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${isVerifying ? 'animate-spin' : ''}`} />
-                      <span>{isVerifying ? 'Checking...' : 'Check Payment Status'}</span>
-                    </button>
-
-                    <button
-                      onClick={() => handleMarkAsPaid(activeQrOrder.id)}
-                      className="text-[11px] text-emerald-600 hover:underline font-semibold cursor-pointer"
-                    >
-                      Mark as Paid (Cash/Direct)
-                    </button>
-                  </>
-                ) : activeQrOrder.paymentStatus === 'PAID' ? (
-                  <span className="text-[11px] text-slate-500">
+              <div className="pt-2 border-t border-slate-200 space-y-2">
+                {activeQrOrder.paymentStatus === 'PAID' ? (
+                  <span className="text-[11px] text-slate-500 block">
                     Settlement recorded on {new Date(activeQrOrder.paidAt || Date.now()).toLocaleDateString('en-IN')}
                   </span>
                 ) : (
-                  <div className="w-full flex items-center justify-between">
-                    <span className="text-[11px] text-slate-500">
-                      {activeQrOrder.paymentStatus === 'CANCELLED' ? 'Order cancelled' : 'Payment window expired (60 mins)'}
-                    </span>
-                    <button
-                      onClick={() => handleDeleteOrder(activeQrOrder.id)}
-                      disabled={isDeletingId === activeQrOrder.id}
-                      className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-lg text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                    >
-                      <Trash2 className={`w-3 h-3 ${isDeletingId === activeQrOrder.id ? 'animate-spin' : ''}`} />
-                      <span>Delete Order</span>
-                    </button>
-                  </div>
+                  <>
+                    <div className="flex items-center justify-between">
+                      <button
+                        onClick={() => handleVerifyStatus(activeQrOrder.id)}
+                        disabled={isVerifying}
+                        className="text-xs text-amber-600 hover:text-amber-700 flex items-center gap-1.5 font-semibold cursor-pointer"
+                        title="Check payment status directly with Razorpay (works even after expiry)"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isVerifying ? 'animate-spin' : ''}`} />
+                        <span>{isVerifying ? 'Checking Razorpay...' : 'Check Payment Status'}</span>
+                      </button>
+
+                      <button
+                        onClick={() => handleMarkAsPaid(activeQrOrder.id)}
+                        className="text-[11px] text-emerald-600 hover:underline font-semibold cursor-pointer"
+                      >
+                        Mark as Paid (Cash/Direct)
+                      </button>
+                    </div>
+
+                    {(activeQrOrder.paymentStatus === 'EXPIRED' || activeQrOrder.paymentStatus === 'CANCELLED') && (
+                      <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-[11px] text-slate-500">
+                        <span>
+                          {activeQrOrder.paymentStatus === 'CANCELLED' ? 'Order cancelled' : 'QR expired (check status above or generate new QR)'}
+                        </span>
+                        <button
+                          onClick={() => handleDeleteOrder(activeQrOrder.id)}
+                          disabled={isDeletingId === activeQrOrder.id}
+                          className="px-2 py-0.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded text-[10px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                        >
+                          <Trash2 className={`w-3 h-3 ${isDeletingId === activeQrOrder.id ? 'animate-spin' : ''}`} />
+                          <span>Delete Order</span>
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>

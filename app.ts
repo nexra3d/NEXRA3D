@@ -46,7 +46,7 @@ import {
 } from './src/lib/validation.js';
 import * as delhiveryService from './src/lib/shipping/delhivery.js';
 import * as nimbuspostService from './src/lib/shipping/nimbuspost.js';
-import { generateRazorpayCustomOrderQr, deactivateRazorpayQrCode, verifyRazorpayWebhookSignature } from './src/lib/razorpayCustomOrder.js';
+import { generateRazorpayCustomOrderQr, deactivateRazorpayQrCode, verifyRazorpayWebhookSignature, checkRazorpayQrPayment } from './src/lib/razorpayCustomOrder.js';
 import {
   parseOffsetPagination,
   parseCursorPagination,
@@ -6713,15 +6713,47 @@ app.post(['/api/payments/razorpay/webhook', '/api/webhooks/razorpay'], async (re
               paidAt: new Date()
             }
           });
+          console.log(`[Razorpay Webhook] Custom order ${customOrder.id} marked as PAID via ${event}`);
+        }
+      }
+
+      // Also check if payment was made for a custom order via QR code or notes
+      const paymentQrId = paymentEntity?.qr_code_id || payload?.qr_code?.entity?.id;
+      const notesCustomOrderId = paymentEntity?.notes?.custom_order_id || payload?.qr_code?.entity?.notes?.custom_order_id;
+      if (paymentQrId || notesCustomOrderId) {
+        const qrCustomOrder = await prisma.customOrder.findFirst({
+          where: {
+            OR: [
+              ...(paymentQrId ? [{ razorpayQrId: paymentQrId }] : []),
+              ...(notesCustomOrderId ? [{ id: notesCustomOrderId }] : [])
+            ]
+          }
+        });
+        if (qrCustomOrder && qrCustomOrder.paymentStatus !== 'PAID') {
+          await prisma.customOrder.update({
+            where: { id: qrCustomOrder.id },
+            data: {
+              paymentStatus: 'PAID',
+              paidAt: new Date()
+            }
+          });
+          console.log(`[Razorpay Webhook] Custom order ${qrCustomOrder.id} marked as PAID via QR payment ${event}`);
         }
       }
     } else if (event === 'qr_code.credited') {
       const qrEntity = payload?.qr_code?.entity;
-      const qrId = qrEntity?.id;
+      const paymentEntity = payload?.payment?.entity;
+      const qrId = qrEntity?.id || paymentEntity?.qr_code_id;
+      const customOrderId = qrEntity?.notes?.custom_order_id || paymentEntity?.notes?.custom_order_id;
 
-      if (qrId) {
+      if (qrId || customOrderId) {
         const customOrder = await prisma.customOrder.findFirst({
-          where: { razorpayQrId: qrId }
+          where: {
+            OR: [
+              ...(qrId ? [{ razorpayQrId: qrId }] : []),
+              ...(customOrderId ? [{ id: customOrderId }] : [])
+            ]
+          }
         });
         if (customOrder && customOrder.paymentStatus !== 'PAID') {
           await prisma.customOrder.update({
@@ -6731,6 +6763,7 @@ app.post(['/api/payments/razorpay/webhook', '/api/webhooks/razorpay'], async (re
               paidAt: new Date()
             }
           });
+          console.log(`[Razorpay Webhook] Custom order ${customOrder.id} marked as PAID via qr_code.credited`);
         }
       }
     }
@@ -7563,7 +7596,46 @@ app.get('/api/banners', async (req: Request, res: Response) => {
   }
 });
 
-// Auto-expire custom orders past validity
+// Auto-reconcile custom orders with Razorpay to automatically update payment status when customer pays
+export async function autoReconcilePendingCustomOrders(): Promise<void> {
+  try {
+    const awaitingOrders = await (prisma as any).customOrder.findMany({
+      where: {
+        paymentStatus: { in: ['AWAITING_PAYMENT', 'EXPIRED'] },
+        razorpayQrId: { not: null }
+      },
+      take: 20,
+      orderBy: { createdAt: 'desc' }
+    });
+
+    if (!awaitingOrders || awaitingOrders.length === 0) return;
+
+    for (const ord of awaitingOrders) {
+      if (ord.razorpayQrId && !ord.razorpayQrId.startsWith('qr_sim_')) {
+        try {
+          const check = await checkRazorpayQrPayment(ord.razorpayQrId, ord.razorpayOrderId);
+          if (check.isPaid) {
+            await (prisma as any).customOrder.update({
+              where: { id: ord.id },
+              data: {
+                paymentStatus: 'PAID',
+                paidAt: ord.paidAt || new Date().toISOString(),
+                updatedAt: new Date().toISOString()
+              }
+            });
+            console.log(`[Auto-Reconcile] Custom order ${ord.id} automatically updated to PAID from Razorpay!`);
+          }
+        } catch (checkErr) {
+          // ignore transient check error
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Auto-reconcile custom orders check warning:', err);
+  }
+}
+
+// Auto-expire custom orders past validity (only if genuinely unpaid after verifying with Razorpay)
 export async function autoExpirePendingCustomOrders(): Promise<void> {
   try {
     const awaitingOrders = await (prisma as any).customOrder.findMany({
@@ -7578,19 +7650,35 @@ export async function autoExpirePendingCustomOrders(): Promise<void> {
     if (expiredOrders.length === 0) return;
 
     for (const ord of expiredOrders) {
-      if (ord.razorpayQrId) {
-        deactivateRazorpayQrCode(ord.razorpayQrId).catch(() => {});
+      // First verify with Razorpay to make sure customer didn't already pay
+      if (ord.razorpayQrId && !ord.razorpayQrId.startsWith('qr_sim_')) {
+        try {
+          const check = await checkRazorpayQrPayment(ord.razorpayQrId, ord.razorpayOrderId);
+          if (check.isPaid) {
+            await (prisma as any).customOrder.update({
+              where: { id: ord.id },
+              data: {
+                paymentStatus: 'PAID',
+                paidAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString()
+              }
+            });
+            console.log(`[Auto-Expire] Custom order ${ord.id} was paid before expiring; marked as PAID!`);
+            continue;
+          }
+        } catch {
+          // continue with expire if check fails
+        }
       }
-    }
 
-    const expiredIds = expiredOrders.map((ord: any) => ord.id);
-    await (prisma as any).customOrder.updateMany({
-      where: { id: { in: expiredIds } },
-      data: {
-        paymentStatus: 'EXPIRED',
-        updatedAt: new Date().toISOString()
-      }
-    });
+      await (prisma as any).customOrder.update({
+        where: { id: ord.id },
+        data: {
+          paymentStatus: 'EXPIRED',
+          updatedAt: new Date().toISOString()
+        }
+      });
+    }
   } catch (err) {
     console.warn('Auto-expire custom orders check warning:', err);
   }
@@ -8377,6 +8465,8 @@ app.get('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request,
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
+    // Automatically reconcile payments from Razorpay before any expiration checks
+    await autoReconcilePendingCustomOrders();
     await autoExpirePendingCustomOrders();
 
     const { limit, cursor, decoded: decodedCursor, page } = parseCursorPagination(req.query, 20);
@@ -8550,7 +8640,7 @@ app.get('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: Requ
 // 3. Create custom order and generate Razorpay QR (Admin)
 app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
-    const { customerName, phone, email, description, amount, deliveryType, notes, customOrderName, imageUrl, isPublic } = req.body;
+    const { customerName, phone, email, description, amount, deliveryType, notes, customOrderName, imageUrl, isPublic, validityMinutes } = req.body;
 
     if (!customerName || typeof customerName !== 'string' || customerName.trim().length < 2) {
       return res.status(400).json({ error: 'Customer Name is required (min 2 characters).' });
@@ -8568,7 +8658,11 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
 
     const orderDbId = await generateNextCustomOrderNumber();
 
-    // Generate Dynamic Razorpay QR Code & UPI payment link (valid for 1 hour / 60 minutes)
+    // Default validity to 7 days (10080 minutes) if not provided, or custom provided validity (min 15 mins)
+    const parsedValidity = Number(validityMinutes);
+    const chosenValidityMinutes = (!isNaN(parsedValidity) && parsedValidity >= 15) ? parsedValidity : (7 * 24 * 60);
+
+    // Generate Dynamic Razorpay QR Code & UPI payment link
     const qrResult = await generateRazorpayCustomOrderQr({
       orderDbId,
       customerName: customerName.trim(),
@@ -8577,7 +8671,7 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
       description: description ? String(description).trim() : null,
       amount: numAmount,
       deliveryType: deliveryType === 'HOME_DELIVERY' ? 'HOME_DELIVERY' : 'STORE_PICKUP',
-      validityMinutes: 60
+      validityMinutes: chosenValidityMinutes
     });
 
     const customOrder = await (prisma as any).customOrder.create({
@@ -8605,11 +8699,14 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
       }
     });
 
+    const validityDays = Math.round(chosenValidityMinutes / (24 * 60));
+    const validityText = validityDays >= 1 ? `${validityDays}d validity` : `${chosenValidityMinutes}m validity`;
+
     return res.status(201).json({
       customOrder,
       message: qrResult.isSimulated
-        ? 'Custom order created with dynamic QR (Simulated UPI mode, 1h validity).'
-        : 'Custom order created and Razorpay QR activated (1h validity).'
+        ? `Custom order created with dynamic QR (Simulated UPI mode, ${validityText}).`
+        : `Custom order created and Razorpay QR activated (${validityText}).`
     });
   } catch (err: any) {
     console.error('Error creating custom order:', err);
@@ -8618,6 +8715,7 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
 });
 
 // 4. Verify status of custom order with Razorpay (Admin)
+// Supports verification even after expiry or past 1 hour
 app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -8630,26 +8728,14 @@ app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, a
       return res.json({ customOrder: order, message: 'Custom order is already marked as Paid.' });
     }
 
-    // If live Razorpay keys are configured, check QR status from Razorpay API
-    const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
-    const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
     let isPaid = false;
+    let paymentDetails: any = null;
 
-    if (keyId && keySecret && keyId !== 'rzp_test_sample_key_id' && order.razorpayQrId && !order.razorpayQrId.startsWith('qr_sim_')) {
-      try {
-        const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
-        const checkRes = await fetch(`https://api.razorpay.com/v1/payments/qr_codes/${order.razorpayQrId}/payments`, {
-          headers: { Authorization: authHeader }
-        });
-        if (checkRes.ok) {
-          const qrPayments: any = await checkRes.json();
-          if (qrPayments.items && qrPayments.items.length > 0) {
-            const captured = qrPayments.items.find((p: any) => p.status === 'captured');
-            if (captured) isPaid = true;
-          }
-        }
-      } catch (checkErr) {
-        console.warn('Could not query Razorpay QR payments:', checkErr);
+    if (order.razorpayQrId && !order.razorpayQrId.startsWith('qr_sim_')) {
+      const check = await checkRazorpayQrPayment(order.razorpayQrId, order.razorpayOrderId);
+      if (check.isPaid) {
+        isPaid = true;
+        paymentDetails = check;
       }
     }
 
@@ -8658,16 +8744,23 @@ app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, a
         where: { id },
         data: {
           paymentStatus: 'PAID',
-          paidAt: new Date().toISOString(),
+          paidAt: order.paidAt || new Date().toISOString(),
           updatedAt: new Date().toISOString()
         }
       });
-      return res.json({ customOrder: updated, message: 'Payment confirmed & verified via Razorpay! ✅' });
+      return res.json({
+        customOrder: updated,
+        message: paymentDetails?.paymentId
+          ? `Payment confirmed & verified via Razorpay! (Ref: ${paymentDetails.paymentId}) ✅`
+          : 'Payment confirmed & verified via Razorpay! ✅'
+      });
     }
 
     return res.json({
       customOrder: order,
-      message: 'Payment has not been credited yet. Status remains Awaiting Payment.'
+      message: order.paymentStatus === 'EXPIRED'
+        ? 'Payment has not been detected on Razorpay for this QR code.'
+        : 'Payment has not been credited yet. Status remains Awaiting Payment.'
     });
   } catch (err: any) {
     console.error('Error verifying custom order status:', err);
