@@ -1070,17 +1070,17 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
       {/* Custom Orders Table / Cards */}
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
+          <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="bg-slate-50 text-slate-600 border-b border-slate-200 font-bold uppercase tracking-wider text-[10px]">
-                <th className="p-3.5">Order ID & Date</th>
-                <th className="p-3.5">Customer Details</th>
-                <th className="p-3.5">Description</th>
-                <th className="p-3.5">Amount</th>
-                <th className="p-3.5">Delivery</th>
-                <th className="p-3.5">Payment Status</th>
-                <th className="p-3.5">Public Showcase</th>
-                <th className="p-3.5 text-right">Actions</th>
+                <th className="py-2.5 px-2.5 whitespace-nowrap">Order ID & Date</th>
+                <th className="py-2.5 px-2.5">Customer</th>
+                <th className="py-2.5 px-2">Description</th>
+                <th className="py-2.5 px-2 whitespace-nowrap">Amount</th>
+                <th className="py-2.5 px-2">Delivery</th>
+                <th className="py-2.5 px-2">Status</th>
+                <th className="py-2.5 px-2">Showcase</th>
+                <th className="py-2.5 px-2.5 text-right whitespace-nowrap">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
@@ -1106,187 +1106,173 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   const canBeDeleted = isCancelled || isExpired;
 
                   return (
-                    <tr key={order.id} className="hover:bg-slate-50 transition-colors">
+                    <tr key={order.id} className="hover:bg-slate-50/80 transition-colors">
                       {/* ID & Date */}
-                      <td className="p-3.5">
+                      <td className="py-2.5 px-2.5 whitespace-nowrap">
                         <div className="font-mono font-bold text-amber-600 text-xs">
                           {order.id}
                         </div>
                         <div className="text-[10px] text-slate-500 flex items-center gap-1 mt-0.5">
-                          <Clock className="w-3 h-3 text-slate-400" />
+                          <Clock className="w-2.5 h-2.5 text-slate-400 shrink-0" />
                           <span>{new Date(order.createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>
                         </div>
                       </td>
 
                       {/* Customer */}
-                      <td className="p-3.5">
-                        <div className="font-bold text-slate-900">{order.customerName}</div>
-                        <div className="text-[10px] text-slate-600 flex items-center gap-1.5 mt-0.5">
-                          <Phone className="w-3 h-3 text-indigo-600" />
+                      <td className="py-2.5 px-2.5">
+                        <div className="font-bold text-xs text-slate-900 truncate max-w-[125px]" title={order.customerName}>
+                          {order.customerName}
+                        </div>
+                        <div className="text-[10px] text-slate-600 flex items-center gap-1 mt-0.5">
+                          <Phone className="w-2.5 h-2.5 text-indigo-600 shrink-0" />
                           <span className="font-mono">{order.phone}</span>
                         </div>
                         {order.email && (
-                          <div className="text-[10px] text-slate-500 flex items-center gap-1.5">
-                            <Mail className="w-3 h-3 text-slate-400" />
-                            <span>{order.email}</span>
+                          <div className="text-[9px] text-slate-400 truncate max-w-[125px]" title={order.email}>
+                            {order.email}
                           </div>
                         )}
                       </td>
 
                       {/* Description */}
-                      <td className="p-3.5 max-w-xs">
-                        <p className="text-slate-700 line-clamp-2" title={order.description || 'Custom 3D Printing'}>
-                          {order.description || 'Custom 3D Printing / Prototype Order'}
-                        </p>
+                      <td className="py-2.5 px-2">
+                        <div className="text-xs text-slate-700 truncate max-w-[135px]" title={order.description || order.customOrderName || 'Custom 3D Printing'}>
+                          {order.description || order.customOrderName || 'Custom 3D Printing'}
+                        </div>
                         {order.notes && (
-                          <span className="text-[10px] text-slate-500 italic block mt-0.5">
+                          <span className="text-[9px] text-slate-400 truncate max-w-[135px] block mt-0.5" title={`Note: ${order.notes}`}>
                             Note: {order.notes}
                           </span>
                         )}
                       </td>
 
                       {/* Amount */}
-                      <td className="p-3.5">
-                        <span className="text-sm font-extrabold text-slate-900">
+                      <td className="py-2.5 px-2 whitespace-nowrap">
+                        <span className="text-xs font-black text-slate-900">
                           ₹{Number(order.amount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                         </span>
                       </td>
 
                       {/* Delivery */}
-                      <td className="p-3.5">
+                      <td className="py-2.5 px-2 whitespace-nowrap">
                         {order.deliveryType === 'STORE_PICKUP' ? (
-                          <span className="inline-flex items-center gap-1 bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded-md text-[10px] font-bold">
-                            <Building className="w-3 h-3" />
-                            <span>Store Pickup</span>
+                          <span className="inline-flex items-center gap-1 bg-indigo-50 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded text-[10px] font-semibold">
+                            <Building className="w-2.5 h-2.5 shrink-0" />
+                            <span>Pickup</span>
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 border border-slate-200 px-2 py-0.5 rounded-md text-[10px] font-bold">
-                            <Truck className="w-3 h-3" />
-                            <span>Home Delivery</span>
+                          <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 border border-slate-200 px-1.5 py-0.5 rounded text-[10px] font-semibold">
+                            <Truck className="w-2.5 h-2.5 shrink-0" />
+                            <span>Delivery</span>
                           </span>
                         )}
                       </td>
 
                       {/* Status Badge */}
-                      <td className="p-3.5">
+                      <td className="py-2.5 px-2 whitespace-nowrap">
                         {isPaid && (
-                          <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-1 rounded-full text-[10px] font-bold">
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                            <span>Paid ✅</span>
+                          <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-full text-[10px] font-bold">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                            <span>Paid</span>
                           </span>
                         )}
 
                         {isAwaiting && (
-                          <div className="space-y-0.5">
-                            <span className="inline-flex items-center gap-1 bg-amber-50 text-amber-700 border border-amber-200 px-2.5 py-1 rounded-full text-[10px] font-bold animate-pulse">
-                              <Clock className="w-3.5 h-3.5 text-amber-600" />
-                              <span>Awaiting Payment</span>
-                            </span>
-                            {order.expiresAt && (
-                              <span className="block text-[9px] text-amber-600 font-mono">
-                                1h expiry: {new Date(order.expiresAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
-                              </span>
-                            )}
-                          </div>
+                          <span className="inline-flex items-center gap-1 bg-amber-50 text-amber-700 border border-amber-200 px-2 py-0.5 rounded-full text-[10px] font-bold animate-pulse" title={order.expiresAt ? `Valid till ${new Date(order.expiresAt).toLocaleDateString('en-IN')}` : undefined}>
+                            <Clock className="w-3 h-3 text-amber-600 shrink-0" />
+                            <span>Pending</span>
+                          </span>
                         )}
 
                         {isExpired && (
-                          <span className="inline-flex items-center gap-1 bg-rose-50 text-rose-700 border border-rose-200 px-2.5 py-1 rounded-full text-[10px] font-semibold">
-                            <Clock className="w-3.5 h-3.5 text-rose-600" />
+                          <span className="inline-flex items-center gap-1 bg-rose-50 text-rose-700 border border-rose-200 px-2 py-0.5 rounded-full text-[10px] font-semibold">
+                            <Clock className="w-3 h-3 text-rose-600 shrink-0" />
                             <span>Expired</span>
                           </span>
                         )}
 
                         {isCancelled && !isExpired && (
-                          <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-600 border border-slate-200 px-2.5 py-1 rounded-full text-[10px] font-semibold">
-                            <Ban className="w-3.5 h-3.5 text-slate-500" />
+                          <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-600 border border-slate-200 px-2 py-0.5 rounded-full text-[10px] font-semibold">
+                            <Ban className="w-3 h-3 text-slate-500 shrink-0" />
                             <span>Cancelled</span>
                           </span>
                         )}
                       </td>
 
                       {/* Public Showcase Status & Preview */}
-                      <td className="p-3.5">
-                        <div className="flex items-center gap-2">
+                      <td className="py-2.5 px-2 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
                           {/* Image thumbnail */}
-                          <div className="w-10 h-10 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
+                          <div className="w-7 h-7 rounded bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
                             {order.imageUrl ? (
                               <OptimizedImage
                                 src={order.imageUrl}
                                 alt="Showcase"
                                 priority={false}
-                                width={80}
+                                width={56}
                                 className="w-full h-full object-cover"
                                 pictureClassName="w-full h-full block"
                               />
                             ) : (
-                              <ImageIcon className="w-4 h-4 text-slate-400" />
+                              <ImageIcon className="w-3 h-3 text-slate-400" />
                             )}
                           </div>
 
-                          <div className="space-y-1">
-                            <div className="text-xs font-bold text-slate-800 line-clamp-1 max-w-[120px]" title={order.customOrderName || 'Untitled'}>
-                              {order.customOrderName || <span className="text-slate-400 italic text-[11px]">Untitled</span>}
-                            </div>
-
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                onClick={() => handleTogglePublic(order)}
-                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer transition-colors ${
-                                  order.isPublic
-                                    ? 'bg-cyan-50 text-cyan-700 border border-cyan-200 hover:bg-cyan-100'
-                                    : 'bg-slate-100 text-slate-600 border border-slate-200 hover:text-slate-900'
-                                }`}
-                                title={order.isPublic ? 'Click to hide from /custom-orders' : 'Click to publish on /custom-orders'}
-                              >
-                                {order.isPublic ? (
-                                  <>
-                                    <Sparkles className="w-2.5 h-2.5 text-cyan-600" />
-                                    <span>Public</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <EyeOff className="w-2.5 h-2.5 text-slate-400" />
-                                    <span>Hidden</span>
-                                  </>
-                                )}
-                              </button>
-                            </div>
-                          </div>
+                          <button
+                            onClick={() => handleTogglePublic(order)}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold cursor-pointer transition-colors ${
+                              order.isPublic
+                                ? 'bg-cyan-50 text-cyan-700 border border-cyan-200 hover:bg-cyan-100'
+                                : 'bg-slate-100 text-slate-500 border border-slate-200 hover:text-slate-800'
+                            }`}
+                            title={order.isPublic ? 'Visible on /custom-orders (Click to hide)' : 'Hidden (Click to publish)'}
+                          >
+                            {order.isPublic ? (
+                              <>
+                                <Sparkles className="w-2.5 h-2.5 text-cyan-600" />
+                                <span>Live</span>
+                              </>
+                            ) : (
+                              <>
+                                <EyeOff className="w-2.5 h-2.5 text-slate-400" />
+                                <span>Hidden</span>
+                              </>
+                            )}
+                          </button>
                         </div>
                       </td>
 
                       {/* Actions */}
-                      <td className="p-3.5 text-right whitespace-nowrap">
-                        <div className="flex items-center justify-end gap-1.5">
-                          {/* Edit Custom Order & Showcase button */}
-                          <button
-                            onClick={() => handleOpenShowcaseModal(order)}
-                            className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg transition-colors cursor-pointer flex items-center gap-1 text-[11px] font-semibold"
-                            title="Edit Order Details & Public Showcase"
-                          >
-                            <Pencil className="w-3.5 h-3.5 text-cyan-600" />
-                            <span>Edit</span>
-                          </button>
-
+                      <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-1">
                           {/* View QR Code button */}
                           <button
                             onClick={() => setActiveQrOrder(order)}
-                            className="p-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg transition-colors cursor-pointer flex items-center gap-1 text-[11px] font-semibold"
-                            title="View Payment QR and Link"
+                            className="p-1 px-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-md transition-colors cursor-pointer flex items-center gap-0.5 text-[10px] font-bold shrink-0"
+                            title="View Payment QR and UPI link"
                           >
-                            <QrCode className="w-3.5 h-3.5" />
-                            <span>View QR</span>
+                            <QrCode className="w-3 h-3" />
+                            <span>QR</span>
                           </button>
 
                           {/* Generate New QR for this customer with auto-filled details */}
                           <button
                             onClick={() => handleGenerateNewQrForCustomer(order)}
-                            className="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg transition-colors cursor-pointer flex items-center gap-1 text-[11px] font-semibold"
+                            className="p-1 px-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-md transition-colors cursor-pointer flex items-center gap-0.5 text-[10px] font-bold shrink-0"
                             title={`Generate a new QR for ${order.customerName} with details auto-filled`}
                           >
-                            <Plus className="w-3.5 h-3.5" />
-                            <span>New QR</span>
+                            <Plus className="w-3 h-3" />
+                            <span>New</span>
+                          </button>
+
+                          {/* Edit Custom Order & Showcase button */}
+                          <button
+                            onClick={() => handleOpenShowcaseModal(order)}
+                            className="p-1 px-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-md transition-colors cursor-pointer flex items-center gap-0.5 text-[10px] font-semibold shrink-0"
+                            title="Edit Order Details & Public Showcase"
+                          >
+                            <Pencil className="w-3 h-3 text-cyan-600" />
+                            <span>Edit</span>
                           </button>
 
                           {/* Verify / Check Status button if Awaiting or Expired (allowed even after 1 hr) */}
@@ -1294,11 +1280,11 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                             <button
                               onClick={() => handleVerifyStatus(order.id)}
                               disabled={isVerifying}
-                              className="p-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 rounded-lg transition-colors cursor-pointer flex items-center gap-1 text-[11px] font-semibold"
-                              title="Check payment status with Razorpay (works even after expiry)"
+                              className="p-1 px-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 rounded-md transition-colors cursor-pointer flex items-center gap-0.5 text-[10px] font-semibold shrink-0"
+                              title="Check payment status directly with Razorpay"
                             >
-                              <RefreshCw className={`w-3.5 h-3.5 ${isVerifying ? 'animate-spin' : ''}`} />
-                              <span className="hidden sm:inline">Verify</span>
+                              <RefreshCw className={`w-3 h-3 ${isVerifying ? 'animate-spin' : ''}`} />
+                              <span>Verify</span>
                             </button>
                           )}
 
@@ -1306,10 +1292,10 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                           {(isAwaiting || isExpired) && (
                             <button
                               onClick={() => handleMarkAsPaid(order.id)}
-                              className="p-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg transition-colors cursor-pointer text-[10px] font-bold"
+                              className="p-1 px-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-md transition-colors cursor-pointer text-[10px] font-bold shrink-0"
                               title="Mark as Paid (Counter cash / direct settlement override)"
                             >
-                              <Check className="w-3.5 h-3.5" />
+                              <Check className="w-3 h-3" />
                             </button>
                           )}
 
@@ -1317,10 +1303,10 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                           {isAwaiting && (
                             <button
                               onClick={() => handleCancelOrder(order.id)}
-                              className="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-lg transition-colors cursor-pointer"
+                              className="p-1 px-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-md transition-colors cursor-pointer text-[10px] font-semibold shrink-0"
                               title="Deactivate / Expire QR code"
                             >
-                              <Ban className="w-3.5 h-3.5" />
+                              <Ban className="w-3 h-3" />
                             </button>
                           )}
 
@@ -1329,11 +1315,10 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                             <button
                               onClick={() => handleDeleteOrder(order.id)}
                               disabled={isDeletingId === order.id}
-                              className="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-lg transition-colors cursor-pointer flex items-center gap-1 text-[11px] font-semibold"
-                              title="Delete expired/cancelled custom order & release order number for reuse"
+                              className="p-1 px-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-md transition-colors cursor-pointer text-[10px] font-semibold shrink-0"
+                              title="Delete expired/cancelled custom order"
                             >
-                              <Trash2 className={`w-3.5 h-3.5 ${isDeletingId === order.id ? 'animate-spin' : ''}`} />
-                              <span>Delete</span>
+                              <Trash2 className={`w-3 h-3 ${isDeletingId === order.id ? 'animate-spin' : ''}`} />
                             </button>
                           )}
                         </div>
