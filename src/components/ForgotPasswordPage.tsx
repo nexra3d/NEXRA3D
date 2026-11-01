@@ -29,15 +29,6 @@ export const ForgotPasswordPage: React.FC<ForgotPasswordPageProps> = ({
     setLoading(true);
 
     try {
-      if (!isSupabaseConfigured) {
-        // Fallback / Guidance if Supabase environment variables are missing
-        setLoading(false);
-        setSuccessMsg(
-          `Password reset request received for ${email}. Note: Supabase project credentials (SUPABASE_URL, SUPABASE_ANON_KEY) must be configured in environment settings to dispatch the email link.`
-        );
-        return;
-      }
-
       await sendForgotPasswordEmail(email);
       setLoading(false);
       setSuccessMsg(

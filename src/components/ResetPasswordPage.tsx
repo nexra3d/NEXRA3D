@@ -35,12 +35,6 @@ export const ResetPasswordPage: React.FC<ResetPasswordPageProps> = ({
     setLoading(true);
 
     try {
-      if (!isSupabaseConfigured) {
-        setLoading(false);
-        setSuccess(true);
-        return;
-      }
-
       await updateSupabasePassword(password);
       setLoading(false);
       setSuccess(true);

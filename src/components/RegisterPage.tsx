@@ -34,11 +34,6 @@ export const RegisterPage: React.FC<RegisterPageProps> = ({
     setErrorMsg('');
     setGoogleLoading(true);
     try {
-      if (!isSupabaseConfigured) {
-        setGoogleLoading(false);
-        setErrorMsg('Google Registration requires Supabase configuration (SUPABASE_URL and SUPABASE_ANON_KEY).');
-        return;
-      }
       await signInWithGoogle();
     } catch (err: any) {
       setGoogleLoading(false);

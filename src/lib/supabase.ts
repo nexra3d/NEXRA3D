@@ -1,7 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { supabaseUrl, supabaseAnonKey, supabaseServiceKey, isSupabaseConfigured } from './supabaseConfig';
+import { supabaseUrl, supabaseAnonKey, supabaseServiceKey, isSupabaseConfigured, ensureSupabaseConfig } from './supabaseConfig';
 
-export { supabaseUrl, supabaseAnonKey, supabaseServiceKey, isSupabaseConfigured };
+export { supabaseUrl, supabaseAnonKey, supabaseServiceKey, isSupabaseConfigured, ensureSupabaseConfig };
 
 let _clientPromise: Promise<SupabaseClient | null> | null = null;
 let _adminPromise: Promise<SupabaseClient | null> | null = null;
@@ -11,6 +11,9 @@ export let supabase: SupabaseClient | null = null;
 export let supabaseAdmin: SupabaseClient | null = null;
 
 export async function getSupabaseClient(): Promise<SupabaseClient | null> {
+  if (!isSupabaseConfigured) {
+    await ensureSupabaseConfig();
+  }
   if (!isSupabaseConfigured) return null;
   if (!_clientPromise) {
     _clientPromise = import('@supabase/supabase-js').then(({ createClient }) => {
@@ -29,6 +32,9 @@ export async function getSupabaseClient(): Promise<SupabaseClient | null> {
 }
 
 export async function getSupabaseAdmin(): Promise<SupabaseClient | null> {
+  if (!isSupabaseConfigured) {
+    await ensureSupabaseConfig();
+  }
   if (!isSupabaseConfigured) return null;
   const key = supabaseServiceKey || supabaseAnonKey;
   if (!key) return null;
@@ -43,11 +49,18 @@ export async function getSupabaseAdmin(): Promise<SupabaseClient | null> {
 }
 
 // Auto-initialize if configured in browser environment
-if (isSupabaseConfigured && typeof window !== 'undefined') {
-  getSupabaseClient().catch(() => {});
+if (typeof window !== 'undefined') {
+  ensureSupabaseConfig().then((configured) => {
+    if (configured) {
+      getSupabaseClient().catch(() => {});
+    }
+  }).catch(() => {});
 }
 
 export async function testSupabaseConnection() {
+  if (!isSupabaseConfigured) {
+    await ensureSupabaseConfig();
+  }
   if (!isSupabaseConfigured) {
     return { success: false, message: 'SUPABASE_URL and SUPABASE_ANON_KEY environment variables are missing.' };
   }
@@ -69,7 +82,10 @@ export async function testSupabaseConnection() {
 // Google Sign In via Supabase Auth
 export async function signInWithGoogle() {
   if (!isSupabaseConfigured) {
-    throw new Error('Supabase is not configured. Please add SUPABASE_URL and SUPABASE_ANON_KEY environment variables.');
+    await ensureSupabaseConfig();
+  }
+  if (!isSupabaseConfigured) {
+    throw new Error('Google Login requires Supabase configuration (SUPABASE_URL and SUPABASE_ANON_KEY). Please add them to your environment variables.');
   }
   const sb = await getSupabaseClient();
   if (!sb) {
@@ -93,6 +109,9 @@ export async function signInWithGoogle() {
 // Forgot Password Email via Supabase Auth
 export async function sendForgotPasswordEmail(email: string) {
   if (!isSupabaseConfigured) {
+    await ensureSupabaseConfig();
+  }
+  if (!isSupabaseConfigured) {
     throw new Error('Supabase is not configured. Please set SUPABASE_URL and SUPABASE_ANON_KEY environment variables.');
   }
   const sb = await getSupabaseClient();
@@ -110,6 +129,9 @@ export async function sendForgotPasswordEmail(email: string) {
 // Update User Password via Supabase Auth
 export async function updateSupabasePassword(newPassword: string) {
   if (!isSupabaseConfigured) {
+    await ensureSupabaseConfig();
+  }
+  if (!isSupabaseConfigured) {
     throw new Error('Supabase is not configured. Please set SUPABASE_URL and SUPABASE_ANON_KEY environment variables.');
   }
   const sb = await getSupabaseClient();
@@ -122,4 +144,3 @@ export async function updateSupabasePassword(newPassword: string) {
   if (error) throw error;
   return data;
 }
-

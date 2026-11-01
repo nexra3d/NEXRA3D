@@ -2321,6 +2321,19 @@ app.post('/api/auth/login', loginRateLimiter.middleware(), async (req: Request, 
   }
 });
 
+// PUBLIC SUPABASE CONFIGURATION ENDPOINT (Client-side Google OAuth & Auth initialization)
+app.get('/api/auth/supabase-config', (req: Request, res: Response) => {
+  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+  const anonKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || '';
+  const configured = Boolean(url && anonKey && !url.includes('example.supabase.co'));
+
+  return res.json({
+    configured,
+    supabaseUrl: configured ? url : '',
+    supabaseAnonKey: configured ? anonKey : ''
+  });
+});
+
 // SUPABASE / GOOGLE OAUTH SYNC ENDPOINT
 app.post(['/api/auth/supabase-sync', '/api/auth/google-sync'], async (req: Request, res: Response) => {
   const { email, name, avatar } = req.body || {};

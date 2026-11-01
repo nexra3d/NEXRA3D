@@ -39,6 +39,7 @@ export async function sendEmail(options: SendEmailOptions) {
     fromCandidates.push('NEXRA 3D <orders@nexra3d.in>');
     fromCandidates.push('orders@nexra3d.in');
     fromCandidates.push('NEXRA 3D <orders@orders.nexra3d.in>');
+    fromCandidates.push('NEXRA 3D <onboarding@resend.dev>');
 
     // Deduplicate candidates
     const uniqueCandidates = Array.from(new Set(fromCandidates));
@@ -60,7 +61,12 @@ export async function sendEmail(options: SendEmailOptions) {
           console.warn(`[Resend Candidate Failure] Candidate "${fromCandidate}" failed for ${targetTo}: ${errMsg}`);
           lastError = errMsg;
           // If error is domain verification related, try next candidate
-          if (errMsg.toLowerCase().includes('domain') || errMsg.toLowerCase().includes('verify') || errMsg.toLowerCase().includes('not found')) {
+          if (
+            errMsg.toLowerCase().includes('domain') || 
+            errMsg.toLowerCase().includes('verify') || 
+            errMsg.toLowerCase().includes('not verified') || 
+            errMsg.toLowerCase().includes('not found')
+          ) {
             continue;
           }
           // If testing email restriction

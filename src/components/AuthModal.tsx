@@ -27,11 +27,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, onLoginSu
     setErrorMsg('');
     setGoogleLoading(true);
     try {
-      if (!isSupabaseConfigured) {
-        setGoogleLoading(false);
-        setErrorMsg('Google Login requires Supabase credentials.');
-        return;
-      }
       await signInWithGoogle();
     } catch (err: any) {
       setGoogleLoading(false);

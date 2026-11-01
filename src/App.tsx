@@ -6,7 +6,7 @@ import { Footer } from './components/Footer';
 import { WhatsAppFloatingButton } from './components/WhatsAppFloatingButton';
 import { CookieConsentBanner } from './components/CookieConsentBanner';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { isSupabaseConfigured } from './lib/supabaseConfig';
+import { isSupabaseConfigured, ensureSupabaseConfig } from './lib/supabaseConfig';
 import { ShieldCheck, ArrowRight } from 'lucide-react';
 import { apiFetch, getStoredToken, getStoredUser, clearStoredAuth, setStoredAuth } from './lib/api';
 import {
@@ -897,7 +897,8 @@ export default function App() {
 
   // Supabase Auth listener (Google OAuth & Password Recovery handling)
   useEffect(() => {
-    if (!isSupabaseConfigured) return;
+    let subscription: any = null;
+    let isMounted = true;
 
     // Check URL hash/query for recovery token
     const checkRecovery = () => {
@@ -910,47 +911,65 @@ export default function App() {
     };
     checkRecovery();
 
-    let subscription: any = null;
+    const initAuth = async () => {
+      if (!isSupabaseConfigured) {
+        await ensureSupabaseConfig();
+      }
+      if (!isMounted) return;
 
-    import('./lib/supabase').then(async ({ getSupabaseClient }) => {
+      const { getSupabaseClient } = await import('./lib/supabase');
       const sb = await getSupabaseClient();
-      if (!sb) return;
+      if (!sb || !isMounted) return;
+
+      const handleUserSession = async (session: any) => {
+        if (!session?.user?.email) return;
+        try {
+          const syncRes = await fetch('/api/auth/supabase-sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              email: session.user.email,
+              name: session.user.user_metadata?.full_name || session.user.user_metadata?.name || session.user.email.split('@')[0],
+              avatar: session.user.user_metadata?.avatar_url
+            })
+          });
+          const syncData = await syncRes.json();
+          if (syncRes.ok && syncData.user && isMounted) {
+            setStoredAuth(syncData.token, syncData.user);
+            setUser(syncData.user);
+            await refreshUserData();
+            const path = window.location.pathname;
+            if (path === '/login' || path === '/register' || path === '/forgot-password') {
+              setCurrentView('home');
+              window.history.pushState(null, '', '/');
+            }
+          }
+        } catch (err) {
+          console.error('Failed to sync Supabase auth user:', err);
+        }
+      };
+
+      // Check current session immediately in case user redirected back from OAuth
+      const { data: sessionData } = await sb.auth.getSession();
+      if (sessionData?.session) {
+        await handleUserSession(sessionData.session);
+      }
 
       const { data } = sb.auth.onAuthStateChange(async (event, session) => {
         if (event === 'PASSWORD_RECOVERY') {
           setCurrentView('reset-password');
           window.history.pushState(null, '', '/reset-password');
-        } else if (session?.user?.email) {
-          try {
-            const syncRes = await fetch('/api/auth/supabase-sync', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                email: session.user.email,
-                name: session.user.user_metadata?.full_name || session.user.user_metadata?.name || session.user.email.split('@')[0],
-                avatar: session.user.user_metadata?.avatar_url
-              })
-            });
-            const syncData = await syncRes.json();
-            if (syncRes.ok && syncData.user) {
-              setStoredAuth(syncData.token, syncData.user);
-              setUser(syncData.user);
-              await refreshUserData();
-              const path = window.location.pathname;
-              if (path === '/login' || path === '/register' || path === '/forgot-password') {
-                setCurrentView('home');
-                window.history.pushState(null, '', '/');
-              }
-            }
-          } catch (err) {
-            console.error('Failed to sync Supabase auth user:', err);
-          }
+        } else if (session) {
+          await handleUserSession(session);
         }
       });
       subscription = data?.subscription;
-    }).catch(() => {});
+    };
+
+    initAuth().catch(() => {});
 
     return () => {
+      isMounted = false;
       subscription?.unsubscribe();
     };
   }, []);
