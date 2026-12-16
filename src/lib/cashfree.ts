@@ -79,6 +79,33 @@ function sanitizeCustomerPhone(phone?: string | null): string {
   return '9999999999';
 }
 
+function isValidEmail(email?: string | null): boolean {
+  if (!email) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email).trim());
+}
+
+function formatCashfreeIsoTimestamp(date: Date): string {
+  // Cashfree v2023-08-01 ISO-8601 format without milliseconds
+  return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+function isSafeCallbackUrl(url: string | undefined, env: CashfreeEnvironment): boolean {
+  if (!url) return false;
+  if (env === 'PRODUCTION') {
+    return /^https:\/\//i.test(url);
+  }
+  return /^https?:\/\//i.test(url);
+}
+
+function normalizeQrDataUrl(val?: string | null): string {
+  const trimmed = String(val || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('data:image/') || /^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return `data:image/png;base64,${trimmed}`;
+}
+
 export interface CreateCashfreeOrderResult {
   orderId: string;
   cfOrderId: string;
@@ -102,6 +129,8 @@ export async function createCashfreeOrder(params: {
   returnUrl?: string;
   notifyUrl?: string;
   note?: string;
+  expiryTime?: Date;
+  orderTags?: Record<string, string>;
 }): Promise<CreateCashfreeOrderResult> {
   const cfg = getCashfreeConfig();
   const amountNum = Number(Number(params.amount || 0).toFixed(2));
@@ -121,6 +150,23 @@ export async function createCashfreeOrder(params: {
     };
   }
 
+  const orderMeta: Record<string, string> = {};
+  if (isSafeCallbackUrl(params.returnUrl, cfg.environment)) {
+    orderMeta.return_url = params.returnUrl!;
+  }
+  if (isSafeCallbackUrl(params.notifyUrl, cfg.environment)) {
+    orderMeta.notify_url = params.notifyUrl!;
+  }
+
+  let orderExpiryIso: string | undefined;
+  if (params.expiryTime instanceof Date && !isNaN(params.expiryTime.getTime())) {
+    const now = Date.now();
+    const minMs = now + 16 * 60 * 1000;
+    const maxMs = now + 29 * 24 * 60 * 60 * 1000; // Cashfree PG order expiry max ~30 days
+    const clampedMs = Math.min(Math.max(params.expiryTime.getTime(), minMs), maxMs);
+    orderExpiryIso = formatCashfreeIsoTimestamp(new Date(clampedMs));
+  }
+
   const payload: any = {
     order_id: cfMerchantOrderId,
     order_amount: amountNum,
@@ -128,13 +174,12 @@ export async function createCashfreeOrder(params: {
     customer_details: {
       customer_id: String(params.customerId || 'cust_guest').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 45),
       customer_name: (params.customerName || 'NEXRA 3D Customer').slice(0, 90),
-      customer_email: params.customerEmail || 'nexra3d@gmail.com',
+      customer_email: isValidEmail(params.customerEmail) ? String(params.customerEmail).trim() : 'nexra3d@gmail.com',
       customer_phone: sanitizeCustomerPhone(params.customerPhone)
     },
-    order_meta: {
-      ...(params.returnUrl ? { return_url: params.returnUrl } : {}),
-      ...(params.notifyUrl ? { notify_url: params.notifyUrl } : {})
-    },
+    ...(Object.keys(orderMeta).length > 0 ? { order_meta: orderMeta } : {}),
+    ...(orderExpiryIso ? { order_expiry_time: orderExpiryIso } : {}),
+    ...(params.orderTags && Object.keys(params.orderTags).length > 0 ? { order_tags: params.orderTags } : {}),
     order_note: (params.note || `NEXRA 3D Order ${params.orderNumber || params.dbOrderId || ''}`).slice(0, 200)
   };
 
@@ -160,6 +205,57 @@ export async function createCashfreeOrder(params: {
     environment: cfg.environment,
     isSimulated: false
   };
+}
+
+export async function getCashfreeOrderSession(orderId: string): Promise<{
+  orderId: string;
+  paymentSessionId?: string;
+  orderStatus: string;
+  environment: CashfreeEnvironment;
+} | null> {
+  const cfg = getCashfreeConfig();
+  if (!cfg.isConfigured || !orderId || orderId.startsWith('cf_sim_') || orderId.startsWith('order_sim_') || /^\d+$/.test(orderId)) {
+    return null;
+  }
+
+  try {
+    const res = await fetch(`${cfg.baseUrl}/orders/${encodeURIComponent(orderId)}`, {
+      method: 'GET',
+      headers: getCashfreeHeaders(cfg),
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!res.ok) return null;
+    const data: any = await res.json().catch(() => ({}));
+    return {
+      orderId: data.order_id || orderId,
+      paymentSessionId: data.payment_session_id,
+      orderStatus: String(data.order_status || 'UNKNOWN').toUpperCase(),
+      environment: cfg.environment
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function terminateCashfreeOrder(orderId: string): Promise<boolean> {
+  if (!orderId || orderId.startsWith('cf_sim_') || orderId.startsWith('order_sim_') || /^\d+$/.test(orderId)) {
+    return true;
+  }
+
+  const cfg = getCashfreeConfig();
+  if (!cfg.isConfigured) return true;
+
+  try {
+    const res = await fetch(`${cfg.baseUrl}/orders/${encodeURIComponent(orderId)}`, {
+      method: 'PATCH',
+      headers: getCashfreeHeaders(cfg),
+      body: JSON.stringify({ order_status: 'TERMINATED' }),
+      signal: AbortSignal.timeout(8000)
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function verifyCashfreeOrderPayment(orderId: string): Promise<{
@@ -296,8 +392,35 @@ export interface CreateCustomOrderCashfreeResult {
   expiresAt: Date;
 }
 
+async function generateQrDataUrlFromString(content: string): Promise<string> {
+  try {
+    return await QRCode.toDataURL(content, {
+      errorCorrectionLevel: 'H',
+      margin: 2,
+      width: 380,
+      color: {
+        dark: '#0f172a',
+        light: '#ffffff'
+      }
+    });
+  } catch (qrErr) {
+    console.error('[QRCode] Failed to generate data URL:', qrErr);
+    return `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(content)}`;
+  }
+}
+
 /**
- * Creates a Cashfree Payment Link + Dynamic UPI QR Code for Custom Orders.
+ * Creates a Cashfree Dynamic UPI QR / Payment Link / PG Checkout Session for Custom Orders.
+ *
+ * Strategy when Cashfree credentials are configured:
+ *   Tier 1: Create Cashfree PG Order + call POST /pg/orders/sessions with upi.channel='qrcode' (or 'link')
+ *           for a native NPCI upi://pay dynamic QR scannable in GPay / PhonePe / Paytm / BHIM.
+ *   Tier 2: If S2S /orders/sessions is disabled or unavailable on the Cashfree merchant account,
+ *           create a Cashfree Payment Link (POST /pg/links) with link_qrcode & link_url.
+ *   Tier 3: If /pg/links also rejects while the PG Order succeeded, generate a QR & link pointing
+ *           to our built-in Cashfree Drop-in Checkout route (/custom-pay/:id).
+ *   Strict Error: If ALL Cashfree creation calls fail while credentials are configured, throw a
+ *           clear error instead of silently falling back to an unmonitored static QR.
  */
 export async function generateCashfreeCustomOrderQr(params: {
   orderDbId: string;
@@ -308,6 +431,7 @@ export async function generateCashfreeCustomOrderQr(params: {
   amount: number;
   deliveryType: string;
   validityMinutes?: number;
+  publicOrigin?: string;
 }): Promise<CreateCustomOrderCashfreeResult> {
   const {
     orderDbId,
@@ -317,161 +441,274 @@ export async function generateCashfreeCustomOrderQr(params: {
     description,
     amount,
     deliveryType,
-    validityMinutes = 10080
+    validityMinutes = 10080,
+    publicOrigin
   } = params;
 
   const cfg = getCashfreeConfig();
   const expiresAt = new Date(Date.now() + validityMinutes * 60 * 1000);
   const cleanAmount = Number(Number(amount).toFixed(2));
   const cleanPhone = sanitizeCustomerPhone(phone);
+  const cleanEmail = isValidEmail(email) ? String(email).trim() : undefined;
+  const cleanOrigin = (publicOrigin || process.env.APP_URL || process.env.FRONTEND_URL || '')
+    .trim()
+    .replace(/\/$/, '');
 
-  const upiPayUri = `upi://pay?pa=nexra3d@icici&pn=NEXRA%203D&am=${cleanAmount.toFixed(2)}&cu=INR&tn=${encodeURIComponent(
-    `Custom Order ${orderDbId} - ${customerName}`
-  )}`;
+  if (!cfg.isConfigured) {
+    const upiPayUri = `upi://pay?pa=nexra3d@icici&pn=NEXRA%203D&am=${cleanAmount.toFixed(2)}&cu=INR&tn=${encodeURIComponent(
+      `Custom Order ${orderDbId} - ${customerName}`
+    )}`;
+    const qrImageUrl = await generateQrDataUrlFromString(upiPayUri);
+    return {
+      orderId: `cf_sim_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      qrOrLinkId: `cflink_sim_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      qrImageUrl,
+      paymentLink: upiPayUri,
+      isSimulated: true,
+      expiresAt
+    };
+  }
 
-  let cfOrderId = `cf_sim_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  let cfLinkOrQrId = `cflink_sim_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  let qrImageUrl = '';
-  let paymentLink = upiPayUri;
-  let isSimulated = !cfg.isConfigured;
+  const errors: string[] = [];
+  const notifyUrlCandidate = cleanOrigin ? `${cleanOrigin}/api/payments/cashfree/webhook` : undefined;
+  const returnUrlCandidate = cleanOrigin
+    ? `${cleanOrigin}/custom-pay/${encodeURIComponent(orderDbId)}`
+    : undefined;
+  const notifyUrl = isSafeCallbackUrl(notifyUrlCandidate, cfg.environment) ? notifyUrlCandidate : undefined;
+  const returnUrl = isSafeCallbackUrl(returnUrlCandidate, cfg.environment) ? returnUrlCandidate : undefined;
 
-  if (cfg.isConfigured) {
-    // 1. Create Cashfree Payment Link (supports UPI QR, GPay, PhonePe, Cards, NetBanking)
-    try {
-      const linkId = sanitizeCashfreeId(orderDbId, 'cflink');
-      const linkPayload = {
-        link_id: linkId,
-        link_amount: cleanAmount,
-        link_currency: 'INR',
-        link_purpose: (description || `NEXRA 3D Custom Order ${orderDbId}`).slice(0, 100),
-        customer_details: {
-          customer_name: customerName.slice(0, 90),
-          customer_phone: cleanPhone,
-          ...(email ? { customer_email: email } : {})
-        },
-        link_expiry_time: expiresAt.toISOString(),
-        link_notify: {
-          send_sms: false,
-          send_email: false
-        },
-        link_meta: {
-          upi_intent: true
-        },
-        link_notes: {
-          custom_order_id: orderDbId,
-          delivery_type: deliveryType
-        }
+  let pgOrderResult: CreateCashfreeOrderResult | null = null;
+
+  // Tier 1: PG Order + S2S UPI QR / Intent via POST /pg/orders/sessions (2023-08-01)
+  try {
+    pgOrderResult = await createCashfreeOrder({
+      dbOrderId: orderDbId,
+      orderNumber: orderDbId,
+      amount: cleanAmount,
+      customerId: `cust_${cleanPhone}`,
+      customerName,
+      customerEmail: cleanEmail,
+      customerPhone: cleanPhone,
+      returnUrl,
+      notifyUrl,
+      expiryTime: expiresAt,
+      orderTags: {
+        custom_order_id: orderDbId,
+        delivery_type: deliveryType
+      },
+      note: description || `Custom Order ${orderDbId}`
+    });
+
+    if (pgOrderResult && pgOrderResult.paymentSessionId) {
+      const sessionHeaders = {
+        ...getCashfreeHeaders(cfg),
+        'x-client-device': 'desktop',
+        'x-client-os': 'linux',
+        'x-client-browser': 'chrome'
       };
 
-      const linkRes = await fetch(`${cfg.baseUrl}/links`, {
+      const trySessionChannel = async (channel: 'qrcode' | 'link') => {
+        const res = await fetch(`${cfg.baseUrl}/orders/sessions`, {
+          method: 'POST',
+          headers: sessionHeaders,
+          body: JSON.stringify({
+            payment_session_id: pgOrderResult!.paymentSessionId,
+            payment_method: {
+              upi: { channel }
+            }
+          }),
+          signal: AbortSignal.timeout(8000)
+        });
+        const data: any = await res.json().catch(() => ({}));
+        return { ok: res.ok, status: res.status, data };
+      };
+
+      const qrAttempt = await trySessionChannel('qrcode');
+      if (qrAttempt.ok) {
+        const rawQr = qrAttempt.data?.data?.payload?.qrcode || qrAttempt.data?.data?.payload?.qr_code;
+        const rawQrContent =
+          qrAttempt.data?.data?.payload?.qrcode_content ||
+          qrAttempt.data?.data?.payload?.default ||
+          qrAttempt.data?.data?.url;
+        const normalizedQr = normalizeQrDataUrl(rawQr);
+
+        if (normalizedQr || (rawQrContent && /^upi:\/\//i.test(String(rawQrContent)))) {
+          const fallbackPayPage = cleanOrigin
+            ? `${cleanOrigin}/custom-pay/${encodeURIComponent(orderDbId)}`
+            : `/custom-pay/${encodeURIComponent(orderDbId)}`;
+          const finalQr =
+            normalizedQr || (await generateQrDataUrlFromString(String(rawQrContent)));
+          const finalLink =
+            rawQrContent && /^(upi:|https?:)/i.test(String(rawQrContent))
+              ? String(rawQrContent)
+              : fallbackPayPage;
+
+          console.log(
+            `[Cashfree Custom QR] Created S2S dynamic UPI QR for ${orderDbId} (Order: ${pgOrderResult.orderId})`
+          );
+          return {
+            orderId: pgOrderResult.orderId,
+            qrOrLinkId: pgOrderResult.orderId,
+            qrImageUrl: finalQr,
+            paymentLink: finalLink,
+            isSimulated: false,
+            expiresAt
+          };
+        }
+      } else {
+        const msg = qrAttempt.data?.message || `HTTP ${qrAttempt.status}`;
+        errors.push(`S2S QR (${qrAttempt.status}): ${msg}`);
+      }
+
+      // If channel='qrcode' didn't yield QR, try channel='link' (returns direct upi://pay intent URI)
+      const linkAttempt = await trySessionChannel('link');
+      if (linkAttempt.ok) {
+        const payloadObj = linkAttempt.data?.data?.payload || {};
+        const upiUri =
+          payloadObj.default ||
+          payloadObj.gpay ||
+          payloadObj.phonepe ||
+          payloadObj.paytm ||
+          payloadObj.bhim;
+        if (upiUri && /^upi:\/\//i.test(String(upiUri))) {
+          const qrImageUrl = await generateQrDataUrlFromString(String(upiUri));
+          console.log(
+            `[Cashfree Custom QR] Created S2S UPI Intent QR for ${orderDbId} (Order: ${pgOrderResult.orderId})`
+          );
+          return {
+            orderId: pgOrderResult.orderId,
+            qrOrLinkId: pgOrderResult.orderId,
+            qrImageUrl,
+            paymentLink: String(upiUri),
+            isSimulated: false,
+            expiresAt
+          };
+        }
+      } else if (linkAttempt.data?.message) {
+        errors.push(`S2S UPI Intent (${linkAttempt.status}): ${linkAttempt.data.message}`);
+      }
+    }
+  } catch (orderErr: any) {
+    errors.push(`PG Order: ${orderErr?.message || String(orderErr)}`);
+    console.warn('[Cashfree Custom QR] PG Order/S2S step warning:', orderErr?.message || orderErr);
+  }
+
+  // Tier 2: Cashfree Payment Links API (POST /pg/links)
+  try {
+    const linkId = sanitizeCashfreeId(orderDbId, 'cflink');
+    const now = Date.now();
+    const linkMaxMs = now + 179 * 24 * 60 * 60 * 1000;
+    const linkMinMs = now + 16 * 60 * 1000;
+    const linkExpiryIso = formatCashfreeIsoTimestamp(
+      new Date(Math.min(Math.max(expiresAt.getTime(), linkMinMs), linkMaxMs))
+    );
+
+    const baseLinkPayload: any = {
+      link_id: linkId,
+      link_amount: cleanAmount,
+      link_currency: 'INR',
+      link_purpose: (description || `NEXRA 3D Custom Order ${orderDbId}`).slice(0, 100),
+      customer_details: {
+        customer_name: customerName.slice(0, 90),
+        customer_phone: cleanPhone,
+        ...(cleanEmail ? { customer_email: cleanEmail } : {})
+      },
+      link_expiry_time: linkExpiryIso,
+      link_notify: {
+        send_sms: false,
+        send_email: false
+      },
+      link_notes: {
+        custom_order_id: orderDbId,
+        delivery_type: deliveryType
+      }
+    };
+
+    const fullLinkPayload: any = {
+      ...baseLinkPayload,
+      link_meta: {
+        upi_intent: true,
+        ...(returnUrl ? { return_url: returnUrl } : {}),
+        ...(notifyUrl ? { notify_url: notifyUrl } : {})
+      }
+    };
+
+    let linkRes = await fetch(`${cfg.baseUrl}/links`, {
+      method: 'POST',
+      headers: getCashfreeHeaders(cfg),
+      body: JSON.stringify(fullLinkPayload),
+      signal: AbortSignal.timeout(8000)
+    });
+
+    let linkData: any = await linkRes.json().catch(() => ({}));
+
+    // Retry once without link_meta if account rejects link_meta flags
+    if (!linkRes.ok && (linkRes.status === 400 || linkRes.status === 422)) {
+      const retryRes = await fetch(`${cfg.baseUrl}/links`, {
         method: 'POST',
         headers: getCashfreeHeaders(cfg),
-        body: JSON.stringify(linkPayload)
+        body: JSON.stringify(baseLinkPayload),
+        signal: AbortSignal.timeout(8000)
       });
-
-      if (linkRes.ok) {
-        const linkData: any = await linkRes.json();
-        cfLinkOrQrId = linkData.link_id || linkId;
-        if (linkData.cf_link_id) {
-          cfOrderId = String(linkData.cf_link_id);
-        }
-        if (linkData.link_url) {
-          paymentLink = linkData.link_url;
-        }
-        if (linkData.link_qrcode) {
-          qrImageUrl = linkData.link_qrcode;
-        }
-        isSimulated = false;
-        console.log(`[Cashfree Link] Payment Link created: ${cfLinkOrQrId} for custom order ${orderDbId}`);
+      if (retryRes.ok) {
+        linkRes = retryRes;
+        linkData = await retryRes.json().catch(() => ({}));
       } else {
-        const errText = await linkRes.text();
-        console.warn('[Cashfree Link] API returned error:', errText);
+        const retryData: any = await retryRes.json().catch(() => ({}));
+        errors.push(
+          `Payment Link (${retryRes.status}): ${retryData?.message || linkData?.message || 'Validation error'}`
+        );
       }
-    } catch (err: any) {
-      console.warn('[Cashfree Link] Exception creating payment link:', err?.message || err);
+    } else if (!linkRes.ok) {
+      errors.push(`Payment Link (${linkRes.status}): ${linkData?.message || 'API error'}`);
     }
 
-    // 2. Also attempt Cashfree Order + S2S UPI QR Pay API if QR image not yet obtained
-    if (!qrImageUrl) {
-      try {
-        const orderRes = await createCashfreeOrder({
-          dbOrderId: orderDbId,
-          orderNumber: orderDbId,
-          amount: cleanAmount,
-          customerId: `cust_${cleanPhone}`,
-          customerName,
-          customerEmail: email || undefined,
-          customerPhone: cleanPhone,
-          note: description || `Custom Order ${orderDbId}`
-        });
-
-        if (!orderRes.isSimulated && orderRes.paymentSessionId) {
-          cfOrderId = orderRes.orderId;
-          isSimulated = false;
-
-          const qrPayRes = await fetch(`${cfg.baseUrl}/orders/pay`, {
-            method: 'POST',
-            headers: {
-              ...getCashfreeHeaders(cfg),
-              'x-client-device': 'desktop',
-              'x-client-os': 'linux',
-              'x-client-browser': 'chrome'
-            },
-            body: JSON.stringify({
-              payment_session_id: orderRes.paymentSessionId,
-              payment_method: {
-                upi: {
-                  channel: 'qrcode'
-                }
-              }
-            })
-          });
-
-          if (qrPayRes.ok) {
-            const qrPayData: any = await qrPayRes.json();
-            const qrImg = qrPayData?.data?.payload?.qrcode;
-            const qrContent = qrPayData?.data?.payload?.qrcode_content;
-            if (qrImg) {
-              qrImageUrl = qrImg;
-            }
-            if (qrContent && paymentLink === upiPayUri) {
-              paymentLink = qrContent;
-            }
-          }
-        }
-      } catch (s2sErr: any) {
-        // S2S UPI QR may not be enabled on standard accounts; QR generated from Cashfree link_url below
-        console.warn('[Cashfree QR S2S] Optional S2S UPI QR skipped:', s2sErr?.message || s2sErr);
+    if (linkRes.ok && (linkData?.link_url || linkData?.link_qrcode)) {
+      // Terminate unused PG Order from Tier 1 so it doesn't clutter Cashfree dashboard
+      if (pgOrderResult?.orderId) {
+        terminateCashfreeOrder(pgOrderResult.orderId).catch(() => {});
       }
+
+      const resolvedLinkId = linkData.link_id || linkId;
+      const resolvedUrl = String(linkData.link_url || '');
+      const normalizedLinkQr = normalizeQrDataUrl(linkData.link_qrcode);
+      const qrImageUrl = normalizedLinkQr || (await generateQrDataUrlFromString(resolvedUrl));
+
+      console.log(`[Cashfree Link] Created Payment Link ${resolvedLinkId} for custom order ${orderDbId}`);
+      return {
+        orderId: linkData.cf_link_id ? String(linkData.cf_link_id) : resolvedLinkId,
+        qrOrLinkId: resolvedLinkId,
+        qrImageUrl,
+        paymentLink: resolvedUrl,
+        isSimulated: false,
+        expiresAt
+      };
     }
+  } catch (linkErr: any) {
+    errors.push(`Payment Link: ${linkErr?.message || String(linkErr)}`);
+    console.warn('[Cashfree Link] Exception creating payment link:', linkErr?.message || linkErr);
   }
 
-  // Generate crisp QR code PNG data URL pointing to Cashfree Payment Link (or UPI fallback)
-  if (!qrImageUrl) {
-    try {
-      qrImageUrl = await QRCode.toDataURL(paymentLink, {
-        errorCorrectionLevel: 'H',
-        margin: 2,
-        width: 380,
-        color: {
-          dark: '#0f172a',
-          light: '#ffffff'
-        }
-      });
-    } catch (qrErr) {
-      console.error('[QRCode] Failed to generate data URL:', qrErr);
-      qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(paymentLink)}`;
-    }
+  // Tier 3: PG Order Cashfree Checkout Fallback (/custom-pay/:id)
+  if (pgOrderResult && pgOrderResult.paymentSessionId && cleanOrigin) {
+    const checkoutUrl = `${cleanOrigin}/custom-pay/${encodeURIComponent(orderDbId)}`;
+    const qrImageUrl = await generateQrDataUrlFromString(checkoutUrl);
+    console.log(
+      `[Cashfree Custom QR] Using PG Checkout fallback (${checkoutUrl}) for custom order ${orderDbId} (Order: ${pgOrderResult.orderId})`
+    );
+    return {
+      orderId: pgOrderResult.orderId,
+      qrOrLinkId: pgOrderResult.orderId,
+      qrImageUrl,
+      paymentLink: checkoutUrl,
+      isSimulated: false,
+      expiresAt
+    };
   }
 
-  return {
-    orderId: cfOrderId,
-    qrOrLinkId: cfLinkOrQrId,
-    qrImageUrl,
-    paymentLink,
-    isSimulated,
-    expiresAt
-  };
+  throw new Error(
+    `Cashfree (${cfg.environment}) failed to create payment QR/link: ${errors.join(' | ') || 'Unknown Cashfree API error'}`
+  );
 }
 
 /**
@@ -486,27 +723,37 @@ export async function checkCashfreeCustomOrderPayment(
     return { isPaid: false };
   }
 
-  // 1. Check Cashfree Payment Link status if linkId present
-  if (qrOrLinkId && !qrOrLinkId.startsWith('cflink_sim_') && !qrOrLinkId.startsWith('qr_sim_')) {
+  const cleanQrOrLink = String(qrOrLinkId || '').trim();
+  const cleanOrderId = String(orderId || '').trim();
+
+  // 1. Check Cashfree Payment Link status if qrOrLinkId represents a payment link (not a PG cf_ order)
+  const isPaymentLink =
+    cleanQrOrLink &&
+    !cleanQrOrLink.startsWith('cflink_sim_') &&
+    !cleanQrOrLink.startsWith('qr_sim_') &&
+    !cleanQrOrLink.startsWith('cf_');
+
+  if (isPaymentLink) {
     try {
       const [linkRes, linkOrdersRes] = await Promise.all([
-        fetch(`${cfg.baseUrl}/links/${encodeURIComponent(qrOrLinkId)}`, {
+        fetch(`${cfg.baseUrl}/links/${encodeURIComponent(cleanQrOrLink)}`, {
           method: 'GET',
           headers: getCashfreeHeaders(cfg),
           signal: AbortSignal.timeout(6000)
         }),
-        fetch(`${cfg.baseUrl}/links/${encodeURIComponent(qrOrLinkId)}/orders`, {
+        fetch(`${cfg.baseUrl}/links/${encodeURIComponent(cleanQrOrLink)}/orders`, {
           method: 'GET',
           headers: getCashfreeHeaders(cfg),
           signal: AbortSignal.timeout(6000)
         })
       ]);
+
       if (linkRes.ok) {
         const linkData: any = await linkRes.json().catch(() => ({}));
         if (String(linkData?.link_status || '').toUpperCase() === 'PAID') {
           return {
             isPaid: true,
-            paymentId: linkData.cf_link_id ? String(linkData.cf_link_id) : qrOrLinkId,
+            paymentId: linkData.cf_link_id ? String(linkData.cf_link_id) : cleanQrOrLink,
             amount: linkData.link_amount_paid ? Number(linkData.link_amount_paid) : Number(linkData.link_amount || 0),
             method: 'CASHFREE_LINK'
           };
@@ -515,30 +762,46 @@ export async function checkCashfreeCustomOrderPayment(
 
       if (linkOrdersRes.ok) {
         const ordersData: any = await linkOrdersRes.json().catch(() => []);
-        const paidOrder = Array.isArray(ordersData)
-          ? ordersData.find((o: any) => String(o?.order_status || '').toUpperCase() === 'PAID')
-          : null;
+        const ordersArr: any[] = Array.isArray(ordersData)
+          ? ordersData
+          : Array.isArray(ordersData?.orders)
+          ? ordersData.orders
+          : [];
+        const paidOrder = ordersArr.find(
+          (o: any) => String(o?.order_status || '').toUpperCase() === 'PAID'
+        );
         if (paidOrder) {
           return {
             isPaid: true,
-            paymentId: paidOrder.order_id || paidOrder.cf_order_id,
+            paymentId: paidOrder.order_id || (paidOrder.cf_order_id ? String(paidOrder.cf_order_id) : undefined),
             amount: paidOrder.order_amount ? Number(paidOrder.order_amount) : undefined,
             method: 'CASHFREE_LINK'
           };
         }
       }
     } catch (err: any) {
-      console.warn(`[Cashfree Link] Error checking link ${qrOrLinkId}:`, err?.message || err);
+      console.warn(`[Cashfree Link] Error checking link ${cleanQrOrLink}:`, err?.message || err);
     }
   }
 
-  // 2. Check Cashfree Order status if orderId present
-  if (orderId && !orderId.startsWith('cf_sim_') && !orderId.startsWith('order_sim_') && !/^\d+$/.test(orderId)) {
-    const orderCheck = await verifyCashfreeOrderPayment(orderId);
+  // 2. Check Cashfree PG Order status (supports orderId OR cf_ stored in qrOrLinkId)
+  const pgOrderCandidate =
+    cleanOrderId &&
+    !cleanOrderId.startsWith('cf_sim_') &&
+    !cleanOrderId.startsWith('order_sim_') &&
+    !/^\d+$/.test(cleanOrderId) &&
+    !cleanOrderId.startsWith('cflink_')
+      ? cleanOrderId
+      : cleanQrOrLink.startsWith('cf_') && !cleanQrOrLink.startsWith('cf_sim_')
+      ? cleanQrOrLink
+      : '';
+
+  if (pgOrderCandidate) {
+    const orderCheck = await verifyCashfreeOrderPayment(pgOrderCandidate);
     if (orderCheck.isPaid) {
       return {
         isPaid: true,
-        paymentId: orderCheck.paymentId,
+        paymentId: orderCheck.paymentId || pgOrderCandidate,
         amount: orderCheck.amount,
         method: orderCheck.paymentMethod
       };
@@ -549,28 +812,61 @@ export async function checkCashfreeCustomOrderPayment(
 }
 
 /**
- * Deactivates/cancels an active Cashfree Payment Link.
+ * Deactivates/cancels an active Cashfree Payment Link or terminates a Cashfree PG Order.
  */
-export async function deactivateCashfreeCustomOrder(qrOrLinkId: string): Promise<boolean> {
-  if (!qrOrLinkId || qrOrLinkId.startsWith('cflink_sim_') || qrOrLinkId.startsWith('qr_sim_')) return true;
-
+export async function deactivateCashfreeCustomOrder(
+  qrOrLinkId?: string | null,
+  orderId?: string | null
+): Promise<boolean> {
   const cfg = getCashfreeConfig();
   if (!cfg.isConfigured) return true;
 
-  try {
-    const res = await fetch(`${cfg.baseUrl}/links/${encodeURIComponent(qrOrLinkId)}/cancel`, {
-      method: 'POST',
-      headers: getCashfreeHeaders(cfg)
-    });
-    if (res.ok) {
-      console.log(`[Cashfree Link] Cancelled payment link ${qrOrLinkId}`);
-      return true;
+  const cleanQrOrLink = String(qrOrLinkId || '').trim();
+  const cleanOrderId = String(orderId || '').trim();
+  let success = true;
+
+  if (
+    cleanQrOrLink &&
+    !cleanQrOrLink.startsWith('cflink_sim_') &&
+    !cleanQrOrLink.startsWith('qr_sim_') &&
+    !cleanQrOrLink.startsWith('cf_')
+  ) {
+    try {
+      const res = await fetch(`${cfg.baseUrl}/links/${encodeURIComponent(cleanQrOrLink)}/cancel`, {
+        method: 'POST',
+        headers: getCashfreeHeaders(cfg),
+        signal: AbortSignal.timeout(8000)
+      });
+      if (res.ok) {
+        console.log(`[Cashfree Link] Cancelled payment link ${cleanQrOrLink}`);
+      } else {
+        const errText = await res.text().catch(() => '');
+        console.warn(`[Cashfree Link] Could not cancel link ${cleanQrOrLink}:`, errText);
+        success = false;
+      }
+    } catch (err) {
+      console.error(`[Cashfree Link] Error cancelling link ${cleanQrOrLink}:`, err);
+      success = false;
     }
-    const errText = await res.text();
-    console.warn(`[Cashfree Link] Could not cancel link ${qrOrLinkId}:`, errText);
-    return false;
-  } catch (err) {
-    console.error(`[Cashfree Link] Error cancelling link ${qrOrLinkId}:`, err);
-    return false;
   }
+
+  const pgOrderCandidate =
+    cleanOrderId &&
+    !cleanOrderId.startsWith('cf_sim_') &&
+    !cleanOrderId.startsWith('order_sim_') &&
+    !/^\d+$/.test(cleanOrderId) &&
+    !cleanOrderId.startsWith('cflink_')
+      ? cleanOrderId
+      : cleanQrOrLink.startsWith('cf_') && !cleanQrOrLink.startsWith('cf_sim_')
+      ? cleanQrOrLink
+      : '';
+
+  if (pgOrderCandidate) {
+    const terminated = await terminateCashfreeOrder(pgOrderCandidate);
+    if (terminated) {
+      console.log(`[Cashfree Order] Terminated PG order ${pgOrderCandidate}`);
+    }
+  }
+
+  return success;
 }

@@ -477,7 +477,11 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
 
         // Open QR Presentation card
         setActiveQrOrder(data.customOrder);
-        setActionFeedback('Payment QR & link generated successfully! Settlement linked to your Cashfree account.');
+        setActionFeedback(
+          data.customOrder.isSimulated
+            ? 'Test preview QR generated (Cashfree API keys are not configured in this environment).'
+            : 'Live Cashfree QR & Payment Link generated! Settlement linked to your Cashfree account.'
+        );
         setTimeout(() => setActionFeedback(null), 5000);
         if (onOrdersChange) onOrdersChange();
       }
@@ -910,7 +914,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             onClick={() => fetchCustomOrders()}
             className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg text-xs transition-colors cursor-pointer flex items-center gap-1 shadow-sm"
           >
-            <RefreshCw className="w-3 h-3 animate-spin" />
+            <RefreshCw className={`w-3 h-3 ${isLoading ? 'animate-spin' : ''}`} />
             <span>Retry</span>
           </button>
         </div>
@@ -2008,10 +2012,39 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 )}
               </div>
 
+              {/* Cashfree Mode & Reference Badge */}
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                {activeQrOrder.isSimulated ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                    <AlertCircle className="w-3 h-3" />
+                    <span>Test Preview QR (Cashfree Keys Missing)</span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                    <ShieldCheck className="w-3 h-3 text-indigo-600" />
+                    <span>Live Cashfree Gateway</span>
+                  </span>
+                )}
+                {(activeQrOrder.razorpayQrId || activeQrOrder.razorpayOrderId) && (
+                  <span className="text-[10px] font-mono text-slate-400">
+                    Ref: {activeQrOrder.razorpayQrId || activeQrOrder.razorpayOrderId}
+                  </span>
+                )}
+              </div>
+
               {/* UPI & App Notice */}
               <p className="text-[11px] text-slate-500 max-w-xs mx-auto leading-relaxed">
-                Scan with any UPI App: <strong className="text-slate-800">GPay, PhonePe, Paytm, CRED, or BHIM</strong>.
-                Amount is locked to exact order value.
+                {activeQrOrder.paymentLink && /^https?:\/\//i.test(activeQrOrder.paymentLink) ? (
+                  <>
+                    Scan with <strong className="text-slate-800">Phone Camera</strong> or share the{' '}
+                    <strong className="text-slate-800">Cashfree Payment Link</strong> for UPI, GPay, PhonePe, Cards &amp; NetBanking.
+                  </>
+                ) : (
+                  <>
+                    Scan with any UPI App: <strong className="text-slate-800">GPay, PhonePe, Paytm, CRED, or BHIM</strong>.
+                    Amount is locked to exact order value.
+                  </>
+                )}
               </p>
 
               {/* Actions & Links */}
@@ -2050,7 +2083,11 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                     rel="noreferrer"
                     className="w-full bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold py-2 rounded-xl border border-indigo-200 transition-colors flex items-center justify-center gap-1.5 text-xs block"
                   >
-                    <span>Open in UPI Mobile App</span>
+                    <span>
+                      {/^https?:\/\//i.test(activeQrOrder.paymentLink)
+                        ? 'Open Cashfree Payment Page'
+                        : 'Open in UPI Mobile App'}
+                    </span>
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 )}

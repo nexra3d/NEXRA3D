@@ -48,6 +48,7 @@ import * as nimbuspostService from './src/lib/shipping/nimbuspost.js';
 import {
   getCashfreeConfig,
   createCashfreeOrder,
+  getCashfreeOrderSession,
   verifyCashfreeOrderPayment,
   verifyCashfreeWebhookSignature,
   generateCashfreeCustomOrderQr,
@@ -6988,13 +6989,23 @@ app.post(['/api/payments/cashfree/webhook', '/api/webhooks/cashfree'], async (re
     const cfOrderId = orderEntity?.order_id || paymentEntity?.order_id || null;
     const cfPaymentId = paymentEntity?.cf_payment_id ? String(paymentEntity.cf_payment_id) : null;
     const cfLinkId = linkEntity?.link_id || data?.link_id || orderEntity?.order_tags?.link_id || null;
+    const cfLinkNumericId =
+      linkEntity?.cf_link_id || data?.cf_link_id || orderEntity?.order_tags?.cf_link_id
+        ? String(linkEntity?.cf_link_id || data?.cf_link_id || orderEntity?.order_tags?.cf_link_id)
+        : null;
     const customOrderIdFromNotes =
       linkEntity?.link_notes?.custom_order_id ||
       orderEntity?.order_tags?.custom_order_id ||
       data?.link_notes?.custom_order_id ||
       null;
 
-    const paymentStatusStr = String(paymentEntity?.payment_status || orderEntity?.order_status || linkEntity?.link_status || '').toUpperCase();
+    const paymentStatusStr = String(
+      paymentEntity?.payment_status ||
+        orderEntity?.order_status ||
+        linkEntity?.link_status ||
+        data?.link_status ||
+        ''
+    ).toUpperCase();
     const isSuccessEvent =
       eventType.includes('PAYMENT_SUCCESS') ||
       paymentStatusStr === 'SUCCESS' ||
@@ -7023,12 +7034,13 @@ app.post(['/api/payments/cashfree/webhook', '/api/webhooks/cashfree'], async (re
         }
       }
 
-      if (cfOrderId || cfLinkId || customOrderIdFromNotes) {
+      if (cfOrderId || cfLinkId || cfLinkNumericId || customOrderIdFromNotes) {
         const customOrder = await (prisma as any).customOrder.findFirst({
           where: {
             OR: [
-              ...(cfOrderId ? [{ razorpayOrderId: cfOrderId }] : []),
-              ...(cfLinkId ? [{ razorpayQrId: cfLinkId }] : []),
+              ...(cfOrderId ? [{ razorpayOrderId: cfOrderId }, { razorpayQrId: cfOrderId }] : []),
+              ...(cfLinkId ? [{ razorpayQrId: cfLinkId }, { razorpayOrderId: cfLinkId }] : []),
+              ...(cfLinkNumericId ? [{ razorpayOrderId: cfLinkNumericId }] : []),
               ...(customOrderIdFromNotes ? [{ id: customOrderIdFromNotes }] : [])
             ]
           }
@@ -7884,13 +7896,51 @@ app.get('/api/banners', async (req: Request, res: Response) => {
   }
 });
 
+export function isRealCashfreeCustomOrder(ord: any): boolean {
+  const qrId = String(ord?.razorpayQrId || '').trim();
+  const ordId = String(ord?.razorpayOrderId || '').trim();
+  const hasRealQr = Boolean(qrId && !qrId.startsWith('qr_sim_') && !qrId.startsWith('cflink_sim_'));
+  const hasRealOrd = Boolean(ordId && !ordId.startsWith('cf_sim_') && !ordId.startsWith('order_sim_'));
+  return hasRealQr || hasRealOrd;
+}
+
+export function resolvePublicOrigin(req: Request): string {
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (originHeader && /^https?:\/\//i.test(originHeader)) {
+    return originHeader.replace(/\/$/, '');
+  }
+  const referer = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+  if (referer && /^https?:\/\//i.test(referer)) {
+    try {
+      return new URL(referer).origin;
+    } catch {
+      // ignore invalid referer URL
+    }
+  }
+  const xfHost = typeof req.headers['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0].trim()
+    : '';
+  const xfProto = typeof req.headers['x-forwarded-proto'] === 'string'
+    ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+    : 'https';
+  if (xfHost) {
+    return `${xfProto}://${xfHost}`.replace(/\/$/, '');
+  }
+  const host = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+  if (host) {
+    const proto = req.protocol || (host.includes('localhost') || host.startsWith('127.') ? 'http' : 'https');
+    return `${proto}://${host}`.replace(/\/$/, '');
+  }
+  return (process.env.APP_URL || process.env.FRONTEND_URL || '').replace(/\/$/, '');
+}
+
 // Auto-reconcile custom orders with Cashfree to automatically update payment status when customer pays
 export async function autoReconcilePendingCustomOrders(): Promise<void> {
   try {
     const awaitingOrders = await (prisma as any).customOrder.findMany({
       where: {
         paymentStatus: { in: ['AWAITING_PAYMENT', 'EXPIRED'] },
-        razorpayQrId: { not: null }
+        OR: [{ razorpayQrId: { not: null } }, { razorpayOrderId: { not: null } }]
       },
       take: 20,
       orderBy: { createdAt: 'desc' }
@@ -7900,7 +7950,7 @@ export async function autoReconcilePendingCustomOrders(): Promise<void> {
 
     await Promise.allSettled(
       awaitingOrders.map(async (ord: any) => {
-        if (ord.razorpayQrId && !ord.razorpayQrId.startsWith('qr_sim_') && !ord.razorpayQrId.startsWith('cflink_sim_')) {
+        if (isRealCashfreeCustomOrder(ord)) {
           try {
             const check = await checkCashfreeCustomOrderPayment(ord.razorpayQrId, ord.razorpayOrderId);
             if (check.isPaid) {
@@ -7941,7 +7991,7 @@ export async function autoExpirePendingCustomOrders(): Promise<void> {
 
     await Promise.allSettled(
       expiredOrders.map(async (ord: any) => {
-        if (ord.razorpayQrId && !ord.razorpayQrId.startsWith('qr_sim_') && !ord.razorpayQrId.startsWith('cflink_sim_')) {
+        if (isRealCashfreeCustomOrder(ord)) {
           try {
             const check = await checkCashfreeCustomOrderPayment(ord.razorpayQrId, ord.razorpayOrderId);
             if (check.isPaid) {
@@ -9039,7 +9089,7 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
     const parsedValidity = Number(validityMinutes);
     const chosenValidityMinutes = (!isNaN(parsedValidity) && parsedValidity >= 15) ? parsedValidity : (7 * 24 * 60);
 
-    // Generate Dynamic Cashfree Payment Link & QR Code
+    // Generate Dynamic Cashfree Payment Link / Dynamic UPI QR Code
     const qrResult = await generateCashfreeCustomOrderQr({
       orderDbId,
       customerName: customerName.trim(),
@@ -9048,7 +9098,8 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
       description: description ? String(description).trim() : null,
       amount: numAmount,
       deliveryType: deliveryType === 'HOME_DELIVERY' ? 'HOME_DELIVERY' : 'STORE_PICKUP',
-      validityMinutes: chosenValidityMinutes
+      validityMinutes: chosenValidityMinutes,
+      publicOrigin: resolvePublicOrigin(req)
     });
 
     const customOrder = await (prisma as any).customOrder.create({
@@ -9082,12 +9133,119 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
     return res.status(201).json({
       customOrder,
       message: qrResult.isSimulated
-        ? `Custom order created with dynamic QR (Simulated UPI mode, ${validityText}).`
+        ? `Custom order created with test preview QR (Cashfree keys not configured, ${validityText}).`
         : `Custom order created and Cashfree QR / Payment Link activated (${validityText}).`
     });
   } catch (err: any) {
     console.error('Error creating custom order:', err);
     return res.status(500).json({ error: err.message || 'Failed to create custom order' });
+  }
+});
+
+// 3.1 Public Cashfree checkout session & verification for Custom Order direct pay links (/custom-pay/:id)
+app.get('/api/custom-orders/:id/checkout-session', async (req: Request, res: Response) => {
+  try {
+    const cleanId = String(req.params.id || '').trim();
+    const order = await (prisma as any).customOrder.findUnique({ where: { id: cleanId } });
+    if (!order) {
+      return res.status(404).json({ error: 'Custom order not found' });
+    }
+
+    let currentStatus = String(order.paymentStatus || 'AWAITING_PAYMENT').toUpperCase();
+    let paidAt = order.paidAt || null;
+
+    if (currentStatus !== 'PAID' && isRealCashfreeCustomOrder(order)) {
+      const check = await checkCashfreeCustomOrderPayment(order.razorpayQrId, order.razorpayOrderId);
+      if (check.isPaid) {
+        const updated = await (prisma as any).customOrder.update({
+          where: { id: order.id },
+          data: {
+            paymentStatus: 'PAID',
+            paidAt: order.paidAt || new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }
+        });
+        currentStatus = 'PAID';
+        paidAt = updated.paidAt;
+      }
+    }
+
+    const cfg = getCashfreeConfig();
+    let paymentSessionId: string | undefined;
+    const cfOrderCandidate = String(order.razorpayOrderId || order.razorpayQrId || '').trim();
+    if (
+      currentStatus === 'AWAITING_PAYMENT' &&
+      cfOrderCandidate.startsWith('cf_') &&
+      !cfOrderCandidate.startsWith('cf_sim_')
+    ) {
+      const sessionInfo = await getCashfreeOrderSession(cfOrderCandidate);
+      if (sessionInfo?.paymentSessionId) {
+        paymentSessionId = sessionInfo.paymentSessionId;
+      }
+    }
+
+    const firstName = String(order.customerName || 'Customer').trim().split(/\s+/)[0];
+    return res.json({
+      id: order.id,
+      customerFirstName: firstName,
+      customOrderName: order.customOrderName || order.description || `Custom Order ${order.id}`,
+      description: order.description || null,
+      amount: Number(order.amount || 0),
+      deliveryType: order.deliveryType,
+      paymentStatus: currentStatus,
+      expiresAt: order.expiresAt || null,
+      paidAt,
+      paymentLink: order.paymentLink || null,
+      isSimulated: Boolean(order.isSimulated),
+      environment: cfg.environment,
+      cashfreeOrderId: cfOrderCandidate.startsWith('cf_') ? cfOrderCandidate : null,
+      paymentSessionId: paymentSessionId || null
+    });
+  } catch (err: any) {
+    console.error('Error loading custom order checkout session:', err);
+    return res.status(500).json({ error: 'Failed to load custom order payment details' });
+  }
+});
+
+app.post('/api/custom-orders/:id/verify-payment', async (req: Request, res: Response) => {
+  try {
+    const cleanId = String(req.params.id || '').trim();
+    const order = await (prisma as any).customOrder.findUnique({ where: { id: cleanId } });
+    if (!order) {
+      return res.status(404).json({ error: 'Custom order not found' });
+    }
+
+    if (order.paymentStatus === 'PAID') {
+      return res.json({ isPaid: true, paymentStatus: 'PAID', paidAt: order.paidAt });
+    }
+
+    if (isRealCashfreeCustomOrder(order)) {
+      const check = await checkCashfreeCustomOrderPayment(order.razorpayQrId, order.razorpayOrderId);
+      if (check.isPaid) {
+        const updated = await (prisma as any).customOrder.update({
+          where: { id: order.id },
+          data: {
+            paymentStatus: 'PAID',
+            paidAt: order.paidAt || new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }
+        });
+        return res.json({
+          isPaid: true,
+          paymentStatus: 'PAID',
+          paidAt: updated.paidAt,
+          paymentId: check.paymentId || null
+        });
+      }
+    }
+
+    return res.json({
+      isPaid: false,
+      paymentStatus: order.paymentStatus
+    });
+  } catch (err: any) {
+    console.error('Error verifying public custom order payment:', err);
+    return res.status(500).json({ error: 'Failed to verify payment status' });
   }
 });
 
@@ -9108,7 +9266,7 @@ app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, a
     let isPaid = false;
     let paymentDetails: any = null;
 
-    if (order.razorpayQrId && !order.razorpayQrId.startsWith('qr_sim_') && !order.razorpayQrId.startsWith('cflink_sim_')) {
+    if (isRealCashfreeCustomOrder(order)) {
       const check = await checkCashfreeCustomOrderPayment(order.razorpayQrId, order.razorpayOrderId);
       if (check.isPaid) {
         isPaid = true;
@@ -9135,7 +9293,9 @@ app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, a
 
     return res.json({
       customOrder: order,
-      message: order.paymentStatus === 'EXPIRED'
+      message: !isRealCashfreeCustomOrder(order)
+        ? 'Simulated/test QR cannot be auto-verified with Cashfree. Use Mark as Paid for manual offline settlement.'
+        : order.paymentStatus === 'EXPIRED'
         ? 'Payment has not been detected on Cashfree for this QR / Payment Link.'
         : 'Payment has not been credited yet. Status remains Awaiting Payment.'
     });
@@ -9154,8 +9314,8 @@ app.post('/api/admin/custom-orders/:id/cancel', requireAdminMiddleware, async (r
       return res.status(404).json({ error: 'Custom order not found' });
     }
 
-    if (order.razorpayQrId) {
-      await deactivateCashfreeCustomOrder(order.razorpayQrId);
+    if (order.razorpayQrId || order.razorpayOrderId) {
+      await deactivateCashfreeCustomOrder(order.razorpayQrId, order.razorpayOrderId);
     }
 
     const updated = await (prisma as any).customOrder.update({
@@ -9166,7 +9326,7 @@ app.post('/api/admin/custom-orders/:id/cancel', requireAdminMiddleware, async (r
       }
     });
 
-    return res.json({ customOrder: updated, message: 'Custom order cancelled and payment link/QR deactivated.' });
+    return res.json({ customOrder: updated, message: 'Custom order cancelled and Cashfree payment link/order deactivated.' });
   } catch (err: any) {
     console.error('Error cancelling custom order:', err);
     return res.status(500).json({ error: err.message || 'Failed to cancel custom order' });
@@ -9223,8 +9383,8 @@ app.delete('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: R
     }
 
     // Deactivate in Cashfree if still active
-    if (order.razorpayQrId) {
-      await deactivateCashfreeCustomOrder(order.razorpayQrId).catch(() => {});
+    if (order.razorpayQrId || order.razorpayOrderId) {
+      await deactivateCashfreeCustomOrder(order.razorpayQrId, order.razorpayOrderId).catch(() => {});
     }
 
     await (prisma as any).customOrder.delete({

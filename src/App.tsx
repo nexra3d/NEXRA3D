@@ -41,6 +41,7 @@ const UnauthorizedPage = lazy(() => import('./components/UnauthorizedPage').then
 const CartPage = lazy(() => import('./components/CartPage').then((m) => ({ default: m.CartPage })));
 const WishlistPage = lazy(() => import('./components/WishlistPage').then((m) => ({ default: m.WishlistPage })));
 const AdminLoginPage = lazy(() => import('./components/AdminLoginPage').then((m) => ({ default: m.AdminLoginPage })));
+const CustomOrderPayPage = lazy(() => import('./components/CustomOrderPayPage').then((m) => ({ default: m.CustomOrderPayPage })));
 
 // Code Splitting: Admin Dashboard (240KB+ component lazy-loaded strictly on admin launch)
 const AdminDashboard = lazy(() => import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard })));
@@ -92,6 +93,7 @@ type ViewType =
   | 'unauthorized'
   | 'cart'
   | 'wishlist'
+  | 'custom-pay'
   | 'admin';
 
 const VIEW_METADATA: Record<ViewType, { title: string; description: string }> = {
@@ -163,6 +165,10 @@ const VIEW_METADATA: Record<ViewType, { title: string; description: string }> = 
     title: 'My Wishlist | NEXRA 3D',
     description: 'View and manage your saved custom 3D printed creations and favorite products.'
   },
+  'custom-pay': {
+    title: 'Custom Order Payment | NEXRA 3D',
+    description: 'Complete your custom 3D printing order payment securely via Cashfree.'
+  },
   admin: {
     title: 'Admin Portal | NEXRA 3D',
     description: 'NEXRA 3D store administration, catalog management, customer orders, and live shipping analytics.'
@@ -187,6 +193,7 @@ const viewToPathMap: Record<ViewType, string> = {
   unauthorized: '/unauthorized',
   cart: '/cart',
   wishlist: '/wishlist',
+  'custom-pay': '/custom-pay',
   admin: '/admin'
 };
 
@@ -202,6 +209,7 @@ const getViewFromPath = (pathname: string, hash: string = ''): ViewType => {
 
   if (cleanPath === '/admin') return 'admin';
   if (cleanPath === '/shop') return 'shop';
+  if (cleanPath.startsWith('/custom-pay/')) return 'custom-pay';
   if (cleanPath === '/custom-orders' || cleanPath === '/customorders' || cleanPath.startsWith('/custom-orders/')) return 'custom-orders';
   if (cleanPath === '/aerospace') return 'aerospace';
   if (cleanPath === '/services') return 'services';
@@ -336,7 +344,7 @@ export default function App() {
 
   // Dynamic Page Title & SEO synchronization for all views & active items
   const activeMeta = VIEW_METADATA[currentView] || VIEW_METADATA.home;
-  const isPrivateView = ['admin', 'cart', 'wishlist', 'account', 'login', 'register', 'forgot-password', 'reset-password', 'unauthorized'].includes(currentView);
+  const isPrivateView = ['admin', 'cart', 'wishlist', 'account', 'custom-pay', 'login', 'register', 'forgot-password', 'reset-password', 'unauthorized'].includes(currentView);
 
   // Category-specific SEO when on shop page
   const selectedCat = (currentView === 'shop' && filters.categoryId)
@@ -894,7 +902,8 @@ export default function App() {
     if (
       window.location.pathname !== targetPath &&
       currentView !== 'service-detail' &&
-      !(currentView === 'custom-orders' && window.location.pathname.startsWith('/custom-orders/'))
+      !(currentView === 'custom-orders' && window.location.pathname.startsWith('/custom-orders/')) &&
+      !(currentView === 'custom-pay' && window.location.pathname.startsWith('/custom-pay/'))
     ) {
       window.history.pushState(null, '', targetPath + search);
     }
@@ -1776,6 +1785,15 @@ export default function App() {
               setCurrentView('login');
             }
           }}
+        />
+      )}
+
+      {currentView === 'custom-pay' && (
+        <CustomOrderPayPage
+          orderId={decodeURIComponent(
+            window.location.pathname.replace(/^\/custom-pay\//i, '').replace(/\/$/, '')
+          )}
+          onNavigateHome={() => setCurrentView('home')}
         />
       )}
 
