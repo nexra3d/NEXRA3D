@@ -2133,6 +2133,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
+          {integrationsStatus.some((s) => s.id === 'database' && !s.configured) && (
+            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+              <div className="flex items-start gap-3">
+                <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div className="text-xs text-amber-900">
+                  <strong className="font-extrabold block text-amber-950">
+                    In-Memory Fallback Active (Database Not Connected)
+                  </strong>
+                  <span>
+                    {integrationsStatus.find((s) => s.id === 'database')?.statusText ||
+                      'DATABASE_URL is missing or unreachable. Showing sample catalog & local data.'}{' '}
+                    Add <code className="font-mono bg-amber-100 px-1 rounded">DATABASE_URL</code> in your environment settings to load your live PostgreSQL / Supabase records.
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('integrations')}
+                className="shrink-0 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold px-3.5 py-2 rounded-xl cursor-pointer transition-colors"
+              >
+                Check Setup Status
+              </button>
+            </div>
+          )}
           {activeTab === 'privacy' && <AdminPrivacyTab />}
           {activeTab === 'custom-orders' && (
             <CustomOrdersPanel

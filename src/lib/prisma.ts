@@ -18,13 +18,32 @@ try {
 
 import { PrismaClient } from '@prisma/client';
 import { memoryStore } from './memoryDb.js';
-import { supabaseAdmin, isSupabaseConfigured } from './supabase.js';
+import { supabaseAdmin, getSupabaseAdmin, isSupabaseConfigured } from './supabase.js';
 
 const globalForPrisma = globalThis as unknown as {
   prisma?: PrismaClient;
 };
 
-const dbUrl = (
+function sanitizeDbError(message: string): string {
+  return String(message || '')
+    .replace(/postgres(?:ql)?:\/\/[^@\s]+@/gi, 'postgresql://***:***@')
+    .slice(0, 300);
+}
+
+function normalizeDatabaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (
+    (trimmed.includes(':6543') || trimmed.includes('pooler.supabase.com')) &&
+    !/[?&]pgbouncer=true/i.test(trimmed)
+  ) {
+    const separator = trimmed.includes('?') ? '&' : '?';
+    return `${trimmed}${separator}pgbouncer=true`;
+  }
+  return trimmed;
+}
+
+const rawDbUrl = (
   process.env.DATABASE_URL ||
   process.env.DIRECT_URL ||
   process.env.POSTGRES_URL ||
@@ -34,15 +53,56 @@ const dbUrl = (
 ).trim();
 
 const isPlaceholderDbUrl =
-  !dbUrl ||
-  dbUrl.includes('user:password') ||
-  dbUrl.startsWith('file:') ||
-  dbUrl.includes('sample');
+  !rawDbUrl ||
+  rawDbUrl.includes('user:password') ||
+  rawDbUrl.startsWith('file:') ||
+  rawDbUrl.includes('sample');
 
 const hasDatabaseUrl = !isPlaceholderDbUrl;
+const dbUrl = hasDatabaseUrl ? normalizeDatabaseUrl(rawDbUrl) : '';
 
-if (hasDatabaseUrl && !process.env.DATABASE_URL) {
+if (hasDatabaseUrl) {
   process.env.DATABASE_URL = dbUrl;
+}
+
+let lastDbError: string | null = hasDatabaseUrl
+  ? null
+  : 'DATABASE_URL environment variable is not configured.';
+
+export async function getDatabaseStatus(): Promise<{
+  configured: boolean;
+  connected: boolean;
+  mode: 'postgresql' | 'memory_fallback';
+  error: string | null;
+}> {
+  if (!hasDatabaseUrl) {
+    return {
+      configured: false,
+      connected: false,
+      mode: 'memory_fallback',
+      error: 'DATABASE_URL is not configured in environment variables. Running in local fallback mode with sample data.'
+    };
+  }
+
+  try {
+    await rawPrisma.$queryRawUnsafe('SELECT 1');
+    lastDbError = null;
+    return {
+      configured: true,
+      connected: true,
+      mode: 'postgresql',
+      error: null
+    };
+  } catch (err: any) {
+    const msg = sanitizeDbError(err?.message || String(err));
+    lastDbError = msg;
+    return {
+      configured: true,
+      connected: false,
+      mode: 'memory_fallback',
+      error: msg
+    };
+  }
 }
 
 let rawPrisma: any;
@@ -53,8 +113,9 @@ try {
       datasources: hasDatabaseUrl ? { db: { url: dbUrl } } : undefined,
       log: ['error'],
     });
-} catch (e) {
+} catch (e: any) {
   console.warn('[AI Studio] PrismaClient initialization warning:', e);
+  lastDbError = sanitizeDbError(e?.message || String(e));
   rawPrisma = {};
 }
 
@@ -669,10 +730,11 @@ async function executeResilientCustomOrderQuery(prop: string, args: any[]): Prom
   }
 
   // Strategy 2: Direct Supabase PostgREST client if configured
-  if (isSupabaseConfigured && supabaseAdmin) {
+  const adminClientForOrders = supabaseAdmin || (await getSupabaseAdmin().catch(() => null));
+  if (isSupabaseConfigured && adminClientForOrders) {
     try {
       if (prop === 'findMany') {
-        const { data, error } = await (supabaseAdmin as any).from('custom_orders').select('*');
+        const { data, error } = await (adminClientForOrders as any).from('custom_orders').select('*');
         if (!error && Array.isArray(data) && data.length > 0) {
           let list = data.map(normalizeCustomOrder);
           const filter = args[0]?.where;
@@ -690,7 +752,7 @@ async function executeResilientCustomOrderQuery(prop: string, args: any[]): Prom
       } else if (prop === 'findUnique' || prop === 'findFirst') {
         const whereId = args[0]?.where?.id;
         if (whereId) {
-          const { data, error } = await (supabaseAdmin as any).from('custom_orders').select('*').eq('id', whereId).maybeSingle();
+          const { data, error } = await (adminClientForOrders as any).from('custom_orders').select('*').eq('id', whereId).maybeSingle();
           if (!error && data) return normalizeCustomOrder(data);
         }
       } else if (prop === 'create') {
@@ -700,14 +762,14 @@ async function executeResilientCustomOrderQuery(prop: string, args: any[]): Prom
           const col = CUSTOM_ORDER_DB_COLUMN_MAP[k] || k;
           supaData[col] = v;
         }
-        let { data: created, error } = await (supabaseAdmin as any).from('custom_orders').insert(supaData).select().maybeSingle();
+        let { data: created, error } = await (adminClientForOrders as any).from('custom_orders').insert(supaData).select().maybeSingle();
         if (error) {
           // Retry with direct camelCase keys
           const camelData: any = {};
           for (const [k, v] of Object.entries(clean)) {
             camelData[k] = v;
           }
-          const retry = await (supabaseAdmin as any).from('custom_orders').insert(camelData).select().maybeSingle();
+          const retry = await (adminClientForOrders as any).from('custom_orders').insert(camelData).select().maybeSingle();
           if (!retry.error && retry.data) {
             created = retry.data;
             error = null;
@@ -727,14 +789,14 @@ async function executeResilientCustomOrderQuery(prop: string, args: any[]): Prom
           supaData[col] = v;
         }
         if (whereId) {
-          let { data: updated, error } = await (supabaseAdmin as any).from('custom_orders').update(supaData).eq('id', whereId).select().maybeSingle();
+          let { data: updated, error } = await (adminClientForOrders as any).from('custom_orders').update(supaData).eq('id', whereId).select().maybeSingle();
           if (error) {
             // Retry with direct camelCase keys
             const camelData: any = {};
             for (const [k, v] of Object.entries(clean)) {
               camelData[k] = v;
             }
-            const retry = await (supabaseAdmin as any).from('custom_orders').update(camelData).eq('id', whereId).select().maybeSingle();
+            const retry = await (adminClientForOrders as any).from('custom_orders').update(camelData).eq('id', whereId).select().maybeSingle();
             if (!retry.error && retry.data) {
               updated = retry.data;
               error = null;
@@ -749,7 +811,7 @@ async function executeResilientCustomOrderQuery(prop: string, args: any[]): Prom
       } else if (prop === 'delete') {
         const whereId = args[0]?.where?.id;
         if (whereId) {
-          await (supabaseAdmin as any).from('custom_orders').delete().eq('id', whereId);
+          await (adminClientForOrders as any).from('custom_orders').delete().eq('id', whereId);
           try { await (memoryHandler as any).delete({ where: { id: whereId } }); } catch (_) {}
           return { id: whereId };
         }
@@ -1005,10 +1067,11 @@ async function executeResilientCustomOrderReviewQuery(prop: string, args: any[])
     }
   }
 
-  if (isSupabaseConfigured && supabaseAdmin) {
+  const adminClientForReviews = supabaseAdmin || (await getSupabaseAdmin().catch(() => null));
+  if (isSupabaseConfigured && adminClientForReviews) {
     try {
       if (prop === 'findMany') {
-        const { data, error } = await (supabaseAdmin as any).from('custom_order_reviews').select('*');
+        const { data, error } = await (adminClientForReviews as any).from('custom_order_reviews').select('*');
         if (!error && Array.isArray(data) && data.length > 0) {
           let list = data.map(normalizeCustomOrderReview);
           const filter = args[0]?.where;
@@ -1024,7 +1087,7 @@ async function executeResilientCustomOrderReviewQuery(prop: string, args: any[])
         }
       } else if (prop === 'create') {
         const itemData = cleanPrismaCustomOrderReviewData(args[0]?.data);
-        const { data: created, error } = await (supabaseAdmin as any).from('custom_order_reviews').insert(itemData).select().maybeSingle();
+        const { data: created, error } = await (adminClientForReviews as any).from('custom_order_reviews').insert(itemData).select().maybeSingle();
         if (!error && created) {
           const normalized = normalizeCustomOrderReview(created);
           try { await (memoryHandler as any).create({ data: itemData }); } catch (_) {}
@@ -1034,7 +1097,7 @@ async function executeResilientCustomOrderReviewQuery(prop: string, args: any[])
         const whereId = args[0]?.where?.id;
         const itemData = cleanPrismaCustomOrderReviewData(args[0]?.data);
         if (whereId) {
-          const { data: updated, error } = await (supabaseAdmin as any).from('custom_order_reviews').update(itemData).eq('id', whereId).select().maybeSingle();
+          const { data: updated, error } = await (adminClientForReviews as any).from('custom_order_reviews').update(itemData).eq('id', whereId).select().maybeSingle();
           if (!error && updated) {
             const normalized = normalizeCustomOrderReview(updated);
             try { await (memoryHandler as any).update({ where: { id: whereId }, data: itemData }); } catch (_) {}
@@ -1044,7 +1107,7 @@ async function executeResilientCustomOrderReviewQuery(prop: string, args: any[])
       } else if (prop === 'delete') {
         const whereId = args[0]?.where?.id;
         if (whereId) {
-          await (supabaseAdmin as any).from('custom_order_reviews').delete().eq('id', whereId);
+          await (adminClientForReviews as any).from('custom_order_reviews').delete().eq('id', whereId);
           try { await (memoryHandler as any).delete({ where: { id: whereId } }); } catch (_) {}
           return { id: whereId };
         }
@@ -1111,11 +1174,13 @@ function createModelProxy(modelName: string | symbol) {
 
         for (let attempt = 0; attempt <= backoffs.length; attempt++) {
           try {
-            return await rawModel[prop](...args);
+            const result = await rawModel[prop](...args);
+            lastDbError = null;
+            return result;
           } catch (err: any) {
             lastError = err;
             const queryName = `${modelName}.${prop}`;
-            const errorMessage = err?.message || String(err);
+            const errorMessage = sanitizeDbError(err?.message || String(err));
             const timestamp = new Date().toISOString();
 
             // Check if table is missing in database (Prisma P2021 or Postgres relation does not exist)
@@ -1128,9 +1193,12 @@ function createModelProxy(modelName: string | symbol) {
               console.warn(`[${timestamp}] Table for model '${modelName}' is missing in database. Attempting auto-creation...`);
               try {
                 await ensureDbSchema();
-                return await rawModel[prop](...args);
+                const retryResult = await rawModel[prop](...args);
+                lastDbError = null;
+                return retryResult;
               } catch (retryErr: any) {
-                console.warn(`[${timestamp}] Auto-creation failed or query retry failed: ${retryErr?.message}. Falling back to memory store for ${queryName}.`);
+                lastDbError = sanitizeDbError(retryErr?.message || String(retryErr));
+                console.warn(`[${timestamp}] Auto-creation failed or query retry failed: ${lastDbError}. Falling back to memory store for ${queryName}.`);
                 const fn = (memoryHandler as any)[prop];
                 if (typeof fn === 'function') {
                   return fn(...args);
@@ -1152,6 +1220,7 @@ function createModelProxy(modelName: string | symbol) {
               errorMessage.toLowerCase().includes('authentication failed');
 
             if (isDbConnectionFailure) {
+              lastDbError = errorMessage;
               console.warn(`[${timestamp}] Database connection failure in ${queryName}: ${errorMessage}. Serving from high-resilience memory store.`);
               const fn = (memoryHandler as any)[prop];
               if (typeof fn === 'function') {
@@ -1185,6 +1254,7 @@ function createModelProxy(modelName: string | symbol) {
         }
 
         // Final fallback: If remote database query failed completely, serve from memory store
+        lastDbError = sanitizeDbError(lastError?.message || 'Database query failed after retries');
         const fallbackFn = (memoryHandler as any)[prop];
         if (typeof fallbackFn === 'function') {
           console.warn(`[${new Date().toISOString()}] Failover triggered for ${modelName}.${prop}. Serving from in-memory fallback store.`);

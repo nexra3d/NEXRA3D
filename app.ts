@@ -7,7 +7,7 @@ const BCRYPT_SALT_ROUNDS = (process.env.NODE_ENV === 'test' || process.env.VITES
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import multer from 'multer';
-import { prisma } from './src/lib/prisma.js';
+import { prisma, getDatabaseStatus } from './src/lib/prisma.js';
 import { sendEmail } from './src/lib/resend.js';
 import { uploadImageToCloudinary, deleteImageFromCloudinary, getCloudinaryConfig } from './src/lib/cloudinary.js';
 import {
@@ -1634,14 +1634,24 @@ app.get('/sitemap.xml', async (req: Request, res: Response) => {
   }
 });
 
-// API Health Check (Sanitized to not leak customer/user count telemetry)
+// API Health Check (Reports accurate database connectivity without leaking PII or credentials)
 app.get('/api/health', async (req: Request, res: Response) => {
   try {
-    const productCount = await prisma.product.count();
+    const [dbStatus, productCount] = await Promise.all([
+      getDatabaseStatus(),
+      prisma.product.count()
+    ]);
     res.json({
       status: 'ok',
       timestamp: new Date().toISOString(),
-      database: 'connected',
+      database: dbStatus.connected
+        ? 'connected'
+        : dbStatus.configured
+        ? 'connection_error'
+        : 'not_configured_memory_fallback',
+      databaseConfigured: dbStatus.configured,
+      databaseMode: dbStatus.mode,
+      ...(dbStatus.error && !dbStatus.connected ? { databaseNotice: dbStatus.error } : {}),
       productCount
     });
   } catch (err: any) {
@@ -1652,9 +1662,25 @@ app.get('/api/health', async (req: Request, res: Response) => {
 // Database Test Route (Restricted to Administrators)
 app.get('/api/db-test', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
+    const dbStatus = await getDatabaseStatus();
+    if (!dbStatus.connected) {
+      return res.status(503).json({
+        success: false,
+        configured: dbStatus.configured,
+        mode: dbStatus.mode,
+        message: dbStatus.configured
+          ? 'PostgreSQL connection failed. Serving fallback in-memory sample data.'
+          : 'DATABASE_URL is not configured. Serving local in-memory sample data.',
+        error: dbStatus.error,
+        timestamp: new Date().toISOString()
+      });
+    }
+
     const userCount = await prisma.user.count();
     res.json({
       success: true,
+      configured: true,
+      mode: 'postgresql',
       message: 'Database connection verified successfully via Prisma ORM!',
       orm: 'Prisma',
       userCount,
@@ -1670,13 +1696,53 @@ app.get('/api/db-test', requireAdminMiddleware, async (req: Request, res: Respon
 });
 
 // Diagnostic Integrations Status Route (Restricted to Administrators)
-app.get('/api/integrations/status', requireAdminMiddleware, (req: Request, res: Response) => {
+app.get('/api/integrations/status', requireAdminMiddleware, async (req: Request, res: Response) => {
+  const dbStatus = await getDatabaseStatus();
+  const cfConfigured = getCashfreeConfig().isConfigured;
+  const cloudConfigured = getCloudinaryConfig().configured;
+  const sbUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+  const sbKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || '';
+  const sbConfigured = Boolean(sbUrl && sbKey && !sbUrl.includes('example.supabase.co'));
+
   res.json({
     developmentMode: process.env.NODE_ENV !== 'production',
     services: [
-      { id: 'database', name: 'Database (Prisma)', configured: true, description: 'PostgreSQL / Prisma ORM' },
-      { id: 'cashfree', name: 'Cashfree Payment Gateway', configured: getCashfreeConfig().isConfigured, description: 'Payments & UPI QR' },
-      { id: 'cloudinary', name: 'Cloudinary CDN', configured: getCloudinaryConfig().configured, description: 'Media' }
+      {
+        id: 'database',
+        name: 'Database (PostgreSQL / Prisma)',
+        configured: dbStatus.connected,
+        envVar: 'DATABASE_URL',
+        statusText: dbStatus.connected
+          ? 'Connected to live PostgreSQL database'
+          : dbStatus.configured
+          ? `Connection failed (${dbStatus.error || 'fallback active'})`
+          : 'Not configured — running on in-memory sample catalog',
+        description: 'PostgreSQL / Supabase DB'
+      },
+      {
+        id: 'supabase',
+        name: 'Supabase Auth (Google OAuth)',
+        configured: sbConfigured,
+        envVar: 'SUPABASE_URL + SUPABASE_ANON_KEY',
+        statusText: sbConfigured ? 'Configured & active' : 'Not configured — Google OAuth disabled',
+        description: 'Authentication & OAuth'
+      },
+      {
+        id: 'cashfree',
+        name: 'Cashfree Payment Gateway',
+        configured: cfConfigured,
+        envVar: 'CASHFREE_APP_ID + CASHFREE_SECRET_KEY',
+        statusText: cfConfigured ? `Live (${getCashfreeConfig().environment})` : 'Sandbox / simulated fallback active',
+        description: 'Payments & UPI QR'
+      },
+      {
+        id: 'cloudinary',
+        name: 'Cloudinary CDN',
+        configured: cloudConfigured,
+        envVar: 'CLOUDINARY_CLOUD_NAME',
+        statusText: cloudConfigured ? 'Connected' : 'Local / URL image fallback active',
+        description: 'Media'
+      }
     ]
   });
 });

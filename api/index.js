@@ -753,6 +753,7 @@ var MemoryStore = class {
     this.loadFromSnapshot();
   }
   loadFromSnapshot() {
+    if (process.env.VITEST || process.env.NODE_ENV === "test") return;
     try {
       if (fs.existsSync(this.snapshotFilePath)) {
         const raw = fs.readFileSync(this.snapshotFilePath, "utf8");
@@ -784,6 +785,7 @@ var MemoryStore = class {
     }
   }
   persistToSnapshot() {
+    if (process.env.VITEST || process.env.NODE_ENV === "test") return;
     try {
       const dirPath = path.dirname(this.snapshotFilePath);
       if (!fs.existsSync(dirPath)) {
@@ -1854,6 +1856,7 @@ if (typeof window !== "undefined" && !isSupabaseConfigured) {
 
 // src/lib/supabase.ts
 var _clientPromise = null;
+var _adminPromise = null;
 var supabase = null;
 var supabaseAdmin = null;
 async function getSupabaseClient() {
@@ -1875,6 +1878,22 @@ async function getSupabaseClient() {
     });
   }
   return _clientPromise;
+}
+async function getSupabaseAdmin() {
+  if (!isSupabaseConfigured) {
+    await ensureSupabaseConfig();
+  }
+  if (!isSupabaseConfigured) return null;
+  const key = supabaseServiceKey || supabaseAnonKey;
+  if (!key) return null;
+  if (!_adminPromise) {
+    _adminPromise = import("@supabase/supabase-js").then(({ createClient }) => {
+      const admin = createClient(supabaseUrl, key);
+      supabaseAdmin = admin;
+      return admin;
+    });
+  }
+  return _adminPromise;
 }
 if (typeof window !== "undefined") {
   ensureSupabaseConfig().then((configured) => {
@@ -1901,11 +1920,54 @@ try {
 } catch (_) {
 }
 var globalForPrisma = globalThis;
-var dbUrl = (process.env.DATABASE_URL || process.env.DIRECT_URL || process.env.POSTGRES_URL || process.env.POSTGRES_PRISMA_URL || process.env.SUPABASE_DB_URL || "").trim();
-var isPlaceholderDbUrl = !dbUrl || dbUrl.includes("user:password") || dbUrl.startsWith("file:") || dbUrl.includes("sample");
+function sanitizeDbError(message) {
+  return String(message || "").replace(/postgres(?:ql)?:\/\/[^@\s]+@/gi, "postgresql://***:***@").slice(0, 300);
+}
+function normalizeDatabaseUrl(rawUrl) {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  if ((trimmed.includes(":6543") || trimmed.includes("pooler.supabase.com")) && !/[?&]pgbouncer=true/i.test(trimmed)) {
+    const separator = trimmed.includes("?") ? "&" : "?";
+    return `${trimmed}${separator}pgbouncer=true`;
+  }
+  return trimmed;
+}
+var rawDbUrl = (process.env.DATABASE_URL || process.env.DIRECT_URL || process.env.POSTGRES_URL || process.env.POSTGRES_PRISMA_URL || process.env.SUPABASE_DB_URL || "").trim();
+var isPlaceholderDbUrl = !rawDbUrl || rawDbUrl.includes("user:password") || rawDbUrl.startsWith("file:") || rawDbUrl.includes("sample");
 var hasDatabaseUrl = !isPlaceholderDbUrl;
-if (hasDatabaseUrl && !process.env.DATABASE_URL) {
+var dbUrl = hasDatabaseUrl ? normalizeDatabaseUrl(rawDbUrl) : "";
+if (hasDatabaseUrl) {
   process.env.DATABASE_URL = dbUrl;
+}
+var lastDbError = hasDatabaseUrl ? null : "DATABASE_URL environment variable is not configured.";
+async function getDatabaseStatus() {
+  if (!hasDatabaseUrl) {
+    return {
+      configured: false,
+      connected: false,
+      mode: "memory_fallback",
+      error: "DATABASE_URL is not configured in environment variables. Running in local fallback mode with sample data."
+    };
+  }
+  try {
+    await rawPrisma.$queryRawUnsafe("SELECT 1");
+    lastDbError = null;
+    return {
+      configured: true,
+      connected: true,
+      mode: "postgresql",
+      error: null
+    };
+  } catch (err) {
+    const msg = sanitizeDbError(err?.message || String(err));
+    lastDbError = msg;
+    return {
+      configured: true,
+      connected: false,
+      mode: "memory_fallback",
+      error: msg
+    };
+  }
 }
 var rawPrisma;
 try {
@@ -1915,6 +1977,7 @@ try {
   });
 } catch (e) {
   console.warn("[AI Studio] PrismaClient initialization warning:", e);
+  lastDbError = sanitizeDbError(e?.message || String(e));
   rawPrisma = {};
 }
 if (process.env.NODE_ENV !== "production") {
@@ -2510,10 +2573,11 @@ async function executeResilientCustomOrderQuery(prop, args) {
       }
     }
   }
-  if (isSupabaseConfigured && supabaseAdmin) {
+  const adminClientForOrders = supabaseAdmin || await getSupabaseAdmin().catch(() => null);
+  if (isSupabaseConfigured && adminClientForOrders) {
     try {
       if (prop === "findMany") {
-        const { data, error } = await supabaseAdmin.from("custom_orders").select("*");
+        const { data, error } = await adminClientForOrders.from("custom_orders").select("*");
         if (!error && Array.isArray(data) && data.length > 0) {
           let list = data.map(normalizeCustomOrder);
           const filter = args[0]?.where;
@@ -2531,7 +2595,7 @@ async function executeResilientCustomOrderQuery(prop, args) {
       } else if (prop === "findUnique" || prop === "findFirst") {
         const whereId = args[0]?.where?.id;
         if (whereId) {
-          const { data, error } = await supabaseAdmin.from("custom_orders").select("*").eq("id", whereId).maybeSingle();
+          const { data, error } = await adminClientForOrders.from("custom_orders").select("*").eq("id", whereId).maybeSingle();
           if (!error && data) return normalizeCustomOrder(data);
         }
       } else if (prop === "create") {
@@ -2541,13 +2605,13 @@ async function executeResilientCustomOrderQuery(prop, args) {
           const col = CUSTOM_ORDER_DB_COLUMN_MAP[k] || k;
           supaData[col] = v;
         }
-        let { data: created, error } = await supabaseAdmin.from("custom_orders").insert(supaData).select().maybeSingle();
+        let { data: created, error } = await adminClientForOrders.from("custom_orders").insert(supaData).select().maybeSingle();
         if (error) {
           const camelData = {};
           for (const [k, v] of Object.entries(clean)) {
             camelData[k] = v;
           }
-          const retry = await supabaseAdmin.from("custom_orders").insert(camelData).select().maybeSingle();
+          const retry = await adminClientForOrders.from("custom_orders").insert(camelData).select().maybeSingle();
           if (!retry.error && retry.data) {
             created = retry.data;
             error = null;
@@ -2570,13 +2634,13 @@ async function executeResilientCustomOrderQuery(prop, args) {
           supaData[col] = v;
         }
         if (whereId) {
-          let { data: updated, error } = await supabaseAdmin.from("custom_orders").update(supaData).eq("id", whereId).select().maybeSingle();
+          let { data: updated, error } = await adminClientForOrders.from("custom_orders").update(supaData).eq("id", whereId).select().maybeSingle();
           if (error) {
             const camelData = {};
             for (const [k, v] of Object.entries(clean)) {
               camelData[k] = v;
             }
-            const retry = await supabaseAdmin.from("custom_orders").update(camelData).eq("id", whereId).select().maybeSingle();
+            const retry = await adminClientForOrders.from("custom_orders").update(camelData).eq("id", whereId).select().maybeSingle();
             if (!retry.error && retry.data) {
               updated = retry.data;
               error = null;
@@ -2594,7 +2658,7 @@ async function executeResilientCustomOrderQuery(prop, args) {
       } else if (prop === "delete") {
         const whereId = args[0]?.where?.id;
         if (whereId) {
-          await supabaseAdmin.from("custom_orders").delete().eq("id", whereId);
+          await adminClientForOrders.from("custom_orders").delete().eq("id", whereId);
           try {
             await memoryHandler.delete({ where: { id: whereId } });
           } catch (_) {
@@ -2855,10 +2919,11 @@ async function executeResilientCustomOrderReviewQuery(prop, args) {
       }
     }
   }
-  if (isSupabaseConfigured && supabaseAdmin) {
+  const adminClientForReviews = supabaseAdmin || await getSupabaseAdmin().catch(() => null);
+  if (isSupabaseConfigured && adminClientForReviews) {
     try {
       if (prop === "findMany") {
-        const { data, error } = await supabaseAdmin.from("custom_order_reviews").select("*");
+        const { data, error } = await adminClientForReviews.from("custom_order_reviews").select("*");
         if (!error && Array.isArray(data) && data.length > 0) {
           let list = data.map(normalizeCustomOrderReview);
           const filter = args[0]?.where;
@@ -2874,7 +2939,7 @@ async function executeResilientCustomOrderReviewQuery(prop, args) {
         }
       } else if (prop === "create") {
         const itemData = cleanPrismaCustomOrderReviewData(args[0]?.data);
-        const { data: created, error } = await supabaseAdmin.from("custom_order_reviews").insert(itemData).select().maybeSingle();
+        const { data: created, error } = await adminClientForReviews.from("custom_order_reviews").insert(itemData).select().maybeSingle();
         if (!error && created) {
           const normalized = normalizeCustomOrderReview(created);
           try {
@@ -2887,7 +2952,7 @@ async function executeResilientCustomOrderReviewQuery(prop, args) {
         const whereId = args[0]?.where?.id;
         const itemData = cleanPrismaCustomOrderReviewData(args[0]?.data);
         if (whereId) {
-          const { data: updated, error } = await supabaseAdmin.from("custom_order_reviews").update(itemData).eq("id", whereId).select().maybeSingle();
+          const { data: updated, error } = await adminClientForReviews.from("custom_order_reviews").update(itemData).eq("id", whereId).select().maybeSingle();
           if (!error && updated) {
             const normalized = normalizeCustomOrderReview(updated);
             try {
@@ -2900,7 +2965,7 @@ async function executeResilientCustomOrderReviewQuery(prop, args) {
       } else if (prop === "delete") {
         const whereId = args[0]?.where?.id;
         if (whereId) {
-          await supabaseAdmin.from("custom_order_reviews").delete().eq("id", whereId);
+          await adminClientForReviews.from("custom_order_reviews").delete().eq("id", whereId);
           try {
             await memoryHandler.delete({ where: { id: whereId } });
           } catch (_) {
@@ -2961,20 +3026,25 @@ function createModelProxy(modelName) {
         let lastError;
         for (let attempt = 0; attempt <= backoffs.length; attempt++) {
           try {
-            return await rawModel[prop](...args);
+            const result = await rawModel[prop](...args);
+            lastDbError = null;
+            return result;
           } catch (err) {
             lastError = err;
             const queryName = `${modelName}.${prop}`;
-            const errorMessage = err?.message || String(err);
+            const errorMessage = sanitizeDbError(err?.message || String(err));
             const timestamp = (/* @__PURE__ */ new Date()).toISOString();
             const isTableMissing = err?.code === "P2021" || errorMessage.toLowerCase().includes("does not exist") || errorMessage.toLowerCase().includes("relation") && errorMessage.toLowerCase().includes("does not exist");
             if (isTableMissing) {
               console.warn(`[${timestamp}] Table for model '${modelName}' is missing in database. Attempting auto-creation...`);
               try {
                 await ensureDbSchema();
-                return await rawModel[prop](...args);
+                const retryResult = await rawModel[prop](...args);
+                lastDbError = null;
+                return retryResult;
               } catch (retryErr) {
-                console.warn(`[${timestamp}] Auto-creation failed or query retry failed: ${retryErr?.message}. Falling back to memory store for ${queryName}.`);
+                lastDbError = sanitizeDbError(retryErr?.message || String(retryErr));
+                console.warn(`[${timestamp}] Auto-creation failed or query retry failed: ${lastDbError}. Falling back to memory store for ${queryName}.`);
                 const fn = memoryHandler[prop];
                 if (typeof fn === "function") {
                   return fn(...args);
@@ -2983,6 +3053,7 @@ function createModelProxy(modelName) {
             }
             const isDbConnectionFailure = err?.name === "PrismaClientInitializationError" || err?.name === "PrismaClientRustPanicError" || typeof err?.code === "string" && (err.code.startsWith("P1") || err.code === "P2021") || errorMessage.toLowerCase().includes("can't reach database server") || errorMessage.toLowerCase().includes("connection refused") || errorMessage.toLowerCase().includes("connection terminated") || errorMessage.toLowerCase().includes("connection timeout") || errorMessage.toLowerCase().includes("timed out") || errorMessage.toLowerCase().includes("database does not exist") || errorMessage.toLowerCase().includes("authentication failed");
             if (isDbConnectionFailure) {
+              lastDbError = errorMessage;
               console.warn(`[${timestamp}] Database connection failure in ${queryName}: ${errorMessage}. Serving from high-resilience memory store.`);
               const fn = memoryHandler[prop];
               if (typeof fn === "function") {
@@ -3007,6 +3078,7 @@ function createModelProxy(modelName) {
             }
           }
         }
+        lastDbError = sanitizeDbError(lastError?.message || "Database query failed after retries");
         const fallbackFn = memoryHandler[prop];
         if (typeof fallbackFn === "function") {
           console.warn(`[${(/* @__PURE__ */ new Date()).toISOString()}] Failover triggered for ${modelName}.${prop}. Serving from in-memory fallback store.`);
@@ -6937,11 +7009,17 @@ app.get("/sitemap.xml", async (req, res) => {
 });
 app.get("/api/health", async (req, res) => {
   try {
-    const productCount = await prisma.product.count();
+    const [dbStatus, productCount] = await Promise.all([
+      getDatabaseStatus(),
+      prisma.product.count()
+    ]);
     res.json({
       status: "ok",
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-      database: "connected",
+      database: dbStatus.connected ? "connected" : dbStatus.configured ? "connection_error" : "not_configured_memory_fallback",
+      databaseConfigured: dbStatus.configured,
+      databaseMode: dbStatus.mode,
+      ...dbStatus.error && !dbStatus.connected ? { databaseNotice: dbStatus.error } : {},
       productCount
     });
   } catch (err) {
@@ -6950,9 +7028,22 @@ app.get("/api/health", async (req, res) => {
 });
 app.get("/api/db-test", requireAdminMiddleware, async (req, res) => {
   try {
+    const dbStatus = await getDatabaseStatus();
+    if (!dbStatus.connected) {
+      return res.status(503).json({
+        success: false,
+        configured: dbStatus.configured,
+        mode: dbStatus.mode,
+        message: dbStatus.configured ? "PostgreSQL connection failed. Serving fallback in-memory sample data." : "DATABASE_URL is not configured. Serving local in-memory sample data.",
+        error: dbStatus.error,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString()
+      });
+    }
     const userCount = await prisma.user.count();
     res.json({
       success: true,
+      configured: true,
+      mode: "postgresql",
       message: "Database connection verified successfully via Prisma ORM!",
       orm: "Prisma",
       userCount,
@@ -6966,13 +7057,48 @@ app.get("/api/db-test", requireAdminMiddleware, async (req, res) => {
     });
   }
 });
-app.get("/api/integrations/status", requireAdminMiddleware, (req, res) => {
+app.get("/api/integrations/status", requireAdminMiddleware, async (req, res) => {
+  const dbStatus = await getDatabaseStatus();
+  const cfConfigured = getCashfreeConfig().isConfigured;
+  const cloudConfigured = getCloudinaryConfig().configured;
+  const sbUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "";
+  const sbKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || "";
+  const sbConfigured = Boolean(sbUrl && sbKey && !sbUrl.includes("example.supabase.co"));
   res.json({
     developmentMode: process.env.NODE_ENV !== "production",
     services: [
-      { id: "database", name: "Database (Prisma)", configured: true, description: "PostgreSQL / Prisma ORM" },
-      { id: "cashfree", name: "Cashfree Payment Gateway", configured: getCashfreeConfig().isConfigured, description: "Payments & UPI QR" },
-      { id: "cloudinary", name: "Cloudinary CDN", configured: getCloudinaryConfig().configured, description: "Media" }
+      {
+        id: "database",
+        name: "Database (PostgreSQL / Prisma)",
+        configured: dbStatus.connected,
+        envVar: "DATABASE_URL",
+        statusText: dbStatus.connected ? "Connected to live PostgreSQL database" : dbStatus.configured ? `Connection failed (${dbStatus.error || "fallback active"})` : "Not configured \u2014 running on in-memory sample catalog",
+        description: "PostgreSQL / Supabase DB"
+      },
+      {
+        id: "supabase",
+        name: "Supabase Auth (Google OAuth)",
+        configured: sbConfigured,
+        envVar: "SUPABASE_URL + SUPABASE_ANON_KEY",
+        statusText: sbConfigured ? "Configured & active" : "Not configured \u2014 Google OAuth disabled",
+        description: "Authentication & OAuth"
+      },
+      {
+        id: "cashfree",
+        name: "Cashfree Payment Gateway",
+        configured: cfConfigured,
+        envVar: "CASHFREE_APP_ID + CASHFREE_SECRET_KEY",
+        statusText: cfConfigured ? `Live (${getCashfreeConfig().environment})` : "Sandbox / simulated fallback active",
+        description: "Payments & UPI QR"
+      },
+      {
+        id: "cloudinary",
+        name: "Cloudinary CDN",
+        configured: cloudConfigured,
+        envVar: "CLOUDINARY_CLOUD_NAME",
+        statusText: cloudConfigured ? "Connected" : "Local / URL image fallback active",
+        description: "Media"
+      }
     ]
   });
 });
