@@ -199,7 +199,7 @@ export async function getNimbusPostAuthToken(): Promise<{ token: string | null; 
   try {
     const response = await axios.post(loginUrl, { email, password }, {
       headers: { 'Content-Type': 'application/json' },
-      timeout: 10000
+      timeout: 5000
     });
 
     const payload = response.data;
@@ -376,7 +376,7 @@ Declared Value: ₹${orderAmount}
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        timeout: 10000
+        timeout: 5000
       });
     });
 
@@ -605,7 +605,7 @@ export async function createShipment(params: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        timeout: 15000
+        timeout: 6000
       });
     });
 

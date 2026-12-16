@@ -1460,7 +1460,7 @@ export default function App() {
 
   // Order Complete Listener
   const handleOrderCompleted = async (order: Order) => {
-    setUserOrders([order, ...userOrders]);
+    setUserOrders((prev) => [order, ...prev.filter((o) => o.id !== order.id)]);
     setCartItems([]);
     setAppliedCoupon(null);
     setDiscountAmount(0);

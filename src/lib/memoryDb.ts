@@ -764,22 +764,29 @@ class MemoryStore {
     const cloned = { ...item };
     const modelLower = typeof model === 'string' ? model.toLowerCase() : '';
 
+    if (include._count && modelLower === 'user') {
+      const countSpec = include._count?.select || include._count;
+      cloned._count = {
+        ...(countSpec?.orders ? { orders: this.getStore('order').filter((o) => o.userId === item.id).length } : {})
+      };
+    }
+
     if (include.addresses) {
       cloned.addresses = this.getStore('address').filter((a) => a.userId === item.id);
     }
     if (include.orders) {
       const rawOrders = this.getStore('order').filter((o) => o.userId === item.id);
-      const orderIncludes = typeof include.orders === 'object' ? include.orders.include : null;
+      const orderIncludes = typeof include.orders === 'object' ? (include.orders.include || include.orders.select) : null;
       cloned.orders = rawOrders.map((o) => this.attachIncludes(o, 'order', orderIncludes));
     }
     if (include.cart) {
       const c = this.getStore('cart').find((c) => c.userId === item.id) || null;
-      const cartIncludes = typeof include.cart === 'object' ? include.cart.include : null;
+      const cartIncludes = typeof include.cart === 'object' ? (include.cart.include || include.cart.select) : null;
       cloned.cart = c ? this.attachIncludes(c, 'cart', cartIncludes) : null;
     }
     if (include.wishlist) {
       const w = this.getStore('wishlist').find((w) => w.userId === item.id) || null;
-      const wishlistIncludes = typeof include.wishlist === 'object' ? include.wishlist.include : null;
+      const wishlistIncludes = typeof include.wishlist === 'object' ? (include.wishlist.include || include.wishlist.select) : null;
       cloned.wishlist = w ? this.attachIncludes(w, 'wishlist', wishlistIncludes) : null;
     }
     if (include.reviews) {
@@ -821,7 +828,7 @@ class MemoryStore {
         rawItems = this.getStore('orderItem').filter((oi) => oi.orderId === item.id || oi.order_id === item.id);
       }
 
-      const itemIncludes = typeof include.items === 'object' ? (include.items.include || { product: true, variant: true }) : { product: true, variant: true };
+      const itemIncludes = typeof include.items === 'object' ? (include.items.include || include.items.select || { product: true, variant: true }) : { product: true, variant: true };
       const modelChildType = modelLower === 'cart' ? 'cartItem' : (modelLower === 'wishlist' ? 'wishlistItem' : 'orderItem');
       cloned.items = rawItems.map((child) => this.attachIncludes(child, modelChildType, itemIncludes));
     }
@@ -830,7 +837,7 @@ class MemoryStore {
       if (prodId && !cloned.product) {
         const prod = this.getStore('product').find((p) => p.id === prodId) || null;
         if (prod) {
-          const prodIncludes = typeof include.product === 'object' ? (include.product.include || { images: true, category: true }) : { images: true, category: true };
+          const prodIncludes = typeof include.product === 'object' ? (include.product.include || include.product.select || { images: true, category: true }) : { images: true, category: true };
           cloned.product = this.attachIncludes(prod, 'product', prodIncludes);
         } else {
           cloned.product = null;
@@ -895,7 +902,7 @@ class MemoryStore {
           const targetId = String(args.where.id).trim().toLowerCase();
           item = store.find((i) => String(i.id || '').trim().toLowerCase() === targetId);
         }
-        return item ? this.attachIncludes(item, modelName, args.include) : null;
+        return item ? this.attachIncludes(item, modelName, args.include || args.select) : null;
       },
 
       findFirst: async (args: any = {}) => {
@@ -909,7 +916,7 @@ class MemoryStore {
           results = this.sortResults(results, args.orderBy);
         }
         const item = results[0];
-        return item ? this.attachIncludes(item, modelName, args.include) : null;
+        return item ? this.attachIncludes(item, modelName, args.include || args.select) : null;
       },
 
       findMany: async (args: any = {}) => {
@@ -923,7 +930,7 @@ class MemoryStore {
         if (args.take) {
           results = results.slice(0, args.take);
         }
-        return results.map((item) => this.attachIncludes(item, modelName, args.include));
+        return results.map((item) => this.attachIncludes(item, modelName, args.include || args.select));
       },
 
       count: async (args: any = {}) => {
@@ -1063,7 +1070,7 @@ class MemoryStore {
         }
         store[itemIndex] = updated;
         this.persistToSnapshot();
-        return this.attachIncludes(updated, modelName, args.include);
+        return this.attachIncludes(updated, modelName, args.include || args.select);
       },
 
       updateMany: async (args: any = {}) => {

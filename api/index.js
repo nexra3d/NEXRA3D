@@ -1408,22 +1408,28 @@ var MemoryStore = class {
     if (!item || !include) return item;
     const cloned = { ...item };
     const modelLower = typeof model === "string" ? model.toLowerCase() : "";
+    if (include._count && modelLower === "user") {
+      const countSpec = include._count?.select || include._count;
+      cloned._count = {
+        ...countSpec?.orders ? { orders: this.getStore("order").filter((o) => o.userId === item.id).length } : {}
+      };
+    }
     if (include.addresses) {
       cloned.addresses = this.getStore("address").filter((a) => a.userId === item.id);
     }
     if (include.orders) {
       const rawOrders = this.getStore("order").filter((o) => o.userId === item.id);
-      const orderIncludes = typeof include.orders === "object" ? include.orders.include : null;
+      const orderIncludes = typeof include.orders === "object" ? include.orders.include || include.orders.select : null;
       cloned.orders = rawOrders.map((o) => this.attachIncludes(o, "order", orderIncludes));
     }
     if (include.cart) {
       const c = this.getStore("cart").find((c2) => c2.userId === item.id) || null;
-      const cartIncludes = typeof include.cart === "object" ? include.cart.include : null;
+      const cartIncludes = typeof include.cart === "object" ? include.cart.include || include.cart.select : null;
       cloned.cart = c ? this.attachIncludes(c, "cart", cartIncludes) : null;
     }
     if (include.wishlist) {
       const w = this.getStore("wishlist").find((w2) => w2.userId === item.id) || null;
-      const wishlistIncludes = typeof include.wishlist === "object" ? include.wishlist.include : null;
+      const wishlistIncludes = typeof include.wishlist === "object" ? include.wishlist.include || include.wishlist.select : null;
       cloned.wishlist = w ? this.attachIncludes(w, "wishlist", wishlistIncludes) : null;
     }
     if (include.reviews) {
@@ -1464,7 +1470,7 @@ var MemoryStore = class {
       } else if (modelLower === "order") {
         rawItems = this.getStore("orderItem").filter((oi) => oi.orderId === item.id || oi.order_id === item.id);
       }
-      const itemIncludes = typeof include.items === "object" ? include.items.include || { product: true, variant: true } : { product: true, variant: true };
+      const itemIncludes = typeof include.items === "object" ? include.items.include || include.items.select || { product: true, variant: true } : { product: true, variant: true };
       const modelChildType = modelLower === "cart" ? "cartItem" : modelLower === "wishlist" ? "wishlistItem" : "orderItem";
       cloned.items = rawItems.map((child) => this.attachIncludes(child, modelChildType, itemIncludes));
     }
@@ -1473,7 +1479,7 @@ var MemoryStore = class {
       if (prodId && !cloned.product) {
         const prod = this.getStore("product").find((p) => p.id === prodId) || null;
         if (prod) {
-          const prodIncludes = typeof include.product === "object" ? include.product.include || { images: true, category: true } : { images: true, category: true };
+          const prodIncludes = typeof include.product === "object" ? include.product.include || include.product.select || { images: true, category: true } : { images: true, category: true };
           cloned.product = this.attachIncludes(prod, "product", prodIncludes);
         } else {
           cloned.product = null;
@@ -1534,7 +1540,7 @@ var MemoryStore = class {
           const targetId = String(args.where.id).trim().toLowerCase();
           item = store.find((i) => String(i.id || "").trim().toLowerCase() === targetId);
         }
-        return item ? this.attachIncludes(item, modelName, args.include) : null;
+        return item ? this.attachIncludes(item, modelName, args.include || args.select) : null;
       },
       findFirst: async (args = {}) => {
         let results = store.filter((i) => this.matchWhere(i, args.where));
@@ -1547,7 +1553,7 @@ var MemoryStore = class {
           results = this.sortResults(results, args.orderBy);
         }
         const item = results[0];
-        return item ? this.attachIncludes(item, modelName, args.include) : null;
+        return item ? this.attachIncludes(item, modelName, args.include || args.select) : null;
       },
       findMany: async (args = {}) => {
         let results = store.filter((i) => this.matchWhere(i, args.where));
@@ -1560,7 +1566,7 @@ var MemoryStore = class {
         if (args.take) {
           results = results.slice(0, args.take);
         }
-        return results.map((item) => this.attachIncludes(item, modelName, args.include));
+        return results.map((item) => this.attachIncludes(item, modelName, args.include || args.select));
       },
       count: async (args = {}) => {
         return store.filter((i) => this.matchWhere(i, args.where)).length;
@@ -1686,7 +1692,7 @@ var MemoryStore = class {
         }
         store[itemIndex] = updated;
         this.persistToSnapshot();
-        return this.attachIncludes(updated, modelName, args.include);
+        return this.attachIncludes(updated, modelName, args.include || args.select);
       },
       updateMany: async (args = {}) => {
         let count = 0;
@@ -3099,7 +3105,7 @@ var prisma = new Proxy(rawPrisma, {
       };
     }
     if (prop === "$transaction") {
-      return async (cbOrArray) => {
+      return async (cbOrArray, options) => {
         if (!hasDatabaseUrl) {
           const snapshot = memoryStore.snapshot();
           if (typeof cbOrArray === "function") {
@@ -3121,11 +3127,14 @@ var prisma = new Proxy(rawPrisma, {
           return null;
         }
         if (typeof cbOrArray === "function") {
-          return rawPrisma.$transaction(async (rawTx) => {
-            return cbOrArray(rawTx);
-          });
+          return rawPrisma.$transaction(
+            async (rawTx) => {
+              return cbOrArray(rawTx);
+            },
+            { maxWait: 1e4, timeout: 25e3, ...options || {} }
+          );
         }
-        return rawPrisma.$transaction(cbOrArray);
+        return rawPrisma.$transaction(cbOrArray, options);
       };
     }
     if (prop in target && typeof target[prop] === "function") {
@@ -3683,7 +3692,7 @@ async function checkServiceability(pincode) {
     params
   });
   try {
-    const response = await axios.get(url, { params, headers, timeout: 7e3 });
+    const response = await axios.get(url, { params, headers, timeout: 4500 });
     console.log(`[Delhivery API Response] GET Serviceability Status: ${response.status}`, JSON.stringify(response.data));
     if (response.data && Array.isArray(response.data.delivery_codes)) {
       if (response.data.delivery_codes.length === 0) {
@@ -3816,7 +3825,7 @@ Declared Value: \u20B9${queryParams.clv || 0}
         "Authorization": `Token ${token}`,
         "Accept": "application/json"
       },
-      timeout: 8e3
+      timeout: 4500
     });
     const parsed = parseDelhiveryResponse(response.data);
     if (parsed.charge && parsed.charge > 0) {
@@ -4052,7 +4061,7 @@ async function createShipment(orderData) {
           "Authorization": `Token ${token}`,
           "Content-Type": "application/x-www-form-urlencoded"
         },
-        timeout: 1e4
+        timeout: 5e3
       });
       console.log("[Delhivery Create Shipment Raw Response]:", JSON.stringify(response.data));
       if (response.data) {
@@ -4180,7 +4189,7 @@ async function trackShipment(awbNumber) {
         headers: {
           "Authorization": `Token ${DELHIVERY_API_TOKEN}`
         },
-        timeout: 6e3
+        timeout: 4e3
       });
       if (response.data && response.data.ShipmentData && response.data.ShipmentData.length > 0) {
         const data = response.data.ShipmentData[0].Shipment;
@@ -4487,7 +4496,7 @@ async function getNimbusPostAuthToken() {
   try {
     const response = await axios2.post(loginUrl, { email, password }, {
       headers: { "Content-Type": "application/json" },
-      timeout: 1e4
+      timeout: 5e3
     });
     const payload = response.data;
     const token = typeof payload?.data === "string" ? payload.data : payload?.data?.token || payload?.data?.jwt || payload?.token || payload?.jwt || null;
@@ -4606,7 +4615,7 @@ Declared Value: \u20B9${orderAmount}
           "Content-Type": "application/json",
           "Authorization": `Bearer ${token}`
         },
-        timeout: 1e4
+        timeout: 5e3
       });
     });
     console.log(`[NimbusPost API Response] Status ${response.status}:`, JSON.stringify(response.data));
@@ -4776,7 +4785,7 @@ async function createShipment2(params) {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${token}`
         },
-        timeout: 15e3
+        timeout: 6e3
       });
     });
     console.log("[NimbusPost Create Shipment Response]:", JSON.stringify(response.data));
@@ -4967,7 +4976,8 @@ async function createCashfreeOrder(params) {
   const response = await fetch(`${cfg.baseUrl}/orders`, {
     method: "POST",
     headers: getCashfreeHeaders(cfg),
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(8e3)
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data?.payment_session_id) {
@@ -4996,11 +5006,13 @@ async function verifyCashfreeOrderPayment(orderId) {
     const [orderRes, paymentsRes] = await Promise.all([
       fetch(`${cfg.baseUrl}/orders/${encodeURIComponent(orderId)}`, {
         method: "GET",
-        headers: getCashfreeHeaders(cfg)
+        headers: getCashfreeHeaders(cfg),
+        signal: AbortSignal.timeout(8e3)
       }),
       fetch(`${cfg.baseUrl}/orders/${encodeURIComponent(orderId)}/payments`, {
         method: "GET",
-        headers: getCashfreeHeaders(cfg)
+        headers: getCashfreeHeaders(cfg),
+        signal: AbortSignal.timeout(8e3)
       })
     ]);
     let orderStatus = "UNKNOWN";
@@ -5228,10 +5240,18 @@ async function checkCashfreeCustomOrderPayment(qrOrLinkId, orderId) {
   }
   if (qrOrLinkId && !qrOrLinkId.startsWith("cflink_sim_") && !qrOrLinkId.startsWith("qr_sim_")) {
     try {
-      const linkRes = await fetch(`${cfg.baseUrl}/links/${encodeURIComponent(qrOrLinkId)}`, {
-        method: "GET",
-        headers: getCashfreeHeaders(cfg)
-      });
+      const [linkRes, linkOrdersRes] = await Promise.all([
+        fetch(`${cfg.baseUrl}/links/${encodeURIComponent(qrOrLinkId)}`, {
+          method: "GET",
+          headers: getCashfreeHeaders(cfg),
+          signal: AbortSignal.timeout(6e3)
+        }),
+        fetch(`${cfg.baseUrl}/links/${encodeURIComponent(qrOrLinkId)}/orders`, {
+          method: "GET",
+          headers: getCashfreeHeaders(cfg),
+          signal: AbortSignal.timeout(6e3)
+        })
+      ]);
       if (linkRes.ok) {
         const linkData = await linkRes.json().catch(() => ({}));
         if (String(linkData?.link_status || "").toUpperCase() === "PAID") {
@@ -5243,10 +5263,6 @@ async function checkCashfreeCustomOrderPayment(qrOrLinkId, orderId) {
           };
         }
       }
-      const linkOrdersRes = await fetch(`${cfg.baseUrl}/links/${encodeURIComponent(qrOrLinkId)}/orders`, {
-        method: "GET",
-        headers: getCashfreeHeaders(cfg)
-      });
       if (linkOrdersRes.ok) {
         const ordersData = await linkOrdersRes.json().catch(() => []);
         const paidOrder = Array.isArray(ordersData) ? ordersData.find((o) => String(o?.order_status || "").toUpperCase() === "PAID") : null;
@@ -6330,6 +6346,49 @@ async function sendOrderStatusEmail(order, newStatus, customMessage) {
     return { success: false, error: err?.message || String(err) };
   }
 }
+var SHIPPING_RATE_CACHE_TTL_MS = 5 * 60 * 1e3;
+var shippingRateCache = /* @__PURE__ */ new Map();
+async function getCachedShippingRates(params) {
+  const cleanOrigin = String(params.originPin || "").trim();
+  const cleanDest = String(params.destPin || "").trim();
+  const valueBucket = Math.round((Number(params.orderValue) || 0) / 100);
+  const cacheKey = `${cleanOrigin}|${cleanDest}|${params.chargeableWeightGrams}|${params.dimensions.length}x${params.dimensions.width}x${params.dimensions.height}|${params.paymentType}|${valueBucket}`;
+  const cached = shippingRateCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < SHIPPING_RATE_CACHE_TTL_MS) {
+    return { delhiveryRes: cached.delhiveryRes, nimbusRes: cached.nimbusRes };
+  }
+  const [delhiveryRes, nimbusRes] = await Promise.allSettled([
+    calculateShipping(
+      cleanOrigin,
+      cleanDest,
+      params.chargeableWeightGrams,
+      params.dimensions,
+      Number(params.orderValue) || 0,
+      params.paymentType
+    ),
+    calculateShipping2(
+      cleanOrigin,
+      cleanDest,
+      params.chargeableWeightGrams,
+      params.dimensions,
+      Number(params.orderValue) || 0,
+      params.paymentType
+    )
+  ]);
+  const hasSuccess = delhiveryRes.status === "fulfilled" && delhiveryRes.value?.serviceable || nimbusRes.status === "fulfilled" && nimbusRes.value?.serviceable;
+  if (hasSuccess) {
+    if (shippingRateCache.size >= 200) {
+      const oldestKey = shippingRateCache.keys().next().value;
+      if (oldestKey) shippingRateCache.delete(oldestKey);
+    }
+    shippingRateCache.set(cacheKey, {
+      timestamp: Date.now(),
+      delhiveryRes,
+      nimbusRes
+    });
+  }
+  return { delhiveryRes, nimbusRes };
+}
 async function calculateServerShippingFee(input) {
   const isPickup = input.selectedShippingOptionId === "pickup-store" || input.shippingProvider === "Store Pickup" || input.shippingProvider === "Pickup from Store" || input.shippingProvider === "pickup-store" || input.shippingProvider === "NEXRA Store" || input.courierName === "Pickup from Store";
   if (isPickup) {
@@ -6338,12 +6397,20 @@ async function calculateServerShippingFee(input) {
   if (!Array.isArray(input.items) || input.items.length === 0) {
     throw new Error("Shipping estimate requires at least one cart item.");
   }
-  const productIds = input.items.map((item) => item.productId || item.id).filter(Boolean);
-  const dbProducts = await prisma.product.findMany({
-    where: { id: { in: productIds } },
-    select: { id: true, name: true, weight: true, length: true, width: true, height: true }
-  }).catch(() => []);
-  const productsById = new Map(dbProducts.map((product) => [product.id, product]));
+  const itemsMissingDims = input.items.filter(
+    (item) => !item.product || item.product.weight === void 0 || item.product.weight === null
+  );
+  let productsById = /* @__PURE__ */ new Map();
+  if (itemsMissingDims.length > 0) {
+    const productIds = itemsMissingDims.map((item) => item.productId || item.id).filter(Boolean);
+    if (productIds.length > 0) {
+      const dbProducts = await prisma.product.findMany({
+        where: { id: { in: productIds } },
+        select: { id: true, name: true, weight: true, length: true, width: true, height: true }
+      }).catch(() => []);
+      productsById = new Map(dbProducts.map((product) => [product.id, product]));
+    }
+  }
   const parcel = calculateParcelFromProducts(input.items.map((item) => ({
     quantity: item.quantity,
     product: productsById.get(item.productId || item.id || "") || item.product || null
@@ -6356,24 +6423,14 @@ async function calculateServerShippingFee(input) {
   const paymentType = input.paymentMethod === "COD" || input.paymentMethod === "CASH_ON_DELIVERY" ? "COD" : "Pre-paid";
   const effectiveOriginPin = process.env.NIMBUSPOST_ORIGIN_PINCODE || process.env.DELHIVERY_ORIGIN_PINCODE || "500090";
   const preferredProvider = input.shippingProvider || (input.selectedShippingOptionId?.startsWith("nimbuspost") ? "NimbusPost" : "Delhivery");
-  const [delhiveryRes, nimbusRes] = await Promise.allSettled([
-    calculateShipping(
-      effectiveOriginPin,
-      String(input.destinationPincode || "").trim(),
-      chargeableWeightGrams,
-      finalDimensions,
-      Number(input.orderValue) || 0,
-      paymentType
-    ),
-    calculateShipping2(
-      effectiveOriginPin,
-      String(input.destinationPincode || "").trim(),
-      chargeableWeightGrams,
-      finalDimensions,
-      Number(input.orderValue) || 0,
-      paymentType
-    )
-  ]);
+  const { delhiveryRes, nimbusRes } = await getCachedShippingRates({
+    originPin: effectiveOriginPin,
+    destPin: String(input.destinationPincode || "").trim(),
+    chargeableWeightGrams,
+    dimensions: finalDimensions,
+    orderValue: Number(input.orderValue) || 0,
+    paymentType
+  });
   const availableOptions = [];
   if (delhiveryRes.status === "fulfilled" && delhiveryRes.value?.serviceable) {
     availableOptions.push(...delhiveryRes.value.options || []);
@@ -10065,14 +10122,16 @@ async function generateNextOrderNumber() {
   const yyyy = now.getFullYear();
   const dateSuffix = `${dd}${mm}${yyyy}`;
   try {
-    const totalOrdersCount = await prisma.order.count();
+    const [totalOrdersCount, recentOrders] = await Promise.all([
+      prisma.order.count(),
+      prisma.order.findMany({
+        where: { orderNumber: { startsWith: "N3D-" } },
+        orderBy: { createdAt: "desc" },
+        take: 50,
+        select: { orderNumber: true }
+      })
+    ]);
     let nextSeq = totalOrdersCount + 1;
-    const recentOrders = await prisma.order.findMany({
-      where: { orderNumber: { startsWith: "N3D-" } },
-      orderBy: { createdAt: "desc" },
-      take: 50,
-      select: { orderNumber: true }
-    });
     for (const ord of recentOrders) {
       if (!ord.orderNumber) continue;
       const match = ord.orderNumber.match(/^N3D-(\d{1,5})/i);
@@ -10152,21 +10211,24 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
         select: { id: true }
       }).catch(() => []) : [];
       const validProdSet = new Set(existingProds.map((p) => p.id));
-      for (const ci of clientItems) {
-        const productId = ci.productId || ci.product?.id || ci.id;
-        const quantity = Number(ci.quantity) || 1;
-        if (productId && validProdSet.has(productId)) {
-          await prisma.cartItem.create({
-            data: {
-              cartId: cart.id,
-              productId,
-              quantity,
-              variantId: ci.variantId || null
-            }
-          }).catch(() => {
-          });
-        }
-      }
+      await Promise.all(
+        clientItems.map((ci) => {
+          const productId = ci.productId || ci.product?.id || ci.id;
+          const quantity = Number(ci.quantity) || 1;
+          if (productId && validProdSet.has(productId)) {
+            return prisma.cartItem.create({
+              data: {
+                cartId: cart.id,
+                productId,
+                quantity,
+                variantId: ci.variantId || null
+              }
+            }).catch(() => {
+            });
+          }
+          return Promise.resolve();
+        })
+      );
       cart = await prisma.cart.findUnique({
         where: { userId },
         include: {
@@ -10182,18 +10244,25 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
     if (!cart || !cart.items || cart.items.length === 0) {
       return res.status(400).json({ error: "Your cart is empty" });
     }
-    let shippingAddressData = null;
-    if (addressId) {
-      shippingAddressData = await prisma.address.findUnique({ where: { id: addressId } }).catch(() => null);
-    }
-    if (!shippingAddressData && (customAddress || req.body.shippingAddress)) {
-      shippingAddressData = customAddress || req.body.shippingAddress;
-    }
-    if (!shippingAddressData) {
-      shippingAddressData = await prisma.address.findFirst({
-        where: { userId, isDefault: true }
-      });
-    }
+    const normCouponCode = couponCode && typeof couponCode === "string" && couponCode.trim() ? couponCode.trim().toUpperCase() : null;
+    const [resolvedAddr, dbCoupon, orderNumber] = await Promise.all([
+      (async () => {
+        let addr = null;
+        if (addressId) {
+          addr = await prisma.address.findUnique({ where: { id: addressId } }).catch(() => null);
+        }
+        if (!addr && (customAddress || req.body.shippingAddress)) {
+          addr = customAddress || req.body.shippingAddress;
+        }
+        if (!addr) {
+          addr = await prisma.address.findFirst({ where: { userId, isDefault: true } });
+        }
+        return addr;
+      })(),
+      normCouponCode ? prisma.coupon.findFirst({ where: { code: { equals: normCouponCode, mode: "insensitive" } } }).catch(() => null) : Promise.resolve(null),
+      generateNextOrderNumber()
+    ]);
+    const shippingAddressData = resolvedAddr;
     if (!shippingAddressData) {
       return res.status(400).json({ error: "Shipping address is required" });
     }
@@ -10259,30 +10328,24 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
     }
     let discountAmount = 0;
     let appliedCouponId = null;
-    if (couponCode && typeof couponCode === "string" && couponCode.trim()) {
-      const normCode = couponCode.trim().toUpperCase();
-      const dbCoupon = await prisma.coupon.findFirst({
-        where: { code: { equals: normCode, mode: "insensitive" } }
-      });
-      if (dbCoupon && dbCoupon.isActive) {
-        const now = /* @__PURE__ */ new Date();
-        const isStarted = !dbCoupon.startDate || dbCoupon.startDate <= now;
-        const isNotExpired = !dbCoupon.endDate || dbCoupon.endDate >= now;
-        const isUnderLimit = !dbCoupon.usageLimit || dbCoupon.usageCount < dbCoupon.usageLimit;
-        const meetsMinOrder = subtotal >= Number(dbCoupon.minOrderAmount || 0);
-        if (isStarted && isNotExpired && isUnderLimit && meetsMinOrder) {
-          appliedCouponId = dbCoupon.id;
-          if (dbCoupon.type === "PERCENTAGE") {
-            discountAmount = subtotal * Number(dbCoupon.discountValue) / 100;
-            if (dbCoupon.maxDiscount !== null && dbCoupon.maxDiscount !== void 0) {
-              discountAmount = Math.min(discountAmount, Number(dbCoupon.maxDiscount));
-            }
-          } else {
-            discountAmount = Number(dbCoupon.discountValue);
+    if (dbCoupon && dbCoupon.isActive) {
+      const now = /* @__PURE__ */ new Date();
+      const isStarted = !dbCoupon.startDate || dbCoupon.startDate <= now;
+      const isNotExpired = !dbCoupon.endDate || dbCoupon.endDate >= now;
+      const isUnderLimit = !dbCoupon.usageLimit || dbCoupon.usageCount < dbCoupon.usageLimit;
+      const meetsMinOrder = subtotal >= Number(dbCoupon.minOrderAmount || 0);
+      if (isStarted && isNotExpired && isUnderLimit && meetsMinOrder) {
+        appliedCouponId = dbCoupon.id;
+        if (dbCoupon.type === "PERCENTAGE") {
+          discountAmount = subtotal * Number(dbCoupon.discountValue) / 100;
+          if (dbCoupon.maxDiscount !== null && dbCoupon.maxDiscount !== void 0) {
+            discountAmount = Math.min(discountAmount, Number(dbCoupon.maxDiscount));
           }
-          discountAmount = Math.min(discountAmount, subtotal);
-          discountAmount = Math.round(discountAmount);
+        } else {
+          discountAmount = Number(dbCoupon.discountValue);
         }
+        discountAmount = Math.min(discountAmount, subtotal);
+        discountAmount = Math.round(discountAmount);
       }
     }
     const taxAmount = Math.round(
@@ -10324,7 +10387,6 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
     console.log(`[Checkout] Tax: \u20B9${taxAmount}`);
     console.log(`[Checkout] Discount: \u20B9${discountAmount}`);
     console.log(`[Checkout] Grand Total: \u20B9${totalAmount}`);
-    const orderNumber = await generateNextOrderNumber();
     const isCod = paymentMethod === "COD" || paymentMethod === "CASH_ON_DELIVERY";
     let newOrder;
     try {
@@ -10332,13 +10394,21 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
         const itemProductIds = Array.from(new Set(cart.items.map((ci) => ci.product?.id).filter(Boolean)));
         const itemVariantIds = Array.from(new Set(cart.items.map((ci) => ci.variantId).filter(Boolean)));
         const [currentProds, currentVars] = await Promise.all([
-          itemProductIds.length > 0 ? tx.product.findMany({ where: { id: { in: itemProductIds } } }) : [],
-          itemVariantIds.length > 0 ? tx.productVariant.findMany({ where: { id: { in: itemVariantIds } } }) : []
+          itemProductIds.length > 0 ? tx.product.findMany({
+            where: { id: { in: itemProductIds } },
+            select: { id: true, name: true, isActive: true, stockQuantity: true }
+          }) : [],
+          itemVariantIds.length > 0 ? tx.productVariant.findMany({
+            where: { id: { in: itemVariantIds } },
+            select: { id: true, name: true, isActive: true, stockQuantity: true }
+          }) : []
         ]);
         const prodMap = /* @__PURE__ */ new Map();
-        currentProds.forEach((p) => prodMap.set(p.id, p));
+        currentProds.forEach((p) => prodMap.set(p.id, { ...p }));
         const varMap = /* @__PURE__ */ new Map();
-        currentVars.forEach((v) => varMap.set(v.id, v));
+        currentVars.forEach((v) => varMap.set(v.id, { ...v }));
+        const productDecrements = /* @__PURE__ */ new Map();
+        const variantDecrements = /* @__PURE__ */ new Map();
         for (const ci of cart.items) {
           const p = ci.product;
           if (!p) continue;
@@ -10356,22 +10426,36 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
               throw new Error(`Insufficient stock for ${currentProd.name} (${currentVar.name}). Only ${available} units available.`);
             }
             currentVar.stockQuantity -= ci.quantity;
-            await tx.productVariant.update({
-              where: { id: ci.variantId },
-              data: { stockQuantity: { decrement: ci.quantity } }
-            });
+            variantDecrements.set(ci.variantId, (variantDecrements.get(ci.variantId) || 0) + ci.quantity);
           }
           if (currentProd.stockQuantity < ci.quantity) {
             const available = Math.max(0, currentProd.stockQuantity);
             throw new Error(`Insufficient stock for ${currentProd.name}. Only ${available} units available.`);
           }
           currentProd.stockQuantity -= ci.quantity;
-          await tx.product.update({
-            where: { id: p.id },
-            data: { stockQuantity: { decrement: ci.quantity } }
-          });
+          productDecrements.set(p.id, (productDecrements.get(p.id) || 0) + ci.quantity);
         }
-        const createdOrder = await tx.order.create({
+        const txOps = [];
+        variantDecrements.forEach((decQty, varId) => {
+          txOps.push(
+            tx.productVariant.update({
+              where: { id: varId },
+              data: { stockQuantity: { decrement: decQty } },
+              select: { id: true }
+            })
+          );
+        });
+        productDecrements.forEach((decQty, prodId) => {
+          txOps.push(
+            tx.product.update({
+              where: { id: prodId },
+              data: { stockQuantity: { decrement: decQty } },
+              select: { id: true }
+            })
+          );
+        });
+        txOps.push(tx.cartItem.deleteMany({ where: { cartId: cart.id } }));
+        const createOrderPromise = tx.order.create({
           data: {
             orderNumber,
             userId,
@@ -10397,15 +10481,14 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
             }
           },
           include: {
-            items: true,
-            user: true
+            items: { include: { product: true } },
+            user: true,
+            shipment: true
           }
         });
-        await tx.cartItem.deleteMany({
-          where: { cartId: cart.id }
-        });
+        const [, createdOrder] = await Promise.all([Promise.all(txOps), createOrderPromise]);
         return createdOrder;
-      });
+      }, { maxWait: 1e4, timeout: 25e3 });
     } catch (txError) {
       console.error("[Checkout Transaction Failed]:", txError.message || txError);
       const isStockError = (txError.message || "").toLowerCase().includes("insufficient stock") || (txError.message || "").toLowerCase().includes("no longer available");
@@ -10415,20 +10498,59 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
         message: txError.message || "Checkout failed"
       });
     }
+    let finalCreatedOrder = newOrder;
     if (isCod) {
-      await autoProcessShipment(newOrder.id, selectedProvider, req.body.courierId);
+      const processedCod = await autoProcessShipment(newOrder, selectedProvider, req.body.courierId);
+      if (processedCod) finalCreatedOrder = processedCod;
     }
-    const finalCreatedOrder = await prisma.order.findUnique({
-      where: { id: newOrder.id },
-      include: { items: { include: { product: true } }, user: true, shipment: true }
-    });
-    sendNewOrderNotificationEmail(finalCreatedOrder || newOrder, isCod ? "CREATED" : "CREATED").catch((emailErr) => {
+    let cashfreeOrderResponse = null;
+    if (!isCod && req.body.createPaymentSession === true) {
+      try {
+        const originHeader = (req.headers.origin || process.env.FRONTEND_URL || process.env.APP_URL || "").replace(/\/$/, "");
+        const resolvedReturnUrl = typeof req.body.returnUrl === "string" && req.body.returnUrl.startsWith("http") ? req.body.returnUrl : originHeader ? `${originHeader}/?cashfree_order_id={order_id}&db_order_id=${encodeURIComponent(newOrder.id)}` : void 0;
+        const shipAddr = finalCreatedOrder?.shippingAddress || shippingAddressData || {};
+        const cfOrder = await createCashfreeOrder({
+          dbOrderId: newOrder.id,
+          orderNumber: newOrder.orderNumber,
+          amount: Math.max(1, Number(newOrder.totalAmount || totalAmount)),
+          currency: "INR",
+          customerId: userId,
+          customerName: shipAddr?.fullName || req.user?.name,
+          customerEmail: shipAddr?.email || req.user?.email,
+          customerPhone: shipAddr?.phone || req.user?.phone,
+          returnUrl: resolvedReturnUrl,
+          note: `NEXRA 3D Order ${newOrder.orderNumber}`
+        });
+        await prisma.order.update({
+          where: { id: newOrder.id },
+          data: { razorpayOrderId: cfOrder.orderId }
+        }).catch(() => {
+        });
+        finalCreatedOrder.razorpayOrderId = cfOrder.orderId;
+        cashfreeOrderResponse = {
+          id: cfOrder.orderId,
+          order_id: cfOrder.orderId,
+          cf_order_id: cfOrder.cfOrderId,
+          cashfreeOrderId: cfOrder.orderId,
+          payment_session_id: cfOrder.paymentSessionId,
+          paymentSessionId: cfOrder.paymentSessionId,
+          environment: cfOrder.environment,
+          amount: cfOrder.amount,
+          currency: cfOrder.currency,
+          isSimulated: cfOrder.isSimulated
+        };
+      } catch (cfErr) {
+        console.warn("[Checkout Inline Cashfree Session] Warning (client will fallback):", cfErr?.message || cfErr);
+      }
+    }
+    sendNewOrderNotificationEmail(finalCreatedOrder || newOrder, "CREATED").catch((emailErr) => {
       console.error("[Order Notification Email Failed]", emailErr);
     });
     return res.status(201).json({
       success: true,
       message: "Order created successfully",
-      order: formatOrder(finalCreatedOrder || newOrder)
+      order: formatOrder(finalCreatedOrder || newOrder),
+      ...cashfreeOrderResponse ? { cashfreeOrder: cashfreeOrderResponse } : {}
     });
   } catch (err) {
     console.error("Checkout error:", err);
@@ -10623,10 +10745,10 @@ async function sendNewOrderNotificationEmail(orderInput, eventType = "CREATED") 
     console.error("[Order Email] Error sending admin order notification email:", err);
   }
 }
-async function autoProcessShipment(orderId, preferredProvider, courierId) {
+async function autoProcessShipment(orderOrId, preferredProvider, courierId) {
   try {
-    const order = await prisma.order.findUnique({
-      where: { id: orderId },
+    const order = orderOrId && typeof orderOrId === "object" && orderOrId.id && Array.isArray(orderOrId.items) ? orderOrId : await prisma.order.findUnique({
+      where: { id: String(orderOrId) },
       include: { items: { include: { product: true } }, user: true, shipment: true }
     });
     if (!order) return null;
@@ -10635,51 +10757,53 @@ async function autoProcessShipment(orderId, preferredProvider, courierId) {
     }
     const isStorePickup = String(order.shippingProvider || "").toLowerCase().includes("store") || String(order.shippingProvider || "").toLowerCase().includes("pickup") || String(order.courierName || "").toLowerCase().includes("store") || String(order.courierName || "").toLowerCase().includes("pickup") || order.selectedShippingOptionId === "pickup-store" || order.shippingAddress?.deliveryMethod === "PICKUP" || order.shippingAddress?.fulfillmentType === "STORE_PICKUP" || order.shippingAddress?.isStorePickup === true;
     if (isStorePickup) {
-      const updatedOrder2 = await prisma.order.update({
-        where: { id: order.id },
-        data: {
-          shippingProvider: "Store Pickup",
-          awbNumber: "STORE-PICKUP",
-          trackingNumber: "STORE-PICKUP",
-          shipmentId: `PICKUP-${order.orderNumber}`,
-          shippingCharge: 0,
-          estimatedDelivery: null,
-          shipmentStatus: "CREATED",
-          pickupRequested: true,
-          lastTrackingUpdate: /* @__PURE__ */ new Date(),
-          trackingHistory: [
-            {
-              date: (/* @__PURE__ */ new Date()).toISOString(),
-              status: "Store Pickup Order Registered",
-              location: "NEXRA 3D Pragati Nagar Studio, Hyderabad",
-              remark: "Customer selected store collection in Hyderabad."
-            }
-          ]
-        },
-        include: { items: { include: { product: true } }, user: true, shipment: true }
-      });
-      await prisma.shipment.upsert({
-        where: { orderId: order.id },
-        create: {
-          orderId: order.id,
-          orderNumber: order.orderNumber,
-          shipmentNumber: `PICKUP-${order.orderNumber}`,
-          provider: "Store Pickup",
-          courier: "Customer Store Collection (Hyderabad)",
-          awbNumber: "STORE-PICKUP",
-          trackingNumber: "STORE-PICKUP",
-          status: "CREATED",
-          shippingCost: 0
-        },
-        update: {
-          provider: "Store Pickup",
-          courier: "Customer Store Collection (Hyderabad)",
-          awbNumber: "STORE-PICKUP",
-          trackingNumber: "STORE-PICKUP",
-          status: "CREATED"
-        }
-      }).catch(() => {
-      });
+      const [updatedOrder2] = await Promise.all([
+        prisma.order.update({
+          where: { id: order.id },
+          data: {
+            shippingProvider: "Store Pickup",
+            awbNumber: "STORE-PICKUP",
+            trackingNumber: "STORE-PICKUP",
+            shipmentId: `PICKUP-${order.orderNumber}`,
+            shippingCharge: 0,
+            estimatedDelivery: null,
+            shipmentStatus: "CREATED",
+            pickupRequested: true,
+            lastTrackingUpdate: /* @__PURE__ */ new Date(),
+            trackingHistory: [
+              {
+                date: (/* @__PURE__ */ new Date()).toISOString(),
+                status: "Store Pickup Order Registered",
+                location: "NEXRA 3D Pragati Nagar Studio, Hyderabad",
+                remark: "Customer selected store collection in Hyderabad."
+              }
+            ]
+          },
+          include: { items: { include: { product: true } }, user: true, shipment: true }
+        }),
+        prisma.shipment.upsert({
+          where: { orderId: order.id },
+          create: {
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            shipmentNumber: `PICKUP-${order.orderNumber}`,
+            provider: "Store Pickup",
+            courier: "Customer Store Collection (Hyderabad)",
+            awbNumber: "STORE-PICKUP",
+            trackingNumber: "STORE-PICKUP",
+            status: "CREATED",
+            shippingCost: 0
+          },
+          update: {
+            provider: "Store Pickup",
+            courier: "Customer Store Collection (Hyderabad)",
+            awbNumber: "STORE-PICKUP",
+            trackingNumber: "STORE-PICKUP",
+            status: "CREATED"
+          }
+        }).catch(() => {
+        })
+      ]);
       return updatedOrder2;
     }
     const providerName = (preferredProvider || order.shippingProvider || "").toLowerCase().includes("nimbus") ? "NimbusPost" : "Delhivery";
@@ -10712,63 +10836,65 @@ async function autoProcessShipment(orderId, preferredProvider, courierId) {
         dimensions: calculatedDimensions
       });
     }
-    const updatedOrder = await prisma.order.update({
-      where: { id: order.id },
-      data: {
-        shippingProvider: providerName,
-        awbNumber: res.awbNumber,
-        trackingNumber: res.trackingNumber,
-        shipmentId: res.shipmentId,
-        shippingCharge: order.shippingFee || 0,
-        estimatedDelivery: res.estimatedDelivery ? new Date(res.estimatedDelivery) : null,
-        shipmentStatus: "CREATED",
-        pickupRequested: false,
-        labelUrl: res.labelUrl,
-        trackingUrl: res.trackingUrl,
-        manifestUrl: res.manifestUrl,
-        lastTrackingUpdate: /* @__PURE__ */ new Date(),
-        trackingHistory: [
-          {
-            date: (/* @__PURE__ */ new Date()).toISOString(),
-            status: "Shipment Created",
-            location: "NEXRA Fulfillment Hub",
-            remark: `Shipment manifest generated via ${providerName}`
-          }
-        ]
-      },
-      include: { items: { include: { product: true } }, user: true, shipment: true }
-    });
-    await prisma.shipment.upsert({
-      where: { orderId: order.id },
-      create: {
-        orderId: order.id,
-        orderNumber: order.orderNumber,
-        shipmentNumber: res.shipmentId,
-        provider: providerName,
-        courier: isNimbus ? "NimbusPost Partner Courier" : "Delhivery Surface & Express",
-        awbNumber: res.awbNumber,
-        trackingNumber: res.trackingNumber,
-        trackingUrl: res.trackingUrl,
-        status: "CREATED",
-        labelUrl: res.labelUrl,
-        shippingCost: order.shippingFee || 0,
-        estimatedDelivery: res.estimatedDelivery ? new Date(res.estimatedDelivery) : null
-      },
-      update: {
-        provider: providerName,
-        courier: isNimbus ? "NimbusPost Partner Courier" : "Delhivery Surface & Express",
-        awbNumber: res.awbNumber,
-        trackingNumber: res.trackingNumber,
-        trackingUrl: res.trackingUrl,
-        status: "CREATED",
-        labelUrl: res.labelUrl
-      }
-    }).catch(() => {
-    });
+    const [updatedOrder] = await Promise.all([
+      prisma.order.update({
+        where: { id: order.id },
+        data: {
+          shippingProvider: providerName,
+          awbNumber: res.awbNumber,
+          trackingNumber: res.trackingNumber,
+          shipmentId: res.shipmentId,
+          shippingCharge: order.shippingFee || 0,
+          estimatedDelivery: res.estimatedDelivery ? new Date(res.estimatedDelivery) : null,
+          shipmentStatus: "CREATED",
+          pickupRequested: false,
+          labelUrl: res.labelUrl,
+          trackingUrl: res.trackingUrl,
+          manifestUrl: res.manifestUrl,
+          lastTrackingUpdate: /* @__PURE__ */ new Date(),
+          trackingHistory: [
+            {
+              date: (/* @__PURE__ */ new Date()).toISOString(),
+              status: "Shipment Created",
+              location: "NEXRA Fulfillment Hub",
+              remark: `Shipment manifest generated via ${providerName}`
+            }
+          ]
+        },
+        include: { items: { include: { product: true } }, user: true, shipment: true }
+      }),
+      prisma.shipment.upsert({
+        where: { orderId: order.id },
+        create: {
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          shipmentNumber: res.shipmentId,
+          provider: providerName,
+          courier: isNimbus ? "NimbusPost Partner Courier" : "Delhivery Surface & Express",
+          awbNumber: res.awbNumber,
+          trackingNumber: res.trackingNumber,
+          trackingUrl: res.trackingUrl,
+          status: "CREATED",
+          labelUrl: res.labelUrl,
+          shippingCost: order.shippingFee || 0,
+          estimatedDelivery: res.estimatedDelivery ? new Date(res.estimatedDelivery) : null
+        },
+        update: {
+          provider: providerName,
+          courier: isNimbus ? "NimbusPost Partner Courier" : "Delhivery Surface & Express",
+          awbNumber: res.awbNumber,
+          trackingNumber: res.trackingNumber,
+          trackingUrl: res.trackingUrl,
+          status: "CREATED",
+          labelUrl: res.labelUrl
+        }
+      }).catch(() => {
+      })
+    ]);
     try {
       const custEmail = order.shippingAddress?.email || order.user?.email;
       if (custEmail) {
-        await sendEmail({
+        sendEmail({
           to: custEmail,
           subject: `Shipment Dispatched - Order #${order.orderNumber} (${providerName} AWB: ${res.awbNumber})`,
           html: `<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px;">
@@ -10778,6 +10904,7 @@ async function autoProcessShipment(orderId, preferredProvider, courierId) {
             <p><strong>Estimated Delivery:</strong> ${res.estimatedDelivery || "3-5 Days"}</p>
             <p style="margin-top: 16px;"><a href="${res.trackingUrl}" style="background-color: #4f46e5; color: white; padding: 10px 18px; text-decoration: none; border-radius: 8px; display: inline-block;">Track Your Shipment</a></p>
           </div>`
+        }).catch(() => {
         });
       }
     } catch (e) {
@@ -10939,15 +11066,37 @@ app.get("/api/orders", requireAuthMiddleware, async (req, res) => {
         include: {
           items: {
             include: {
-              product: { include: { images: true } },
-              variant: true,
-              customizationImages: true
+              product: {
+                select: {
+                  id: true,
+                  name: true,
+                  slug: true,
+                  sku: true,
+                  price: true,
+                  imageUrl: true,
+                  images: { select: { url: true, isPrimary: true, sortOrder: true } }
+                }
+              },
+              variant: {
+                select: { id: true, sku: true, name: true, price: true, colour: true, wattage: true, attributes: true }
+              },
+              customizationImages: {
+                select: { id: true, imageUrl: true, publicId: true, sortOrder: true }
+              }
             }
           },
-          user: true,
-          shipment: { include: { statusHistory: true } },
-          payment: true,
-          coupon: true
+          user: {
+            select: { id: true, name: true, email: true, phone: true }
+          },
+          shipment: {
+            include: { statusHistory: true }
+          },
+          payment: {
+            select: { id: true, razorpayOrderId: true, razorpayPaymentId: true, paymentStatus: true, paymentMethod: true }
+          },
+          coupon: {
+            select: { id: true, code: true, discountValue: true, type: true }
+          }
         },
         orderBy: [
           { createdAt: "desc" },
@@ -10966,35 +11115,38 @@ app.get("/api/orders", requireAuthMiddleware, async (req, res) => {
       (o) => o.awbNumber && (!o.shippingProvider || o.shippingProvider.toLowerCase().includes("delhivery")) && o.status !== "DELIVERED" && o.status !== "CANCELLED" && o.status !== "REFUNDED" && (!o.lastTrackingUpdate || Date.now() - new Date(o.lastTrackingUpdate).getTime() > 12e4)
     ).slice(0, 5);
     if (activeToSync.length > 0) {
-      await Promise.allSettled(activeToSync.map(async (ord) => {
-        try {
-          const tracking = await trackShipment(ord.awbNumber);
-          await syncDelhiveryOrderStatus(ord, tracking);
-        } catch (e) {
-        }
-      }));
-      rawOrders = await prisma.order.findMany({
-        where: whereClause,
-        include: {
-          items: {
-            include: {
-              product: { include: { images: true } },
-              variant: true,
-              customizationImages: true
-            }
+      const runSync = () => Promise.allSettled(
+        activeToSync.map(async (ord) => {
+          try {
+            const tracking = await trackShipment(ord.awbNumber);
+            await syncDelhiveryOrderStatus(ord, tracking);
+          } catch (e) {
+          }
+        })
+      );
+      if (req.query.syncTracking === "true") {
+        await runSync();
+        const refreshed = await prisma.order.findMany({
+          where: { id: { in: rawOrders.map((o) => o.id) } },
+          include: {
+            items: {
+              include: {
+                product: { select: { id: true, name: true, slug: true, sku: true, price: true, imageUrl: true, images: { select: { url: true, isPrimary: true, sortOrder: true } } } },
+                variant: { select: { id: true, sku: true, name: true, price: true, colour: true, wattage: true, attributes: true } },
+                customizationImages: { select: { id: true, imageUrl: true, publicId: true, sortOrder: true } }
+              }
+            },
+            user: { select: { id: true, name: true, email: true, phone: true } },
+            shipment: { include: { statusHistory: true } },
+            payment: { select: { id: true, razorpayOrderId: true, razorpayPaymentId: true, paymentStatus: true, paymentMethod: true } },
+            coupon: { select: { id: true, code: true, discountValue: true, type: true } }
           },
-          user: true,
-          shipment: { include: { statusHistory: true } },
-          payment: true,
-          coupon: true
-        },
-        orderBy: [
-          { createdAt: "desc" },
-          { id: "desc" }
-        ],
-        take: isPaginated ? limit : void 0,
-        skip
-      });
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }]
+        });
+        if (refreshed.length > 0) rawOrders = refreshed;
+      } else {
+        void runSync();
+      }
     }
     const nextCursor = hasMore && rawOrders.length > 0 ? encodeCursor({ id: rawOrders[rawOrders.length - 1].id, createdAt: rawOrders[rawOrders.length - 1].createdAt }) : null;
     const pagination = buildPaginationMeta({
@@ -11005,10 +11157,7 @@ app.get("/api/orders", requireAuthMiddleware, async (req, res) => {
       nextCursor
     });
     setPaginationHeaders(res, pagination);
-    console.log(`[GET /api/orders] Prisma query completion. Orders count: ${rawOrders.length}, Total: ${total}`);
-    console.log("[GET /api/orders] Formatter start...");
     const orders = rawOrders.map(formatOrder);
-    console.log("[GET /api/orders] Formatter completion.");
     if (!isPaginated || req.query.format === "array") {
       return res.json(orders);
     }
@@ -11085,10 +11234,10 @@ app.get("/api/orders/:id", requireAuthMiddleware, async (req, res) => {
     return res.status(500).json({ error: "Failed to fetch order details" });
   }
 });
-async function cancelOrderAndRestoreInventory(orderIdentifier, userId, isAdmin = false, reason) {
+async function cancelOrderAndRestoreInventory(orderIdentifier, userId, isAdmin = false, _reason) {
   const spaceVariant = orderIdentifier.replace(/-/g, " ");
   const hyphenVariant = orderIdentifier.replace(/\s+/g, "-");
-  return await prisma.$transaction(async (tx) => {
+  const cancelledOrderId = await prisma.$transaction(async (tx) => {
     const order = await tx.order.findFirst({
       where: {
         OR: [
@@ -11098,10 +11247,12 @@ async function cancelOrderAndRestoreInventory(orderIdentifier, userId, isAdmin =
           { orderNumber: hyphenVariant }
         ]
       },
-      include: {
-        items: { include: { product: true } },
-        user: true,
-        shipment: true
+      select: {
+        id: true,
+        userId: true,
+        status: true,
+        user: { select: { email: true } },
+        items: { select: { productId: true, variantId: true, quantity: true } }
       }
     });
     if (!order) {
@@ -11119,38 +11270,59 @@ async function cancelOrderAndRestoreInventory(orderIdentifier, userId, isAdmin =
       err.statusCode = 403;
       throw err;
     }
-    for (const item of order.items) {
+    const productRestores = /* @__PURE__ */ new Map();
+    const variantRestores = /* @__PURE__ */ new Map();
+    for (const item of order.items || []) {
       const qty = Number(item.quantity) || 1;
       if (item.productId) {
-        await tx.product.update({
-          where: { id: item.productId },
-          data: { stockQuantity: { increment: qty } }
-        }).catch((err) => {
-          console.warn(`[Stock Restore Warning] Could not update product stock for ${item.productId}:`, err);
-        });
+        productRestores.set(item.productId, (productRestores.get(item.productId) || 0) + qty);
       }
       if (item.variantId) {
-        await tx.productVariant.update({
-          where: { id: item.variantId },
-          data: { stockQuantity: { increment: qty } }
-        }).catch((err) => {
-          console.warn(`[Stock Restore Warning] Could not update variant stock for ${item.variantId}:`, err);
-        });
+        variantRestores.set(item.variantId, (variantRestores.get(item.variantId) || 0) + qty);
       }
     }
-    const updatedOrder = await tx.order.update({
-      where: { id: order.id },
-      data: {
-        status: "CANCELLED"
-      },
-      include: {
-        items: { include: { product: true } },
-        user: true,
-        shipment: true
-      }
+    const txOps = [];
+    productRestores.forEach((qty, productId) => {
+      txOps.push(
+        tx.product.update({
+          where: { id: productId },
+          data: { stockQuantity: { increment: qty } },
+          select: { id: true }
+        }).catch((err) => {
+          console.warn(`[Stock Restore Warning] Could not update product stock for ${productId}:`, err);
+        })
+      );
     });
-    return updatedOrder;
+    variantRestores.forEach((qty, variantId) => {
+      txOps.push(
+        tx.productVariant.update({
+          where: { id: variantId },
+          data: { stockQuantity: { increment: qty } },
+          select: { id: true }
+        }).catch((err) => {
+          console.warn(`[Stock Restore Warning] Could not update variant stock for ${variantId}:`, err);
+        })
+      );
+    });
+    txOps.push(
+      tx.order.update({
+        where: { id: order.id },
+        data: { status: "CANCELLED" },
+        select: { id: true }
+      })
+    );
+    await Promise.all(txOps);
+    return order.id;
+  }, { maxWait: 1e4, timeout: 25e3 });
+  const updatedOrder = await prisma.order.findUnique({
+    where: { id: cancelledOrderId },
+    include: {
+      items: { include: { product: true } },
+      user: { select: { id: true, name: true, email: true, phone: true } },
+      shipment: true
+    }
   });
+  return updatedOrder;
 }
 app.post(["/api/orders/:id/cancel", "/api/admin/orders/:id/cancel"], requireAuthMiddleware, async (req, res) => {
   const { id } = req.params;
@@ -11452,8 +11624,15 @@ var handleCashfreeVerifyPayment = async (req, res) => {
         return null;
       });
       if (updatedOrder) {
-        await incrementCouponUsageForOrder(updatedOrder, prevPaymentStatus);
-        const processed = await autoProcessShipment(updatedOrder.id, updatedOrder.shippingProvider);
+        if (updatedOrder.couponId || updatedOrder.couponCode) {
+          incrementCouponUsageForOrder(updatedOrder, prevPaymentStatus).catch(() => {
+          });
+        }
+        const shipmentPromise = autoProcessShipment(updatedOrder, updatedOrder.shippingProvider).catch(() => null);
+        const processed = await Promise.race([
+          shipmentPromise,
+          new Promise((resolve) => setTimeout(() => resolve(null), 2500))
+        ]);
         if (processed) updatedOrder = processed;
         sendNewOrderNotificationEmail(updatedOrder, "PAID").catch((e) => {
           console.error("[Payment Notification Email Failed]", e);
@@ -11465,7 +11644,7 @@ var handleCashfreeVerifyPayment = async (req, res) => {
       message: "Cashfree payment verified and order confirmed successfully",
       cashfree_order_id: effectiveCfOrderId,
       cashfree_payment_id: verifiedPaymentId,
-      order: updatedOrder
+      order: updatedOrder ? formatOrder(updatedOrder) : updatedOrder
     });
   } catch (err) {
     console.error("Verify Cashfree payment error:", err);
@@ -12277,25 +12456,27 @@ async function autoReconcilePendingCustomOrders() {
       orderBy: { createdAt: "desc" }
     });
     if (!awaitingOrders || awaitingOrders.length === 0) return;
-    for (const ord of awaitingOrders) {
-      if (ord.razorpayQrId && !ord.razorpayQrId.startsWith("qr_sim_") && !ord.razorpayQrId.startsWith("cflink_sim_")) {
-        try {
-          const check = await checkCashfreeCustomOrderPayment(ord.razorpayQrId, ord.razorpayOrderId);
-          if (check.isPaid) {
-            await prisma.customOrder.update({
-              where: { id: ord.id },
-              data: {
-                paymentStatus: "PAID",
-                paidAt: ord.paidAt || (/* @__PURE__ */ new Date()).toISOString(),
-                updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-              }
-            });
-            console.log(`[Auto-Reconcile] Custom order ${ord.id} automatically updated to PAID from Cashfree!`);
+    await Promise.allSettled(
+      awaitingOrders.map(async (ord) => {
+        if (ord.razorpayQrId && !ord.razorpayQrId.startsWith("qr_sim_") && !ord.razorpayQrId.startsWith("cflink_sim_")) {
+          try {
+            const check = await checkCashfreeCustomOrderPayment(ord.razorpayQrId, ord.razorpayOrderId);
+            if (check.isPaid) {
+              await prisma.customOrder.update({
+                where: { id: ord.id },
+                data: {
+                  paymentStatus: "PAID",
+                  paidAt: ord.paidAt || (/* @__PURE__ */ new Date()).toISOString(),
+                  updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+                }
+              });
+              console.log(`[Auto-Reconcile] Custom order ${ord.id} automatically updated to PAID from Cashfree!`);
+            }
+          } catch {
           }
-        } catch (checkErr) {
         }
-      }
-    }
+      })
+    );
   } catch (err) {
     console.warn("Auto-reconcile custom orders check warning:", err);
   }
@@ -12310,53 +12491,97 @@ async function autoExpirePendingCustomOrders() {
       (ord) => ord?.expiresAt && new Date(ord.expiresAt).getTime() <= now
     );
     if (expiredOrders.length === 0) return;
-    for (const ord of expiredOrders) {
-      if (ord.razorpayQrId && !ord.razorpayQrId.startsWith("qr_sim_") && !ord.razorpayQrId.startsWith("cflink_sim_")) {
-        try {
-          const check = await checkCashfreeCustomOrderPayment(ord.razorpayQrId, ord.razorpayOrderId);
-          if (check.isPaid) {
-            await prisma.customOrder.update({
-              where: { id: ord.id },
-              data: {
-                paymentStatus: "PAID",
-                paidAt: (/* @__PURE__ */ new Date()).toISOString(),
-                updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-              }
-            });
-            console.log(`[Auto-Expire] Custom order ${ord.id} was paid before expiring; marked as PAID!`);
-            continue;
+    await Promise.allSettled(
+      expiredOrders.map(async (ord) => {
+        if (ord.razorpayQrId && !ord.razorpayQrId.startsWith("qr_sim_") && !ord.razorpayQrId.startsWith("cflink_sim_")) {
+          try {
+            const check = await checkCashfreeCustomOrderPayment(ord.razorpayQrId, ord.razorpayOrderId);
+            if (check.isPaid) {
+              await prisma.customOrder.update({
+                where: { id: ord.id },
+                data: {
+                  paymentStatus: "PAID",
+                  paidAt: (/* @__PURE__ */ new Date()).toISOString(),
+                  updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+                }
+              });
+              console.log(`[Auto-Expire] Custom order ${ord.id} was paid before expiring; marked as PAID!`);
+              return;
+            }
+          } catch {
           }
-        } catch {
         }
-      }
-      await prisma.customOrder.update({
-        where: { id: ord.id },
-        data: {
-          paymentStatus: "EXPIRED",
-          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-        }
-      });
-    }
+        await prisma.customOrder.update({
+          where: { id: ord.id },
+          data: {
+            paymentStatus: "EXPIRED",
+            updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+          }
+        });
+      })
+    );
   } catch (err) {
     console.warn("Auto-expire custom orders check warning:", err);
   }
 }
 app.get("/api/admin/analytics", requireAdminMiddleware, async (req, res) => {
   try {
-    await autoExpirePendingCustomOrders();
-    const totalOrders = await prisma.order.count();
-    const totalProducts = await prisma.product.count();
-    const totalUsers = await prisma.user.count();
-    const totalQuotes = await prisma.quoteRequest.count();
-    const totalCustomers = totalUsers;
-    const orders = await prisma.order.findMany({
-      include: { items: { include: { product: true } } }
+    autoExpirePendingCustomOrders().catch(() => {
     });
+    const [
+      totalOrders,
+      totalProducts,
+      totalUsers,
+      totalQuotes,
+      orders,
+      customOrders,
+      categories
+    ] = await Promise.all([
+      prisma.order.count(),
+      prisma.product.count(),
+      prisma.user.count(),
+      prisma.quoteRequest.count(),
+      prisma.order.findMany({
+        orderBy: { createdAt: "desc" },
+        select: {
+          id: true,
+          orderNumber: true,
+          totalAmount: true,
+          createdAt: true,
+          status: true,
+          paymentStatus: true,
+          items: {
+            select: {
+              productId: true,
+              productTitle: true,
+              quantity: true,
+              total: true,
+              product: {
+                select: {
+                  name: true,
+                  categoryId: true
+                }
+              }
+            }
+          }
+        }
+      }),
+      prisma.customOrder.findMany({
+        orderBy: { createdAt: "desc" },
+        select: {
+          id: true,
+          amount: true,
+          paymentStatus: true,
+          createdAt: true
+        }
+      }),
+      prisma.category.findMany({
+        select: { id: true, name: true }
+      })
+    ]);
+    const totalCustomers = totalUsers;
     const totalRevenue = orders.reduce((sum, o) => sum + Number(o.totalAmount || 0), 0);
     const averageOrderValue = totalOrders > 0 ? Math.round(totalRevenue / totalOrders) : 0;
-    const customOrders = await prisma.customOrder.findMany({
-      orderBy: { createdAt: "desc" }
-    });
     const totalCustomOrders = customOrders.length;
     const paidCustomOrders = customOrders.filter((co) => co.paymentStatus === "PAID");
     const customOrdersPaidCount = paidCustomOrders.length;
@@ -12378,7 +12603,6 @@ app.get("/api/admin/analytics", requireAdminMiddleware, async (req, res) => {
       }
     });
     const revenueByDay = Object.values(days);
-    const categories = await prisma.category.findMany();
     const catMap = {};
     categories.forEach((c) => {
       catMap[c.id] = { name: c.name, revenue: 0 };
@@ -12444,7 +12668,7 @@ app.get("/api/admin/customers", requireAdminMiddleware, async (req, res) => {
     const [total, customers] = await Promise.all([
       prisma.user.count(),
       prisma.user.findMany({
-        include: { addresses: true, orders: true },
+        include: { addresses: true, _count: { select: { orders: true } } },
         orderBy: { createdAt: "desc" },
         skip: isAll ? void 0 : skip,
         take: isAll ? void 0 : limit
@@ -12453,7 +12677,7 @@ app.get("/api/admin/customers", requireAdminMiddleware, async (req, res) => {
     const formatted = await batchFormatUserResponses(customers);
     const enriched = formatted.map((f, idx) => ({
       ...f,
-      ordersCount: customers[idx]?.orders?.length || 0
+      ordersCount: customers[idx]?._count?.orders ?? customers[idx]?.orders?.length ?? 0
     }));
     const pagination = buildPaginationMeta({
       total,
@@ -12776,7 +13000,20 @@ app.get("/api/admin/shipments", requireAdminMiddleware, async (req, res) => {
       prisma.shipment.count(),
       prisma.shipment.findMany({
         where: whereClause,
-        include: { order: true, statusHistory: true },
+        include: {
+          order: {
+            select: {
+              id: true,
+              orderNumber: true,
+              status: true,
+              paymentStatus: true,
+              shippingProvider: true,
+              awbNumber: true,
+              trackingNumber: true
+            }
+          },
+          statusHistory: true
+        },
         orderBy: [
           { createdAt: "desc" },
           { id: "desc" }
@@ -13793,51 +14030,32 @@ app.post("/api/shipping/estimate", async (req, res) => {
     if (!destinationPincode) {
       return res.status(400).json({ error: "destinationPincode is required" });
     }
-    const productIds = Array.isArray(items) ? items.map((i) => i.productId || i.id).filter(Boolean) : [];
-    const dbProducts = await prisma.product.findMany({
+    const rawItems = Array.isArray(items) ? items : [];
+    const itemsNeedingDb = rawItems.filter((i) => i && (i.weight === void 0 || i.weight === null));
+    const productIds = itemsNeedingDb.map((i) => i.productId || i.id).filter(Boolean);
+    const dbProducts = productIds.length > 0 ? await prisma.product.findMany({
       where: { id: { in: productIds } },
       select: { id: true, name: true, weight: true, length: true, width: true, height: true }
-    });
+    }) : [];
     const productsById = new Map(dbProducts.map((product) => [product.id, product]));
-    const parcel = calculateParcelFromProducts((items || []).map((item) => ({
+    const parcel = calculateParcelFromProducts(rawItems.map((item) => ({
       quantity: item.quantity,
-      product: productsById.get(item.productId || item.id) || null
+      product: productsById.get(item.productId || item.id) || (item.weight !== void 0 && item.weight !== null ? item : null)
     })));
     const deadWeightGrams = parcel.weightInGrams;
     const finalDimensions = parcel.dimensions;
     const volumetricWeightKg = finalDimensions.length * finalDimensions.width * finalDimensions.height / 5e3;
     const volumetricWeightGrams = Math.round(volumetricWeightKg * 1e3);
     const chargeableWeightGrams = Math.max(deadWeightGrams, volumetricWeightGrams);
-    const effectiveOriginPin = originPincode || process.env.DELHIVERY_ORIGIN_PINCODE || "500090";
-    console.log("[API /api/shipping/estimate] Request parameters:", {
-      originPincode: effectiveOriginPin,
-      destinationPincode,
-      deadWeightGrams,
-      volumetricWeightGrams,
+    const effectiveOriginPin = originPincode || process.env.NIMBUSPOST_ORIGIN_PINCODE || process.env.DELHIVERY_ORIGIN_PINCODE || "500090";
+    const { delhiveryRes, nimbusRes } = await getCachedShippingRates({
+      originPin: effectiveOriginPin,
+      destPin: destinationPincode,
       chargeableWeightGrams,
       dimensions: finalDimensions,
       orderValue: Number(orderValue) || 0,
-      paymentType: paymentType || "Pre-paid",
-      itemCount: Array.isArray(items) ? items.length : 0
+      paymentType: paymentType === "COD" ? "COD" : "Pre-paid"
     });
-    const [delhiveryRes, nimbusRes] = await Promise.allSettled([
-      calculateShipping(
-        effectiveOriginPin,
-        destinationPincode,
-        chargeableWeightGrams,
-        finalDimensions,
-        Number(orderValue) || 0,
-        paymentType || "Pre-paid"
-      ),
-      calculateShipping2(
-        effectiveOriginPin,
-        destinationPincode,
-        chargeableWeightGrams,
-        finalDimensions,
-        Number(orderValue) || 0,
-        paymentType || "Pre-paid"
-      )
-    ]);
     const combinedOptions = [];
     let isServiceable = false;
     let codAvailable = false;

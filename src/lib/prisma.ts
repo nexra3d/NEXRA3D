@@ -1276,7 +1276,7 @@ export const prisma = new Proxy(rawPrisma, {
       return async () => {};
     }
     if (prop === '$transaction') {
-      return async (cbOrArray: any) => {
+      return async (cbOrArray: any, options?: { maxWait?: number; timeout?: number; isolationLevel?: any }) => {
         if (!hasDatabaseUrl) {
           const snapshot = memoryStore.snapshot();
           if (typeof cbOrArray === 'function') {
@@ -1298,11 +1298,14 @@ export const prisma = new Proxy(rawPrisma, {
           return null;
         }
         if (typeof cbOrArray === 'function') {
-          return rawPrisma.$transaction(async (rawTx: any) => {
-            return cbOrArray(rawTx);
-          });
+          return rawPrisma.$transaction(
+            async (rawTx: any) => {
+              return cbOrArray(rawTx);
+            },
+            { maxWait: 10000, timeout: 25000, ...(options || {}) }
+          );
         }
-        return rawPrisma.$transaction(cbOrArray);
+        return rawPrisma.$transaction(cbOrArray, options);
       };
     }
     if (prop in target && typeof (target as any)[prop] === 'function') {

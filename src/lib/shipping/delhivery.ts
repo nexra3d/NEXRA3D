@@ -328,7 +328,7 @@ export async function checkServiceability(pincode: string): Promise<Serviceabili
   });
 
   try {
-    const response = await axios.get(url, { params, headers, timeout: 7000 });
+    const response = await axios.get(url, { params, headers, timeout: 4500 });
     console.log(`[Delhivery API Response] GET Serviceability Status: ${response.status}`, JSON.stringify(response.data));
 
     if (response.data && Array.isArray(response.data.delivery_codes)) {
@@ -484,7 +484,7 @@ Declared Value: ₹${queryParams.clv || 0}
         'Authorization': `Token ${token}`,
         'Accept': 'application/json'
       },
-      timeout: 8000
+      timeout: 4500
     });
 
     const parsed = parseDelhiveryResponse(response.data);
@@ -777,7 +777,7 @@ export async function createShipment(orderData: {
           'Authorization': `Token ${token}`,
           'Content-Type': 'application/x-www-form-urlencoded'
         },
-        timeout: 10000
+        timeout: 5000
       });
 
       console.log('[Delhivery Create Shipment Raw Response]:', JSON.stringify(response.data));
@@ -1008,7 +1008,7 @@ export async function trackShipment(awbNumber: string): Promise<TrackingResult> 
         headers: {
           'Authorization': `Token ${DELHIVERY_API_TOKEN}`
         },
-        timeout: 6000
+        timeout: 4000
       });
 
       if (response.data && response.data.ShipmentData && response.data.ShipmentData.length > 0) {

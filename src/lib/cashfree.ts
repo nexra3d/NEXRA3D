@@ -141,7 +141,8 @@ export async function createCashfreeOrder(params: {
   const response = await fetch(`${cfg.baseUrl}/orders`, {
     method: 'POST',
     headers: getCashfreeHeaders(cfg),
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(8000)
   });
 
   const data: any = await response.json().catch(() => ({}));
@@ -182,11 +183,13 @@ export async function verifyCashfreeOrderPayment(orderId: string): Promise<{
     const [orderRes, paymentsRes] = await Promise.all([
       fetch(`${cfg.baseUrl}/orders/${encodeURIComponent(orderId)}`, {
         method: 'GET',
-        headers: getCashfreeHeaders(cfg)
+        headers: getCashfreeHeaders(cfg),
+        signal: AbortSignal.timeout(8000)
       }),
       fetch(`${cfg.baseUrl}/orders/${encodeURIComponent(orderId)}/payments`, {
         method: 'GET',
-        headers: getCashfreeHeaders(cfg)
+        headers: getCashfreeHeaders(cfg),
+        signal: AbortSignal.timeout(8000)
       })
     ]);
 
@@ -486,10 +489,18 @@ export async function checkCashfreeCustomOrderPayment(
   // 1. Check Cashfree Payment Link status if linkId present
   if (qrOrLinkId && !qrOrLinkId.startsWith('cflink_sim_') && !qrOrLinkId.startsWith('qr_sim_')) {
     try {
-      const linkRes = await fetch(`${cfg.baseUrl}/links/${encodeURIComponent(qrOrLinkId)}`, {
-        method: 'GET',
-        headers: getCashfreeHeaders(cfg)
-      });
+      const [linkRes, linkOrdersRes] = await Promise.all([
+        fetch(`${cfg.baseUrl}/links/${encodeURIComponent(qrOrLinkId)}`, {
+          method: 'GET',
+          headers: getCashfreeHeaders(cfg),
+          signal: AbortSignal.timeout(6000)
+        }),
+        fetch(`${cfg.baseUrl}/links/${encodeURIComponent(qrOrLinkId)}/orders`, {
+          method: 'GET',
+          headers: getCashfreeHeaders(cfg),
+          signal: AbortSignal.timeout(6000)
+        })
+      ]);
       if (linkRes.ok) {
         const linkData: any = await linkRes.json().catch(() => ({}));
         if (String(linkData?.link_status || '').toUpperCase() === 'PAID') {
@@ -502,10 +513,6 @@ export async function checkCashfreeCustomOrderPayment(
         }
       }
 
-      const linkOrdersRes = await fetch(`${cfg.baseUrl}/links/${encodeURIComponent(qrOrLinkId)}/orders`, {
-        method: 'GET',
-        headers: getCashfreeHeaders(cfg)
-      });
       if (linkOrdersRes.ok) {
         const ordersData: any = await linkOrdersRes.json().catch(() => []);
         const paidOrder = Array.isArray(ordersData)

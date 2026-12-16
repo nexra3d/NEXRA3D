@@ -88,9 +88,49 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASHFREE');
   const [isProcessingOrder, setIsProcessingOrder] = useState(false);
+  const [isVerifyingPayment, setIsVerifyingPayment] = useState(false);
   const [createdOrder, setCreatedOrder] = useState<Order | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [cashfreeOrderDetails, setCashfreeOrderDetails] = useState<any | null>(null);
+
+  const ensureCashfreeSdk = async (timeoutMs = 3000): Promise<boolean> => {
+    if (typeof window === 'undefined') return false;
+    if (typeof (window as any).Cashfree === 'function') return true;
+
+    const existingScript = document.querySelector('script[src*="sdk.cashfree.com/js/v3/cashfree.js"]') as HTMLScriptElement | null;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(pollTimer);
+        clearTimeout(timeoutTimer);
+        resolve(ok);
+      };
+
+      const pollTimer = window.setInterval(() => {
+        if (typeof (window as any).Cashfree === 'function') {
+          done(true);
+        }
+      }, 40);
+
+      const timeoutTimer = window.setTimeout(() => {
+        done(typeof (window as any).Cashfree === 'function');
+      }, timeoutMs);
+
+      if (existingScript) {
+        existingScript.addEventListener('load', () => done(typeof (window as any).Cashfree === 'function'), { once: true });
+        existingScript.addEventListener('error', () => done(false), { once: true });
+      } else {
+        const script = document.createElement('script');
+        script.src = 'https://sdk.cashfree.com/js/v3/cashfree.js';
+        script.async = true;
+        script.onload = () => done(typeof (window as any).Cashfree === 'function');
+        script.onerror = () => done(false);
+        document.head.appendChild(script);
+      }
+    });
+  };
 
   useEffect(() => {
     if (savedAddresses && savedAddresses.length > 0) {
@@ -316,9 +356,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
 
     setIsProcessingOrder(true);
+    setIsVerifyingPayment(false);
 
     try {
-      const checkoutRes = await apiFetch('/api/checkout', {
+      const checkoutPromise = apiFetch('/api/checkout', {
         method: 'POST',
         body: JSON.stringify({
           addressId: chosenAddress?.id,
@@ -339,6 +380,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           courierName: selectedShippingOption?.name || 'Delhivery Surface',
           destinationPincode: chosenAddress?.postalCode || newPostalCode || activePincode || '560001',
           estimatedDeliveryDate: shippingEstimate?.estimatedDeliveryDate,
+          createPaymentSession: paymentMethod !== 'COD',
+          returnUrl: `${window.location.origin}/?cashfree_order_id={order_id}`,
           items: safeCartItems.map((ci) => ({
             productId: ci.productId || ci.product?.id,
             quantity: ci.quantity,
@@ -351,32 +394,40 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         })
       });
 
+      const [checkoutRes, sdkReady] = await Promise.all([
+        checkoutPromise,
+        paymentMethod !== 'COD' ? ensureCashfreeSdk(2500) : Promise.resolve(false)
+      ]);
+
       const checkoutData = await checkoutRes.json();
       if (!checkoutRes.ok || !checkoutData.success) {
         throw new Error(checkoutData.error || 'Failed to initiate order checkout');
       }
 
       const orderObj = checkoutData.order;
-      setIsProcessingOrder(false);
 
       if (paymentMethod === 'COD') {
+        setIsProcessingOrder(false);
         setCreatedOrder(orderObj);
         onOrderCompleted(orderObj);
         setStep('success');
       } else {
-        const cfRes = await apiFetch('/api/payments/cashfree/create-order', {
-          method: 'POST',
-          body: JSON.stringify({
-            orderId: orderObj.id,
-            amount: orderObj.totalAmount,
-            currency: 'INR',
-            returnUrl: `${window.location.origin}/?cashfree_order_id={order_id}&db_order_id=${encodeURIComponent(orderObj.id)}`
-          })
-        });
+        let cfData = checkoutData.cashfreeOrder || null;
+        if (!cfData) {
+          const cfRes = await apiFetch('/api/payments/cashfree/create-order', {
+            method: 'POST',
+            body: JSON.stringify({
+              orderId: orderObj.id,
+              amount: orderObj.totalAmount,
+              currency: 'INR',
+              returnUrl: `${window.location.origin}/?cashfree_order_id={order_id}&db_order_id=${encodeURIComponent(orderObj.id)}`
+            })
+          });
 
-        const cfData = await cfRes.json();
-        if (!cfRes.ok) {
-          throw new Error(cfData.error || 'Failed to create Cashfree payment order');
+          cfData = await cfRes.json();
+          if (!cfRes.ok) {
+            throw new Error(cfData.error || 'Failed to create Cashfree payment order');
+          }
         }
 
         const cashfreeOrder = {
@@ -389,9 +440,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
         const cfOrderId = cfData.order_id || cfData.id || cfData.cashfreeOrderId;
         const paymentSessionId = cfData.payment_session_id || cfData.paymentSessionId;
+        const canOpenSdk = sdkReady || typeof (window as any).Cashfree === 'function';
+
+        setIsProcessingOrder(false);
 
         // Open Cashfree Drop-in Checkout JS v3 Modal when live credentials & SDK are available
-        if (!cfData.isSimulated && paymentSessionId && typeof (window as any).Cashfree === 'function') {
+        if (!cfData.isSimulated && paymentSessionId && canOpenSdk) {
           try {
             const cashfree = (window as any).Cashfree({
               mode: cfData.environment === 'PRODUCTION' ? 'production' : 'sandbox'
@@ -404,12 +458,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               .then(async (result: any) => {
                 if (result?.error) {
                   setIsProcessingOrder(false);
+                  setIsVerifyingPayment(false);
                   setStep('payment');
                   setCheckoutError(result.error.message || 'Payment modal closed or failed. Please try again.');
                   return;
                 }
 
                 setIsProcessingOrder(true);
+                setIsVerifyingPayment(true);
                 setCheckoutError(null);
                 try {
                   const verifyRes = await apiFetch('/api/payments/cashfree/verify', {
@@ -421,6 +477,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   });
                   const verifyData = await verifyRes.json();
                   setIsProcessingOrder(false);
+                  setIsVerifyingPayment(false);
                   if (verifyRes.ok && verifyData.success) {
                     const finalOrder = verifyData.order || orderObj;
                     setCreatedOrder(finalOrder);
@@ -434,16 +491,19 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   console.error('Verify error:', err);
                   setCheckoutError(err.message || 'Payment verification failed');
                   setIsProcessingOrder(false);
+                  setIsVerifyingPayment(false);
                   setStep('payment');
                 }
               })
               .catch((sdkErr: any) => {
                 setIsProcessingOrder(false);
+                setIsVerifyingPayment(false);
                 setStep('payment');
                 setCheckoutError(sdkErr?.message || 'Cashfree payment could not be completed.');
               });
           } catch (initErr: any) {
             setIsProcessingOrder(false);
+            setIsVerifyingPayment(false);
             setStep('payment');
             setCheckoutError(initErr?.message || 'Unable to launch Cashfree checkout.');
           }
@@ -455,6 +515,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       console.error('Checkout error:', err);
       setCheckoutError(err.message || 'An error occurred during checkout');
       setIsProcessingOrder(false);
+      setIsVerifyingPayment(false);
     }
   };
 
@@ -1101,10 +1162,25 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   disabled={isProcessingOrder}
                   className="w-2/3 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm py-4 rounded-2xl flex items-center justify-center space-x-2 transition-all shadow-md cursor-pointer disabled:opacity-50"
                 >
-                  <ShieldCheck className="w-5 h-5" />
-                  <span>
-                    {paymentMethod !== 'COD' ? 'Launch Cashfree Gateway' : 'Confirm Order (COD)'}
-                  </span>
+                  {isProcessingOrder ? (
+                    <>
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                      <span>
+                        {isVerifyingPayment
+                          ? 'Confirming Payment & Order Status...'
+                          : paymentMethod !== 'COD'
+                          ? 'Opening Cashfree Gateway...'
+                          : 'Confirming Order...'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="w-5 h-5" />
+                      <span>
+                        {paymentMethod !== 'COD' ? 'Launch Cashfree Gateway' : 'Confirm Order (COD)'}
+                      </span>
+                    </>
+                  )}
                 </button>
               </div>
             </div>

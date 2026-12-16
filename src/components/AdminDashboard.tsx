@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   LayoutDashboard,
@@ -176,18 +176,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return headers;
   };
 
-  const [adminOrders, setAdminOrders] = useState<Order[]>([]);
+  const [adminOrders, setAdminOrders] = useState<Order[]>(Array.isArray(orders) ? orders : []);
   const [ordersPage, setOrdersPage] = useState<number>(1);
   const [ordersHasMore, setOrdersHasMore] = useState<boolean>(false);
+  const [ordersLoading, setOrdersLoading] = useState<boolean>(false);
   const [ordersLoadingMore, setOrdersLoadingMore] = useState<boolean>(false);
 
   const [shipmentsPage, setShipmentsPage] = useState<number>(1);
   const [shipmentsHasMore, setShipmentsHasMore] = useState<boolean>(false);
+  const [shipmentsLoading, setShipmentsLoading] = useState<boolean>(false);
   const [shipmentsLoadingMore, setShipmentsLoadingMore] = useState<boolean>(false);
 
   const [customersPage, setCustomersPage] = useState<number>(1);
   const [customersHasMore, setCustomersHasMore] = useState<boolean>(false);
+  const [customersLoading, setCustomersLoading] = useState<boolean>(false);
   const [customersLoadingMore, setCustomersLoadingMore] = useState<boolean>(false);
+
+  const [analyticsLoading, setAnalyticsLoading] = useState<boolean>(false);
+
+  const lastFetchedRef = useRef<{
+    orders: number;
+    shipments: number;
+    customers: number;
+    analytics: number;
+    integrations: number;
+  }>({
+    orders: 0,
+    shipments: 0,
+    customers: 0,
+    analytics: 0,
+    integrations: 0
+  });
+  const ADMIN_CACHE_TTL_MS = 15000;
+
+  useEffect(() => {
+    if (Array.isArray(orders) && orders.length > 0 && adminOrders.length === 0) {
+      setAdminOrders(orders);
+    }
+  }, [orders]);
 
   // Products table pagination (default 20 items per page)
   const [productPage, setProductPage] = useState<number>(1);
@@ -207,9 +233,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [inventoryVisibleCount, setInventoryVisibleCount] = useState<number>(20);
   const [inventoryPaginationMode, setInventoryPaginationMode] = useState<'pages' | 'infinite'>('pages');
 
-  const fetchAdminOrders = async (page = 1, append = false) => {
+  const fetchAdminOrders = async (page = 1, append = false, force = false) => {
+    const now = Date.now();
+    if (!append && !force && adminOrders.length > 0 && now - lastFetchedRef.current.orders < ADMIN_CACHE_TTL_MS) {
+      return;
+    }
     try {
       if (append) setOrdersLoadingMore(true);
+      else setOrdersLoading(true);
       const res = await fetch(`/api/orders?admin=true&page=${page}&limit=20`, {
         headers: getAuthHeaders(),
         credentials: 'include'
@@ -219,6 +250,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const items = Array.isArray(data) ? data : (data?.orders || data?.data || []);
         setOrdersHasMore(Boolean(data?.pagination?.hasMore || data?.hasMore));
         setOrdersPage(page);
+        lastFetchedRef.current.orders = Date.now();
         if (append) {
           setAdminOrders((prev) => [...prev, ...items]);
         } else {
@@ -229,12 +261,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       console.error('Failed to fetch admin orders:', err);
     } finally {
       if (append) setOrdersLoadingMore(false);
+      else setOrdersLoading(false);
     }
   };
 
-  const fetchShipments = async (page = 1, append = false) => {
+  const fetchShipments = async (page = 1, append = false, force = false) => {
+    const now = Date.now();
+    if (!append && !force && shipmentsList.length > 0 && now - lastFetchedRef.current.shipments < ADMIN_CACHE_TTL_MS) {
+      return;
+    }
     try {
       if (append) setShipmentsLoadingMore(true);
+      else setShipmentsLoading(true);
       const res = await fetch(`/api/admin/shipments?page=${page}&limit=20`, {
         headers: getAuthHeaders(),
         credentials: 'include'
@@ -244,6 +282,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const items = Array.isArray(data) ? data : (data?.shipments || data?.data || []);
         setShipmentsHasMore(Boolean(data?.pagination?.hasMore || data?.hasMore));
         setShipmentsPage(page);
+        lastFetchedRef.current.shipments = Date.now();
         if (append) {
           setShipmentsList((prev) => [...prev, ...items]);
         } else {
@@ -254,12 +293,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       console.error('Failed to fetch shipments:', err);
     } finally {
       if (append) setShipmentsLoadingMore(false);
+      else setShipmentsLoading(false);
     }
   };
 
-  const fetchCustomers = async (page = 1, append = false) => {
+  const fetchCustomers = async (page = 1, append = false, force = false) => {
+    const now = Date.now();
+    if (!append && !force && customersList.length > 0 && now - lastFetchedRef.current.customers < ADMIN_CACHE_TTL_MS) {
+      return;
+    }
     try {
       if (append) setCustomersLoadingMore(true);
+      else setCustomersLoading(true);
       const res = await fetch(`/api/admin/customers?page=${page}&limit=20`, {
         headers: getAuthHeaders(),
         credentials: 'include'
@@ -269,6 +314,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const items = Array.isArray(data) ? data : (data?.customers || data?.data || []);
         setCustomersHasMore(Boolean(data?.pagination?.hasMore || data?.hasMore));
         setCustomersPage(page);
+        lastFetchedRef.current.customers = Date.now();
         if (append) {
           setCustomersList((prev) => [...prev, ...items]);
         } else {
@@ -279,16 +325,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       console.error('Failed to fetch customers:', err);
     } finally {
       if (append) setCustomersLoadingMore(false);
+      else setCustomersLoading(false);
     }
   };
-
-  useEffect(() => {
-    if (!isOpen) return;
-    fetchAdminOrders();
-    if (activeTab === 'shipments' || activeTab === 'orders' || activeTab === 'overview') {
-      fetchShipments();
-    }
-  }, [activeTab, isOpen]);
 
   const handleCreateShipmentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -497,32 +536,85 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [varSize, setVarSize] = useState('');
   const [variantError, setVariantError] = useState<string | null>(null);
 
-  const fetchAnalytics = () => {
+  const fetchAnalytics = (force = false) => {
+    const now = Date.now();
+    if (!force && analytics && now - lastFetchedRef.current.analytics < ADMIN_CACHE_TTL_MS) {
+      return;
+    }
+    setAnalyticsLoading(true);
     fetch('/api/admin/analytics', { headers: getAuthHeaders(), credentials: 'include' })
       .then((res) => res.json())
       .then((data) => {
         if (data && !data.error) {
           setAnalytics(data);
+          lastFetchedRef.current.analytics = Date.now();
         }
       })
-      .catch((err) => console.error(err));
+      .catch((err) => console.error(err))
+      .finally(() => setAnalyticsLoading(false));
   };
 
-  useEffect(() => {
-    if (!isOpen) return;
-    fetchAdminOrders();
-    fetchShipments();
-    fetchAnalytics();
-    fetchCustomers();
-
+  const fetchIntegrationsStatus = (force = false) => {
+    const now = Date.now();
+    if (!force && integrationsStatus.length > 0 && now - lastFetchedRef.current.integrations < ADMIN_CACHE_TTL_MS) {
+      return;
+    }
     fetch('/api/integrations/status', { headers: getAuthHeaders(), credentials: 'include' })
       .then((res) => res.json())
       .then((data) => {
         if (data && data.services) {
           setIntegrationsStatus(data.services || []);
+          lastFetchedRef.current.integrations = Date.now();
         }
       })
       .catch((err) => console.error(err));
+  };
+
+  const handleForceSync = () => {
+    lastFetchedRef.current = {
+      orders: 0,
+      shipments: 0,
+      customers: 0,
+      analytics: 0,
+      integrations: 0
+    };
+    onRefreshData();
+    if (activeTab === 'overview') {
+      fetchAnalytics(true);
+      fetchAdminOrders(1, false, true);
+    } else if (activeTab === 'orders' || activeTab === 'payments') {
+      fetchAdminOrders(1, false, true);
+    } else if (activeTab === 'shipments') {
+      fetchShipments(1, false, true);
+    } else if (activeTab === 'customers') {
+      fetchCustomers(1, false, true);
+    } else if (activeTab === 'reports') {
+      fetchAnalytics(true);
+    } else if (activeTab === 'integrations') {
+      fetchIntegrationsStatus(true);
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (activeTab === 'overview') {
+      fetchAnalytics();
+      fetchAdminOrders();
+    } else if (activeTab === 'orders') {
+      fetchAdminOrders();
+      fetchShipments();
+    } else if (activeTab === 'payments') {
+      fetchAdminOrders();
+    } else if (activeTab === 'shipments') {
+      fetchShipments();
+      if (adminOrders.length === 0) fetchAdminOrders();
+    } else if (activeTab === 'customers') {
+      fetchCustomers();
+    } else if (activeTab === 'reports') {
+      fetchAnalytics();
+    } else if (activeTab === 'integrations') {
+      fetchIntegrationsStatus();
+    }
   }, [isOpen, activeTab]);
 
   // Load product images, variants, and lamp options when editing a product
@@ -1981,11 +2073,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <div className="flex items-center space-x-3">
             <button
-              onClick={onRefreshData}
+              onClick={handleForceSync}
               className="p-2 text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-xl transition-colors cursor-pointer text-xs flex items-center gap-1"
               title="Refresh Data"
             >
-              <RefreshCw className="w-4 h-4" />
+              <RefreshCw className={`w-4 h-4 ${(ordersLoading || shipmentsLoading || customersLoading || analyticsLoading) ? 'animate-spin text-indigo-600' : ''}`} />
               <span className="hidden sm:inline">Sync</span>
             </button>
 
@@ -4161,7 +4253,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <div className="space-y-3">
-                {displayOrders.length === 0 ? (
+                {ordersLoading && displayOrders.length === 0 ? (
+                  <div className="text-center py-10 bg-white border border-slate-200 rounded-2xl flex flex-col items-center justify-center gap-2">
+                    <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
+                    <p className="text-slate-500 font-semibold">Loading orders...</p>
+                  </div>
+                ) : displayOrders.length === 0 ? (
                   <div className="text-center py-8 bg-white border border-slate-200 rounded-2xl">
                     <p className="text-slate-500 font-medium">No matching orders found.</p>
                   </div>
@@ -5025,13 +5122,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {customersList.map((c) => (
-                      <tr key={c.id} className="border-b border-slate-100 hover:bg-slate-50 transition-colors">
-                        <td className="p-3 font-bold text-slate-800">{c.name}</td>
-                        <td className="p-3 text-slate-600">{c.email}</td>
-                        <td className="p-3 text-slate-500">{c.createdAt.split('T')[0]}</td>
+                    {customersLoading && customersList.length === 0 ? (
+                      <tr>
+                        <td colSpan={3} className="p-8 text-center text-slate-500 font-semibold">
+                          <div className="inline-flex items-center gap-2">
+                            <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+                            <span>Loading customers...</span>
+                          </div>
+                        </td>
                       </tr>
-                    ))}
+                    ) : customersList.length === 0 ? (
+                      <tr>
+                        <td colSpan={3} className="p-8 text-center text-slate-500 font-medium">No registered customers found.</td>
+                      </tr>
+                    ) : (
+                      customersList.map((c) => (
+                        <tr key={c.id} className="border-b border-slate-100 hover:bg-slate-50 transition-colors">
+                          <td className="p-3 font-bold text-slate-800">{c.name}</td>
+                          <td className="p-3 text-slate-600">{c.email}</td>
+                          <td className="p-3 text-slate-500">{c.createdAt.split('T')[0]}</td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -5102,54 +5214,69 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {displayOrders.map((o) => (
-                      <tr key={o.id} className="border-b border-slate-100 hover:bg-slate-50 transition-colors">
-                        <td className="p-3">
-                          <span className="font-bold text-slate-800 block">{o.orderNumber}</span>
-                          <span className="text-[10px] text-slate-500 font-mono">{o.invoiceNumber || 'INV-PENDING'}</span>
-                        </td>
-                        <td className="p-3 font-semibold text-slate-700">{o.paymentMethod}</td>
-                        <td className="p-3 font-mono text-[11px] text-slate-600">{(o as any).cashfreeOrderId || o.razorpayOrderId || 'N/A'}</td>
-                        <td className="p-3 font-mono text-[11px] text-slate-600">{(o as any).cashfreePaymentId || (o as any).razorpayPaymentId || o.paymentId || 'N/A'}</td>
-                        <td className="p-3 font-extrabold text-slate-900">₹{Number(o.totalAmount || 0).toLocaleString('en-IN')}</td>
-                        <td className="p-3">
-                          <span className={`inline-block font-extrabold text-[10px] px-2 py-0.5 rounded ${
-                            o.paymentStatus === 'CAPTURED' || o.paymentStatus === 'SUCCESS'
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                              : o.paymentStatus === 'FAILED'
-                              ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                              : 'bg-amber-50 text-amber-700 border border-amber-200'
-                          }`}>
-                            {o.paymentStatus}
-                          </span>
-                        </td>
-                        <td className="p-3 text-right">
-                          <button
-                            onClick={async () => {
-                              try {
-                                const res = await fetch(`/api/admin/orders/${o.id}/reconcile`, {
-                                  method: 'POST',
-                                  headers: getAuthHeaders(),
-                                  credentials: 'include'
-                                });
-                                const data = await res.json();
-                                if (data.success) {
-                                  alert(`Order ${o.orderNumber} reconciled. Status: ${data.order.paymentStatus}`);
-                                  onRefreshData();
-                                } else {
-                                  alert(`Reconciliation error: ${data.error}`);
-                                }
-                              } catch (err: any) {
-                                alert(`Error: ${err.message}`);
-                              }
-                            }}
-                            className="bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[10px] font-bold px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
-                          >
-                            Reconcile Order
-                          </button>
+                    {ordersLoading && displayOrders.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="p-8 text-center text-slate-500 font-semibold">
+                          <div className="inline-flex items-center gap-2">
+                            <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+                            <span>Loading payment transactions...</span>
+                          </div>
                         </td>
                       </tr>
-                    ))}
+                    ) : displayOrders.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="p-8 text-center text-slate-500 font-medium">No payment transactions found.</td>
+                      </tr>
+                    ) : (
+                      displayOrders.map((o) => (
+                        <tr key={o.id} className="border-b border-slate-100 hover:bg-slate-50 transition-colors">
+                          <td className="p-3">
+                            <span className="font-bold text-slate-800 block">{o.orderNumber}</span>
+                            <span className="text-[10px] text-slate-500 font-mono">{o.invoiceNumber || 'INV-PENDING'}</span>
+                          </td>
+                          <td className="p-3 font-semibold text-slate-700">{o.paymentMethod}</td>
+                          <td className="p-3 font-mono text-[11px] text-slate-600">{(o as any).cashfreeOrderId || o.razorpayOrderId || 'N/A'}</td>
+                          <td className="p-3 font-mono text-[11px] text-slate-600">{(o as any).cashfreePaymentId || (o as any).razorpayPaymentId || o.paymentId || 'N/A'}</td>
+                          <td className="p-3 font-extrabold text-slate-900">₹{Number(o.totalAmount || 0).toLocaleString('en-IN')}</td>
+                          <td className="p-3">
+                            <span className={`inline-block font-extrabold text-[10px] px-2 py-0.5 rounded ${
+                              o.paymentStatus === 'CAPTURED' || o.paymentStatus === 'SUCCESS'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : o.paymentStatus === 'FAILED'
+                                ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                : 'bg-amber-50 text-amber-700 border border-amber-200'
+                            }`}>
+                              {o.paymentStatus}
+                            </span>
+                          </td>
+                          <td className="p-3 text-right">
+                            <button
+                              onClick={async () => {
+                                try {
+                                  const res = await fetch(`/api/admin/orders/${o.id}/reconcile`, {
+                                    method: 'POST',
+                                    headers: getAuthHeaders(),
+                                    credentials: 'include'
+                                  });
+                                  const data = await res.json();
+                                  if (data.success) {
+                                    alert(`Order ${o.orderNumber} reconciled. Status: ${data.order.paymentStatus}`);
+                                    onRefreshData();
+                                  } else {
+                                    alert(`Reconciliation error: ${data.error}`);
+                                  }
+                                } catch (err: any) {
+                                  alert(`Error: ${err.message}`);
+                                }
+                              }}
+                              className="bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-[10px] font-bold px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
+                            >
+                              Reconcile Order
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
