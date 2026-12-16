@@ -842,6 +842,50 @@ export default function App() {
     }
   }, [user?.id]);
 
+  // Verify Cashfree redirect return parameters if customer returns via return_url
+  useEffect(() => {
+    if (typeof window === 'undefined' || !user?.id) return;
+    const params = new URLSearchParams(window.location.search);
+    const cfOrderId = params.get('cashfree_order_id');
+    const dbOrderId = params.get('db_order_id') || undefined;
+    if (!cfOrderId) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiFetch('/api/payments/cashfree/verify', {
+          method: 'POST',
+          body: JSON.stringify({
+            orderId: dbOrderId,
+            cashfree_order_id: cfOrderId
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled) {
+          params.delete('cashfree_order_id');
+          params.delete('db_order_id');
+          const nextSearch = params.toString();
+          window.history.replaceState(null, '', window.location.pathname + (nextSearch ? `?${nextSearch}` : ''));
+
+          if (res.ok && data?.success) {
+            await refreshUserData();
+            setAccountSubSection('orders');
+            setCurrentView('account');
+            showToast('Cashfree payment verified! Order confirmed.');
+          } else if (data?.error) {
+            showToast(data.error);
+          }
+        }
+      } catch (err) {
+        console.error('Cashfree redirect verification error:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
+
   // URL persistence synchronization (Sync currentView -> address bar and localStorage)
   useEffect(() => {
     localStorage.setItem('nexra_current_view', currentView);
@@ -1952,7 +1996,7 @@ export default function App() {
           />
         )}
 
-        {/* 3. Checkout Modal (Razorpay + COD) */}
+        {/* 3. Checkout Modal (Cashfree + COD) */}
         {isCheckoutOpen && (
           <CheckoutModal
             isOpen={isCheckoutOpen}

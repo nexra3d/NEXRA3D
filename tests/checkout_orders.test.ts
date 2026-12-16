@@ -3,7 +3,7 @@ import request from 'supertest';
 import app from '../app';
 import { prisma } from '../src/lib/prisma';
 
-describe('Checkout, COD Order, Razorpay Order, 10 Consecutive Orders & Order Isolation', () => {
+describe('Checkout, COD Order, Cashfree Order, 10 Consecutive Orders & Order Isolation', () => {
   let user1Token = '';
   let user1Id = '';
   let user1Email = '';
@@ -75,7 +75,7 @@ describe('Checkout, COD Order, Razorpay Order, 10 Consecutive Orders & Order Iso
     expect(dbOrder?.paymentStatus).toBe('COD');
   });
 
-  it('7. Razorpay Order: Should initiate Razorpay payment and verify payment', async () => {
+  it('7. Cashfree Order: Should initiate Cashfree payment and verify payment', async () => {
     // Add item to cart first
     await request(app)
       .post('/api/cart/items')
@@ -87,9 +87,9 @@ describe('Checkout, COD Order, Razorpay Order, 10 Consecutive Orders & Order Iso
       .post('/api/checkout')
       .set('Authorization', `Bearer ${user1Token}`)
       .send({
-        paymentMethod: 'RAZORPAY',
+        paymentMethod: 'CASHFREE',
         shippingAddress: {
-          street: '200 Razorpay Tech Park',
+          street: '200 Cashfree Tech Park',
           city: 'Bengaluru',
           state: 'Karnataka',
           postalCode: '560001',
@@ -100,15 +100,15 @@ describe('Checkout, COD Order, Razorpay Order, 10 Consecutive Orders & Order Iso
     expect([200, 201]).toContain(checkoutRes.status);
     const orderId = checkoutRes.body.order.id;
 
-    // 2. Verify Razorpay Payment endpoint
+    // 2. Verify Cashfree Payment endpoint
     const verifyRes = await request(app)
-      .post('/api/payments/razorpay/verify')
+      .post('/api/payments/cashfree/verify')
       .set('Authorization', `Bearer ${user1Token}`)
       .send({
         orderId,
-        razorpay_order_id: 'rzp_test_order_12345',
-        razorpay_payment_id: 'pay_test_payment_67890',
-        razorpay_signature: 'sig_test_1234567890'
+        cashfree_order_id: 'cf_test_order_12345',
+        cashfree_payment_id: 'cf_pay_test_payment_67890',
+        signature: 'sig_test_1234567890'
       });
 
     expect(verifyRes.status).toBe(200);
@@ -118,7 +118,7 @@ describe('Checkout, COD Order, Razorpay Order, 10 Consecutive Orders & Order Iso
     const dbOrder = await prisma.order.findUnique({ where: { id: orderId } });
     expect(dbOrder?.paymentStatus).toBe('PAID');
     expect(dbOrder?.status).toBe('CONFIRMED');
-    expect(dbOrder?.razorpayPaymentId).toBe('pay_test_payment_67890');
+    expect(dbOrder?.razorpayPaymentId).toBe('cf_pay_test_payment_67890');
   });
 
   it('8. Multiple Orders: Should create 10 consecutive orders and ensure ALL 10 are returned for User 1', async () => {

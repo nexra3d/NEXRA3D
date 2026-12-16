@@ -257,9 +257,9 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({ order: i
               }`}>
                 {order.paymentStatus}
               </span>
-              {((order as any).razorpayPaymentId || (order as any).paymentId) && (
+              {((order as any).cashfreePaymentId || (order as any).razorpayPaymentId || (order as any).paymentId) && (
                 <div className="mt-1 font-mono text-[11px] text-emerald-700 font-bold">
-                  ID: {(order as any).razorpayPaymentId || (order as any).paymentId}
+                  ID: {(order as any).cashfreePaymentId || (order as any).razorpayPaymentId || (order as any).paymentId}
                 </div>
               )}
             </div>

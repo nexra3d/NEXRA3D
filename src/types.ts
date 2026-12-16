@@ -195,7 +195,7 @@ export interface Coupon {
 
 export type OrderStatus = 'PENDING' | 'CONFIRMED' | 'PROCESSING' | 'SHIPPED' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | 'CANCELLED' | 'REFUNDED';
 export type PaymentStatus = 'CREATED' | 'PENDING' | 'AUTHORIZED' | 'CAPTURED' | 'SUCCESS' | 'FAILED' | 'REFUNDED' | 'PARTIALLY_REFUNDED' | 'COD';
-export type PaymentMethod = 'RAZORPAY' | 'COD' | 'CARD' | 'UPI';
+export type PaymentMethod = 'CASHFREE' | 'RAZORPAY' | 'COD' | 'CARD' | 'UPI';
 
 export interface OrderItem {
   id: string;
@@ -298,7 +298,9 @@ export interface Order {
   status?: OrderStatus;
   paymentStatus: PaymentStatus;
   paymentMethod: PaymentMethod;
-  paymentId?: string; // Razorpay payment ID
+  paymentId?: string; // Cashfree payment ID
+  cashfreeOrderId?: string;
+  cashfreePaymentId?: string;
   razorpayOrderId?: string;
   razorpaySignature?: string;
   paymentFailureReason?: string;

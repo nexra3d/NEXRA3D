@@ -278,6 +278,8 @@ export function normalizeCustomOrder(row: any): any {
     paymentStatus,
     razorpayOrderId,
     razorpayQrId,
+    cashfreeOrderId: razorpayOrderId,
+    cashfreeLinkId: razorpayQrId,
     qrImageUrl,
     paymentLink,
     isSimulated,

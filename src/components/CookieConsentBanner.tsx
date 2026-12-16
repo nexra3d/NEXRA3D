@@ -205,7 +205,7 @@ export const CookieConsentBanner: React.FC<CookieConsentBannerProps> = ({ onNavi
                     </span>
                   </div>
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    Required for basic site navigation, shopping cart persistence, payment processing via Razorpay, and user authentication. Cannot be disabled.
+                    Required for basic site navigation, shopping cart persistence, payment processing via Cashfree, and user authentication. Cannot be disabled.
                   </p>
                 </div>
                 <div className="p-2 text-emerald-600">

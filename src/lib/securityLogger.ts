@@ -94,7 +94,7 @@ export function maskSensitiveData(data: any): any {
   const sensitiveKeys = [
     'password', 'newpassword', 'oldpassword', 'confirmpassword',
     'token', 'accesstoken', 'refreshtoken', 'jwt', 'secret',
-    'apikey', 'key', 'razorpay_signature', 'cvv', 'cardnumber',
+    'apikey', 'key', 'cashfree_signature', 'x_webhook_signature', 'razorpay_signature', 'cvv', 'cardnumber',
     'database_url', 'direct_url', 'cookie', 'authorization'
   ];
 

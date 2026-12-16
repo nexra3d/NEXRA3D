@@ -68,7 +68,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [isApplyingCoupon, setIsApplyingCoupon] = useState(false);
   const [couponFeedback, setCouponFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const [step, setStep] = useState<'address' | 'payment' | 'razorpay_modal' | 'success'>('address');
+  const [step, setStep] = useState<'address' | 'payment' | 'cashfree_modal' | 'success'>('address');
   const [selectedAddressId, setSelectedAddressId] = useState<string>('');
 
   const [showAddAddressForm, setShowAddAddressForm] = useState(addressList.length === 0);
@@ -86,11 +86,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [selectedShippingOptionId, setSelectedShippingOptionId] = useState<string>('delhivery-surface');
   const [deliveryDetailsExpanded, setDeliveryDetailsExpanded] = useState<boolean>(false);
 
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('RAZORPAY');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASHFREE');
   const [isProcessingOrder, setIsProcessingOrder] = useState(false);
   const [createdOrder, setCreatedOrder] = useState<Order | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
-  const [razorpayOrderDetails, setRazorpayOrderDetails] = useState<any | null>(null);
+  const [cashfreeOrderDetails, setCashfreeOrderDetails] = useState<any | null>(null);
 
   useEffect(() => {
     if (savedAddresses && savedAddresses.length > 0) {
@@ -364,101 +364,91 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         onOrderCompleted(orderObj);
         setStep('success');
       } else {
-        const rzpRes = await apiFetch('/api/create-order', {
+        const cfRes = await apiFetch('/api/payments/cashfree/create-order', {
           method: 'POST',
           body: JSON.stringify({
             orderId: orderObj.id,
             amount: orderObj.totalAmount,
-            currency: 'INR'
+            currency: 'INR',
+            returnUrl: `${window.location.origin}/?cashfree_order_id={order_id}&db_order_id=${encodeURIComponent(orderObj.id)}`
           })
         });
 
-        const rzpData = await rzpRes.json();
-        if (!rzpRes.ok) {
-          throw new Error(rzpData.error || 'Failed to create Razorpay order');
+        const cfData = await cfRes.json();
+        if (!cfRes.ok) {
+          throw new Error(cfData.error || 'Failed to create Cashfree payment order');
         }
 
-        const razorpayOrder = {
-          ...rzpData,
+        const cashfreeOrder = {
+          ...cfData,
           orderId: orderObj.id,
           order: orderObj
         };
-        setRazorpayOrderDetails(razorpayOrder);
+        setCashfreeOrderDetails(cashfreeOrder);
         setCreatedOrder(orderObj);
 
-        // Open Razorpay Standard Checkout JS Modal if script is available
-        if (typeof (window as any).Razorpay !== 'undefined') {
-          const rzpKey = rzpData.key || (import.meta as any).env?.VITE_RAZORPAY_KEY_ID;
-          if (!rzpKey) {
-            console.warn('Razorpay Public Key is not configured.');
-            setIsProcessingOrder(false);
-            setCheckoutError('Payment gateway public key is not configured. Please contact support.');
-            return;
-          }
-          const options = {
-            key: rzpKey,
-            amount: rzpData.amount,
-            currency: rzpData.currency || 'INR',
-            name: 'NEXRA 3D',
-            description: `Payment for Order #${orderObj.orderNumber || orderObj.id}`,
-            order_id: rzpData.id || rzpData.order_id || rzpData.razorpayOrderId,
-            handler: async function (response: any) {
-              setIsProcessingOrder(true);
-              setCheckoutError(null);
-              try {
-                const verifyRes = await apiFetch('/api/verify-payment', {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    orderId: orderObj.id,
-                    razorpay_order_id: response.razorpay_order_id,
-                    razorpay_payment_id: response.razorpay_payment_id,
-                    razorpay_signature: response.razorpay_signature
-                  })
-                });
-                const verifyData = await verifyRes.json();
-                setIsProcessingOrder(false);
-                if (verifyRes.ok && verifyData.success) {
-                  const finalOrder = verifyData.order || orderObj;
-                  setCreatedOrder(finalOrder);
-                  onOrderCompleted(finalOrder);
-                  setStep('success');
-                } else {
-                  setCheckoutError(verifyData.error || 'Payment signature verification failed');
+        const cfOrderId = cfData.order_id || cfData.id || cfData.cashfreeOrderId;
+        const paymentSessionId = cfData.payment_session_id || cfData.paymentSessionId;
+
+        // Open Cashfree Drop-in Checkout JS v3 Modal when live credentials & SDK are available
+        if (!cfData.isSimulated && paymentSessionId && typeof (window as any).Cashfree === 'function') {
+          try {
+            const cashfree = (window as any).Cashfree({
+              mode: cfData.environment === 'PRODUCTION' ? 'production' : 'sandbox'
+            });
+            cashfree
+              .checkout({
+                paymentSessionId,
+                redirectTarget: '_modal'
+              })
+              .then(async (result: any) => {
+                if (result?.error) {
+                  setIsProcessingOrder(false);
+                  setStep('payment');
+                  setCheckoutError(result.error.message || 'Payment modal closed or failed. Please try again.');
+                  return;
+                }
+
+                setIsProcessingOrder(true);
+                setCheckoutError(null);
+                try {
+                  const verifyRes = await apiFetch('/api/payments/cashfree/verify', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      orderId: orderObj.id,
+                      cashfree_order_id: cfOrderId
+                    })
+                  });
+                  const verifyData = await verifyRes.json();
+                  setIsProcessingOrder(false);
+                  if (verifyRes.ok && verifyData.success) {
+                    const finalOrder = verifyData.order || orderObj;
+                    setCreatedOrder(finalOrder);
+                    onOrderCompleted(finalOrder);
+                    setStep('success');
+                  } else {
+                    setCheckoutError(verifyData.error || 'Cashfree payment verification failed');
+                    setStep('payment');
+                  }
+                } catch (err: any) {
+                  console.error('Verify error:', err);
+                  setCheckoutError(err.message || 'Payment verification failed');
+                  setIsProcessingOrder(false);
                   setStep('payment');
                 }
-              } catch (err: any) {
-                console.error('Verify error:', err);
-                setCheckoutError(err.message || 'Payment verification failed');
+              })
+              .catch((sdkErr: any) => {
                 setIsProcessingOrder(false);
                 setStep('payment');
-              }
-            },
-            prefill: {
-              name: chosenAddress?.fullName || currentUser?.name || '',
-              email: currentUser?.email || '',
-              contact: chosenAddress?.phone || currentUser?.phone || ''
-            },
-            theme: {
-              color: '#4f46e5'
-            },
-            modal: {
-              ondismiss: function () {
-                setIsProcessingOrder(false);
-                setStep('payment');
-                setCheckoutError('Payment modal closed by user');
-              }
-            }
-          };
-
-          const rzp = new (window as any).Razorpay(options);
-          rzp.on('payment.failed', function (resp: any) {
+                setCheckoutError(sdkErr?.message || 'Cashfree payment could not be completed.');
+              });
+          } catch (initErr: any) {
             setIsProcessingOrder(false);
             setStep('payment');
-            setCheckoutError(resp.error?.description || 'Payment failed. Please try again.');
-          });
-          rzp.open();
+            setCheckoutError(initErr?.message || 'Unable to launch Cashfree checkout.');
+          }
         } else {
-          setStep('razorpay_modal');
+          setStep('cashfree_modal');
         }
       }
     } catch (err: any) {
@@ -468,23 +458,26 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
   };
 
-  const handleSimulateRazorpaySuccess = async () => {
-    if (!razorpayOrderDetails) return;
+  const handleSimulateCashfreeSuccess = async () => {
+    if (!cashfreeOrderDetails) return;
     setIsProcessingOrder(true);
     setCheckoutError(null);
 
-    const rzpPayId = `pay_${Math.random().toString(36).substring(2, 10).toUpperCase()}`;
-    const rzpOrderId = razorpayOrderDetails.razorpayOrderId || razorpayOrderDetails.id || razorpayOrderDetails.order_id;
+    const cfPayId = `cf_pay_${Math.random().toString(36).substring(2, 10).toUpperCase()}`;
+    const cfOrderId =
+      cashfreeOrderDetails.cashfreeOrderId ||
+      cashfreeOrderDetails.order_id ||
+      cashfreeOrderDetails.id;
     const mockSignature = `sig_${Math.random().toString(36).substring(2, 12)}`;
 
     try {
-      const res = await apiFetch('/api/verify-payment', {
+      const res = await apiFetch('/api/payments/cashfree/verify', {
         method: 'POST',
         body: JSON.stringify({
-          orderId: razorpayOrderDetails.orderId,
-          razorpay_order_id: rzpOrderId,
-          razorpay_payment_id: rzpPayId,
-          razorpay_signature: mockSignature
+          orderId: cashfreeOrderDetails.orderId,
+          cashfree_order_id: cfOrderId,
+          cashfree_payment_id: cfPayId,
+          signature: mockSignature
         })
       });
 
@@ -492,10 +485,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       setIsProcessingOrder(false);
 
       if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Payment signature verification failed');
+        throw new Error(data.error || 'Cashfree payment verification failed');
       }
 
-      const finalOrder = data.order || razorpayOrderDetails.order;
+      const finalOrder = data.order || cashfreeOrderDetails.order;
       setCreatedOrder(finalOrder);
       onOrderCompleted(finalOrder);
       setStep('success');
@@ -506,15 +499,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
   };
 
-  const handleSimulateRazorpayFailure = async (reason: string) => {
-    if (!razorpayOrderDetails) return;
+  const handleSimulateCashfreeFailure = async (reason: string) => {
+    if (!cashfreeOrderDetails) return;
     setIsProcessingOrder(true);
 
     try {
-      await apiFetch('/api/payments/razorpay/fail', {
+      await apiFetch('/api/payments/cashfree/fail', {
         method: 'POST',
         body: JSON.stringify({
-          orderId: razorpayOrderDetails.orderId,
+          orderId: cashfreeOrderDetails.orderId,
           failureReason: reason
         })
       });
@@ -572,10 +565,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             <span className="text-slate-300 font-normal">/</span>
 
             <div className={`flex items-center gap-2 ${
-              step === 'payment' || step === 'razorpay_modal' ? 'text-indigo-600 font-black' : 'text-slate-400'
+              step === 'payment' || step === 'cashfree_modal' ? 'text-indigo-600 font-black' : 'text-slate-400'
             }`}>
               <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs ${
-                step === 'payment' || step === 'razorpay_modal' ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-500'
+                step === 'payment' || step === 'cashfree_modal' ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-500'
               }`}>2</span>
               <span>2. Payment Gateway</span>
             </div>
@@ -1032,11 +1025,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               <h3 className="text-base font-black text-slate-900">Select Payment Method</h3>
 
               <div className="space-y-4">
-                {/* Razorpay Online Option */}
+                {/* Cashfree Online Option */}
                 <label
-                  onClick={() => setPaymentMethod('RAZORPAY')}
+                  onClick={() => setPaymentMethod('CASHFREE')}
                   className={`p-5 rounded-2xl border transition-all cursor-pointer flex items-center justify-between ${
-                    paymentMethod === 'RAZORPAY'
+                    paymentMethod === 'CASHFREE'
                       ? 'border-indigo-600 bg-indigo-50/50 ring-2 ring-indigo-500/20 shadow-xs'
                       : 'border-slate-200 bg-white hover:border-slate-300'
                   }`}
@@ -1045,17 +1038,17 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     <input
                       type="radio"
                       name="payment_choice"
-                      checked={paymentMethod === 'RAZORPAY'}
-                      onChange={() => setPaymentMethod('RAZORPAY')}
+                      checked={paymentMethod === 'CASHFREE'}
+                      onChange={() => setPaymentMethod('CASHFREE')}
                       className="text-indigo-600 focus:ring-indigo-500 w-4 h-4"
                     />
                     <div className="flex items-center space-x-3">
-                      <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center font-black text-xs shrink-0 shadow-xs">
-                        RZP
+                      <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-black text-xs shrink-0 shadow-xs">
+                        CF
                       </div>
                       <div>
                         <span className="font-black text-slate-900 text-sm block">
-                          Razorpay Online Payment (UPI, Cards, NetBanking)
+                          Cashfree Online Payment (UPI, Cards, NetBanking)
                         </span>
                         <span className="text-xs text-slate-500 font-medium">
                           Instant verification & 100% money back guarantee
@@ -1110,23 +1103,23 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 >
                   <ShieldCheck className="w-5 h-5" />
                   <span>
-                    {paymentMethod === 'RAZORPAY' ? 'Launch Razorpay Gateway' : 'Confirm Order (COD)'}
+                    {paymentMethod !== 'COD' ? 'Launch Cashfree Gateway' : 'Confirm Order (COD)'}
                   </span>
                 </button>
               </div>
             </div>
           )}
 
-          {/* STEP 3: RAZORPAY SIMULATION POPUP */}
-          {step === 'razorpay_modal' && (
+          {/* STEP 3: CASHFREE SIMULATION POPUP */}
+          {step === 'cashfree_modal' && (
             <div className="max-w-xl mx-auto bg-white p-8 rounded-3xl border border-slate-200 shadow-md space-y-6 text-center">
-              <div className="bg-blue-600 text-white p-6 rounded-2xl shadow-lg space-y-3">
-                <div className="w-12 h-12 bg-white text-blue-600 font-black rounded-xl flex items-center justify-center text-lg mx-auto shadow-md">
-                  RZP
+              <div className="bg-emerald-700 text-white p-6 rounded-2xl shadow-lg space-y-3">
+                <div className="w-12 h-12 bg-white text-emerald-700 font-black rounded-xl flex items-center justify-center text-lg mx-auto shadow-md">
+                  CF
                 </div>
-                <h3 className="text-xl font-black">Razorpay Payment Gateway</h3>
-                <p className="text-blue-100 text-xs font-medium">
-                  Simulated Razorpay Modal • Order Amount: <strong className="text-white font-bold">₹{Number(grandTotal || 0).toLocaleString('en-IN')}</strong>
+                <h3 className="text-xl font-black">Cashfree Payment Gateway</h3>
+                <p className="text-emerald-100 text-xs font-medium">
+                  Cashfree Test Checkout • Order Amount: <strong className="text-white font-bold">₹{Number(grandTotal || 0).toLocaleString('en-IN')}</strong>
                 </p>
               </div>
 
@@ -1136,35 +1129,35 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <span className="font-bold text-slate-800">NEXRA 3D Store</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-slate-500">Key ID:</span>
+                  <span className="text-slate-500">Gateway Mode:</span>
                   <span className="font-mono text-slate-800 font-bold">
-                    {razorpayOrderDetails?.key || (import.meta as any).env?.VITE_RAZORPAY_KEY_ID || 'Configured Gateway'}
+                    {cashfreeOrderDetails?.environment || 'SANDBOX'}
                   </span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">Supported Methods:</span>
-                  <span className="text-slate-800 font-semibold">Google Pay, PhonePe, Cards, NetBanking</span>
+                  <span className="text-slate-800 font-semibold">Google Pay, PhonePe, UPI QR, Cards, NetBanking</span>
                 </div>
               </div>
 
               <div className="space-y-3">
                 <button
-                  onClick={handleSimulateRazorpaySuccess}
+                  onClick={handleSimulateCashfreeSuccess}
                   disabled={isProcessingOrder}
                   className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black text-sm py-4 rounded-2xl flex items-center justify-center space-x-2 transition-all shadow-md cursor-pointer disabled:opacity-50"
                 >
                   {isProcessingOrder ? (
-                    <span>Verifying Signature & Creating Order...</span>
+                    <span>Verifying Payment & Creating Order...</span>
                   ) : (
                     <>
                       <CheckCircle2 className="w-5 h-5" />
-                      <span>Simulate Successful Razorpay Payment</span>
+                      <span>Simulate Successful Cashfree Payment</span>
                     </>
                   )}
                 </button>
 
                 <button
-                  onClick={() => handleSimulateRazorpayFailure('Payment declined by issuing bank')}
+                  onClick={() => handleSimulateCashfreeFailure('Payment declined by issuing bank')}
                   disabled={isProcessingOrder}
                   className="w-full bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs py-3 rounded-xl transition-all cursor-pointer disabled:opacity-50"
                 >
@@ -1172,7 +1165,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 </button>
 
                 <button
-                  onClick={() => handleSimulateRazorpayFailure('Payment cancelled by user')}
+                  onClick={() => handleSimulateCashfreeFailure('Payment cancelled by user')}
                   className="text-xs text-slate-500 hover:text-slate-800 underline font-bold block mx-auto pt-1 cursor-pointer"
                 >
                   Cancel Payment

@@ -90,7 +90,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({ onNavigate
                 <h3 className="font-bold text-slate-900">Data Fiduciary Credentials:</h3>
                 <ul className="space-y-2 text-slate-600">
                   <li><strong>Legal Name:</strong> NEXRA 3D High Precision Manufacturing Solutions</li>
-                  <li><strong>Registered Lab & Facility Address:</strong> Plot no 484, TNGOs Colony, Gachibowli, Hyderabad, Telangana - 500032, India</li>
+                  <li><strong>Registered Lab & Facility Address:</strong> Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar, Hyderabad, Telangana - 500090, India</li>
                   <li><strong>Primary Privacy Contact Email:</strong> <a href="mailto:privacy@nexra3d.in" className="text-indigo-600 hover:underline">privacy@nexra3d.in</a></li>
                   <li><strong>Official Grievance Officer Email:</strong> <a href="mailto:grievance@nexra3d.in" className="text-indigo-600 hover:underline">grievance@nexra3d.in</a></li>
                 </ul>
@@ -103,7 +103,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({ onNavigate
                 </p>
                 <ul className="list-disc pl-6 space-y-2">
                   <li>To verify user identity and create/manage customer accounts.</li>
-                  <li>To process e-commerce orders, customized 3D lithophanes, and payment transactions via secure payment partners (Razorpay).</li>
+                  <li>To process e-commerce orders, customized 3D lithophanes, and payment transactions via secure payment partners (Cashfree Payments).</li>
                   <li>To arrange courier shipping and store pickup dispatch via automated courier partners (Delhivery, NimbusPost).</li>
                   <li>To send transactional notifications, order updates, invoice PDFs, and verification codes (OTP).</li>
                   <li>To respond to custom 3D printing quote requests and engineering consultations.</li>
@@ -156,9 +156,9 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({ onNavigate
                     </tr>
                     <tr>
                       <td className="p-3 font-semibold text-slate-900">Financial / Payments</td>
-                      <td className="p-3">Razorpay Order ID, Payment ID, Payment Method (Card/UPI type)</td>
+                      <td className="p-3">Cashfree Order ID, Payment ID, Payment Method (Card/UPI type)</td>
                       <td className="p-3">Payment Settlement & Refund Processing</td>
-                      <td className="p-3">7 Years (Razorpay / Banking Compliance)</td>
+                      <td className="p-3">7 Years (Cashfree / Banking Compliance)</td>
                     </tr>
                     <tr>
                       <td className="p-3 font-semibold text-slate-900">Custom Uploads (Lithophanes)</td>
@@ -297,7 +297,7 @@ export const PrivacyPolicyPage: React.FC<PrivacyPolicyPageProps> = ({ onNavigate
                     <MapPin className="w-5 h-5 text-indigo-600 shrink-0 mt-0.5" />
                     <div>
                       <strong>Office Address:</strong> <br />
-                      Plot no 484, TNGOs Colony, Gachibowli, Hyderabad, Telangana - 500032, India
+                      Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar, Hyderabad, Telangana - 500090, India
                     </div>
                   </div>
                 </div>

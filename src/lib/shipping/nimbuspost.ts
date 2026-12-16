@@ -24,7 +24,7 @@ export function calculateNimbusWeightBasedOptions(
   const billableKg = Math.max(0.25, Math.max(deadWeightKg, volWeightKg));
 
   // Determine Distance Zone based on Pincode Prefixes
-  const cleanOrigin = (originPin || '500032').replace(/\D/g, '');
+  const cleanOrigin = (originPin || '500090').replace(/\D/g, '');
   const cleanDest = (destPin || '500001').replace(/\D/g, '');
 
   const isLocalCity = cleanOrigin.slice(0, 3) === cleanDest.slice(0, 3); // e.g. 500xxx
@@ -126,7 +126,7 @@ const getNimbusPostConfig = () => {
   const apiSecret = process.env.NIMBUSPOST_API_SECRET || '';
   const email = process.env.NIMBUSPOST_EMAIL || '';
   const password = process.env.NIMBUSPOST_PASSWORD || '';
-  const originPincode = process.env.NIMBUSPOST_ORIGIN_PINCODE || process.env.DELHIVERY_ORIGIN_PINCODE || '500032';
+  const originPincode = process.env.NIMBUSPOST_ORIGIN_PINCODE || process.env.DELHIVERY_ORIGIN_PINCODE || '500090';
 
   return {
     baseUrl,
@@ -309,7 +309,7 @@ export async function checkServiceability(
 ): Promise<NimbusPostServiceabilityResult> {
   const config = getNimbusPostConfig();
   const cleanDestPin = String(destinationPin || '').trim().replace(/\D/g, '');
-  const cleanOriginPin = String(originPin || config.originPincode || '500032').trim().replace(/\D/g, '');
+  const cleanOriginPin = String(originPin || config.originPincode || '500090').trim().replace(/\D/g, '');
 
   if (cleanDestPin.length !== 6) {
     return {
@@ -584,7 +584,7 @@ export async function createShipment(params: {
     consignee_name: addr.fullName || 'Customer',
     consignee_phone: addr.phone || '9876543210',
     consignee_address: addr.streetAddress || addr.addressLine1 || 'Address',
-    consignee_pincode: addr.postalCode || '500032',
+    consignee_pincode: addr.postalCode || '500090',
     consignee_city: addr.city || 'Hyderabad',
     consignee_state: addr.state || 'Telangana',
     pickup_pincode: config.originPincode,

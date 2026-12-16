@@ -20,8 +20,8 @@ export const StorePickupCard: React.FC<StorePickupCardProps> = ({
   orderStatus = 'PENDING',
   paymentStatus = 'PAID',
   storeName = 'NEXRA 3D Experience & Pickup Hub',
-  storeAddress = 'Plot no 484, TNGOs Colony, Gachibowli',
-  storeCity = 'Hyderabad, Telangana - 500046',
+  storeAddress = 'Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar',
+  storeCity = 'Hyderabad, Telangana - 500090',
   storeTimings = 'Mon – Sat: 10:00 AM – 8:00 PM (Closed on Sundays)',
   storePhone = '+91 98765 43210',
   pickupToken,
@@ -104,11 +104,11 @@ export const StorePickupCard: React.FC<StorePickupCardProps> = ({
           <div className="text-slate-800 font-semibold text-xs leading-relaxed">
             <div>{storeAddress}</div>
             <div>{storeCity}</div>
-            <div className="text-slate-500 text-[11px] mt-0.5">Landmark: Near Financial District & ORR Junction</div>
+            <div className="text-slate-500 text-[11px] mt-0.5">Landmark: Road No 10, ALEAP Industrial Area, Pragati Nagar</div>
           </div>
           <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px]">
             <a
-              href="https://maps.google.com/?q=Gachibowli+Hyderabad"
+              href="https://maps.google.com/?q=ALEAP+Industrial+Area+Pragati+Nagar+Hyderabad+500090"
               target="_blank"
               rel="noopener noreferrer"
               className="text-indigo-600 hover:text-indigo-700 font-bold inline-flex items-center gap-1"

@@ -456,7 +456,7 @@ export async function getRouteSEOData(path: string, query: Record<string, any>):
         <section class="my-6">
           <h2 class="text-2xl font-bold mb-3 text-slate-900">Business & Facility Information</h2>
           <ul class="text-sm text-slate-700 space-y-2">
-            <li><strong>Address:</strong> Plot no 484, TNGOs Colony, Gachibowli, Hyderabad, Telangana - 500032, India</li>
+            <li><strong>Address:</strong> Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar, Hyderabad, Telangana - 500090, India</li>
             <li><strong>Phone / WhatsApp:</strong> +91 8886149998 / +91 8886159998</li>
             <li><strong>Email:</strong> nexra3d@gmail.com</li>
             <li><strong>Business Hours:</strong> Monday – Saturday: 9:00 AM – 7:00 PM IST</li>

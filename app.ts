@@ -6,7 +6,6 @@ import bcrypt from 'bcryptjs';
 const BCRYPT_SALT_ROUNDS = (process.env.NODE_ENV === 'test' || process.env.VITEST) ? 1 : 10;
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
-import Razorpay from 'razorpay';
 import multer from 'multer';
 import { prisma } from './src/lib/prisma.js';
 import { sendEmail } from './src/lib/resend.js';
@@ -46,7 +45,15 @@ import {
 } from './src/lib/validation.js';
 import * as delhiveryService from './src/lib/shipping/delhivery.js';
 import * as nimbuspostService from './src/lib/shipping/nimbuspost.js';
-import { generateRazorpayCustomOrderQr, deactivateRazorpayQrCode, verifyRazorpayWebhookSignature, checkRazorpayQrPayment } from './src/lib/razorpayCustomOrder.js';
+import {
+  getCashfreeConfig,
+  createCashfreeOrder,
+  verifyCashfreeOrderPayment,
+  verifyCashfreeWebhookSignature,
+  generateCashfreeCustomOrderQr,
+  checkCashfreeCustomOrderPayment,
+  deactivateCashfreeCustomOrder
+} from './src/lib/cashfree.js';
 import {
   parseOffsetPagination,
   parseCursorPagination,
@@ -405,7 +412,7 @@ async function sendOrderStatusEmail(order: any, newStatus: string, customMessage
           <div style="background-color: #ecfdf5; border: 2px solid #10b981; border-radius: 12px; padding: 18px; margin: 16px 0;">
             <h4 style="margin: 0 0 8px 0; color: #065f46; font-size: 16px; font-weight: bold;">📍 Store Collection Location:</h4>
             <p style="margin: 0 0 4px 0; font-weight: bold; color: #064e3b; font-size: 14px;">NEXRA 3D Store & Production Lab</p>
-            <p style="margin: 0 0 6px 0; color: #047857; font-size: 13px; line-height: 1.4;">Plot no 484, TNGOs Colony, Gachibowli, Hyderabad, Telangana - 500032</p>
+            <p style="margin: 0 0 6px 0; color: #047857; font-size: 13px; line-height: 1.4;">Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar, Hyderabad, Telangana - 500090</p>
             <p style="margin: 0 0 8px 0; color: #047857; font-size: 13px;">📞 Helpline / WhatsApp: <strong>+91 8886159998 / +91 8886149998</strong></p>
             <div style="background-color: #ffffff; padding: 8px 12px; border-radius: 6px; display: inline-block; border: 1px solid #a7f3d0; font-size: 12px; font-weight: bold; color: #065f46;">
               ⏱️ Store Hours: Mon - Sat (10:00 AM - 7:30 PM)
@@ -577,7 +584,7 @@ async function calculateServerShippingFee(input: {
   const volumetricWeightGrams = Math.round(volumetricWeightKg * 1000);
   const chargeableWeightGrams = Math.max(deadWeightGrams, volumetricWeightGrams);
   const paymentType = input.paymentMethod === 'COD' || input.paymentMethod === 'CASH_ON_DELIVERY' ? 'COD' : 'Pre-paid';
-  const effectiveOriginPin = process.env.NIMBUSPOST_ORIGIN_PINCODE || process.env.DELHIVERY_ORIGIN_PINCODE || '500032';
+  const effectiveOriginPin = process.env.NIMBUSPOST_ORIGIN_PINCODE || process.env.DELHIVERY_ORIGIN_PINCODE || '500090';
   const preferredProvider = input.shippingProvider || (input.selectedShippingOptionId?.startsWith('nimbuspost') ? 'NimbusPost' : 'Delhivery');
 
   const [delhiveryRes, nimbusRes] = await Promise.allSettled([
@@ -1529,9 +1536,9 @@ app.use((req, res, next) => {
   res.header(
     'Content-Security-Policy',
     "default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval'; " +
-    "img-src 'self' data: blob: https://res.cloudinary.com https://*.cloudinary.com https://*.googleusercontent.com https://images.unsplash.com https://*.razorpay.com; " +
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://checkout.razorpay.com https://*.razorpay.com; " +
-    "frame-src 'self' https://api.razorpay.com https://*.razorpay.com; " +
+    "img-src 'self' data: blob: https://res.cloudinary.com https://*.cloudinary.com https://*.googleusercontent.com https://images.unsplash.com https://*.cashfree.com; " +
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://sdk.cashfree.com https://*.cashfree.com; " +
+    "frame-src 'self' https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://payments.cashfree.com https://*.cashfree.com; " +
     "frame-ancestors 'self' https://*.google.com https://*.run.app https://ai.studio;"
   );
   next();
@@ -1668,7 +1675,7 @@ app.get('/api/integrations/status', requireAdminMiddleware, (req: Request, res: 
     developmentMode: process.env.NODE_ENV !== 'production',
     services: [
       { id: 'database', name: 'Database (Prisma)', configured: true, description: 'PostgreSQL / Prisma ORM' },
-      { id: 'razorpay', name: 'Razorpay Gateway', configured: Boolean(process.env.RAZORPAY_KEY_ID), description: 'Payments' },
+      { id: 'cashfree', name: 'Cashfree Payment Gateway', configured: getCashfreeConfig().isConfigured, description: 'Payments & UPI QR' },
       { id: 'cloudinary', name: 'Cloudinary CDN', configured: getCloudinaryConfig().configured, description: 'Media' }
     ]
   });
@@ -5123,7 +5130,7 @@ export async function generateNextCustomOrderNumber(): Promise<string> {
 
 app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(), async (req: AuthenticatedRequest, res: Response) => {
   const userId = req.user.id;
-  const { addressId, shippingAddress: customAddress, paymentMethod = 'RAZORPAY', couponCode, items: clientItems } = req.body;
+  const { addressId, shippingAddress: customAddress, paymentMethod = 'CASHFREE', couponCode, items: clientItems } = req.body;
 
   try {
     let cart = await prisma.cart.findUnique({
@@ -5741,7 +5748,7 @@ async function autoProcessShipment(orderId: string, preferredProvider?: string, 
             {
               date: new Date().toISOString(),
               status: 'Store Pickup Order Registered',
-              location: 'NEXRA 3D Gachibowli Store, Hyderabad',
+              location: 'NEXRA 3D Pragati Nagar Studio, Hyderabad',
               remark: 'Customer selected store collection in Hyderabad.'
             }
           ]
@@ -5973,6 +5980,8 @@ const formatOrder = (o: any) => {
     customerEmail: addr.email || o.user?.email || '',
     customerPhone: addr.phone || o.user?.phone || '',
     paymentId: o.razorpayPaymentId || o.payment?.razorpayPaymentId || o.paymentId || null,
+    cashfreePaymentId: o.razorpayPaymentId || o.payment?.razorpayPaymentId || o.paymentId || null,
+    cashfreeOrderId: o.razorpayOrderId || o.payment?.razorpayOrderId || null,
     razorpayPaymentId: o.razorpayPaymentId || o.payment?.razorpayPaymentId || o.paymentId || null,
     razorpayOrderId: o.razorpayOrderId || o.payment?.razorpayOrderId || null
   };
@@ -6401,48 +6410,36 @@ app.put(['/api/orders/:id/status', '/api/admin/orders/:id/status'], requireAuthM
   }
 });
 
-// Helper function for Razorpay HMAC-SHA256 signature verification
-function verifyRazorpaySignature(orderId: string, paymentId: string, signature: string): boolean {
-  if (!orderId || !paymentId || !signature) return false;
-  const secret = process.env.RAZORPAY_KEY_SECRET;
+// Helper to safely resolve Cashfree verification in test/dev simulated mode when keys are absent
+function isCashfreeSimulatedAllowed(cfOrderId?: string, paymentId?: string, signature?: string): boolean {
+  const cfg = getCashfreeConfig();
   const isProduction = process.env.NODE_ENV === 'production';
   const isTestOrDev = process.env.NODE_ENV === 'test' || !isProduction;
-
-  if (secret) {
-    try {
-      const expectedSignature = crypto
-        .createHmac('sha256', secret)
-        .update(`${orderId}|${paymentId}`)
-        .digest('hex');
-
-      if (typeof signature === 'string' && signature.length === expectedSignature.length) {
-        if (crypto.timingSafeEqual(Buffer.from(expectedSignature, 'utf8'), Buffer.from(signature, 'utf8'))) {
-          return true;
-        }
-      }
-    } catch {
-      // invalid input format
-      return false;
-    }
-  }
-
-  // Strictly forbidden in production: test/simulated signatures are only accepted in automated test/dev mode when secret is missing
-  if (isTestOrDev && (!secret || process.env.NODE_ENV === 'test')) {
-    if (signature.startsWith('sig_') || signature === 'simulated_signature' || signature.startsWith('pay_sim')) {
-      return true;
-    }
-  }
-
-  return false;
+  if (!isTestOrDev) return false;
+  if (cfg.isConfigured && process.env.NODE_ENV !== 'test') return false;
+  const idStr = String(cfOrderId || '');
+  const payStr = String(paymentId || '');
+  const sigStr = String(signature || '');
+  return (
+    idStr.startsWith('cf_sim_') ||
+    idStr.startsWith('order_retry_') ||
+    idStr.startsWith('cf_test_') ||
+    payStr.startsWith('cf_pay_sim_') ||
+    payStr.startsWith('pay_retry_') ||
+    payStr.startsWith('pay_test_') ||
+    sigStr.startsWith('sig_') ||
+    sigStr === 'simulated_signature'
+  );
 }
 
-// Handler for Razorpay Order Creation
-const handleRazorpayCreateOrder = async (req: AuthenticatedRequest, res: Response) => {
+// Handler for Cashfree Order & Payment Session Creation
+const handleCashfreeCreateOrder = async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { amount, currency = 'INR', receipt, orderId } = req.body;
+    const { amount, currency = 'INR', orderId, returnUrl } = req.body;
 
     let effectiveAmount: number | null = null;
     let targetOrderId = orderId;
+    let dbOrderRecord: any = null;
 
     if (targetOrderId) {
       const dbOrder = await prisma.order.findUnique({ where: { id: targetOrderId } }).catch(() => null);
@@ -6450,7 +6447,7 @@ const handleRazorpayCreateOrder = async (req: AuthenticatedRequest, res: Respons
         return res.status(404).json({ error: 'Order not found' });
       }
 
-      // SEC-H04: Enforce customer order ownership
+      // Enforce customer order ownership
       const isUserAdmin = req.user?.role === 'ADMIN' || req.user?.isAdmin;
       if (!isUserAdmin && req.user?.id && dbOrder.userId && dbOrder.userId !== req.user.id) {
         return res.status(403).json({ error: 'Forbidden: You do not have permission to pay for this order' });
@@ -6460,12 +6457,13 @@ const handleRazorpayCreateOrder = async (req: AuthenticatedRequest, res: Respons
         return res.status(400).json({ error: 'This order has already been paid' });
       }
 
+      dbOrderRecord = dbOrder;
       if (dbOrder.totalAmount !== null && dbOrder.totalAmount !== undefined) {
         effectiveAmount = Number(dbOrder.totalAmount);
       }
     }
 
-    // Fallback if no valid orderId or not found in DB: try finding user's latest PENDING order
+    // Fallback if no valid orderId: try finding user's latest PENDING order
     if (effectiveAmount === null && req.user?.id) {
       const pendingOrder = await prisma.order.findFirst({
         where: { userId: req.user.id, paymentStatus: 'PENDING' },
@@ -6474,6 +6472,7 @@ const handleRazorpayCreateOrder = async (req: AuthenticatedRequest, res: Respons
       if (pendingOrder && pendingOrder.totalAmount !== null && pendingOrder.totalAmount !== undefined) {
         effectiveAmount = Number(pendingOrder.totalAmount);
         targetOrderId = pendingOrder.id;
+        dbOrderRecord = pendingOrder;
       }
     }
 
@@ -6485,73 +6484,54 @@ const handleRazorpayCreateOrder = async (req: AuthenticatedRequest, res: Respons
       }
     }
 
-    if (effectiveAmount === null || isNaN(effectiveAmount) || effectiveAmount <= 0) {
-      return res.status(400).json({ error: 'Valid order amount is required' });
+    if (effectiveAmount === null || isNaN(effectiveAmount) || effectiveAmount < 1) {
+      return res.status(400).json({ error: 'Valid order amount (minimum ₹1) is required' });
     }
 
-    // Convert amount in Rupees to paise (1 INR = 100 paise), minimum 100 paise (₹1)
-    const amountInPaise = Math.round(effectiveAmount * 100);
-    if (amountInPaise < 100) {
-      return res.status(400).json({ error: 'Minimum amount must be at least 100 paise (₹1)' });
-    }
+    const originHeader = (req.headers.origin || process.env.FRONTEND_URL || process.env.APP_URL || '').replace(/\/$/, '');
+    const resolvedReturnUrl =
+      typeof returnUrl === 'string' && returnUrl.startsWith('http')
+        ? returnUrl
+        : originHeader
+        ? `${originHeader}/?cashfree_order_id={order_id}&db_order_id=${encodeURIComponent(targetOrderId || '')}`
+        : undefined;
 
-    console.log(`[Razorpay] Final payable amount: ₹${effectiveAmount}`);
-    console.log(`[Razorpay] Amount in paise: ${amountInPaise}`);
+    const shipAddr: any = dbOrderRecord?.shippingAddress || {};
+    const cfOrder = await createCashfreeOrder({
+      dbOrderId: targetOrderId,
+      orderNumber: dbOrderRecord?.orderNumber,
+      amount: effectiveAmount,
+      currency,
+      customerId: req.user?.id || dbOrderRecord?.userId,
+      customerName: shipAddr?.fullName || req.user?.name,
+      customerEmail: shipAddr?.email || req.user?.email,
+      customerPhone: shipAddr?.phone || req.user?.phone,
+      returnUrl: resolvedReturnUrl,
+      note: `NEXRA 3D Order ${dbOrderRecord?.orderNumber || targetOrderId || ''}`
+    });
 
-    const razorpayKeyId = process.env.RAZORPAY_KEY_ID;
-    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET;
-
-    if (razorpayKeyId && razorpayKeySecret && razorpayKeyId !== 'rzp_test_sample_key_id') {
-      try {
-        const razorpay = new Razorpay({ key_id: razorpayKeyId, key_secret: razorpayKeySecret });
-        const order = await razorpay.orders.create({
-          amount: amountInPaise,
-          currency,
-          receipt: receipt || (targetOrderId ? `receipt_${targetOrderId}` : `rcpt_${Date.now()}`)
-        });
-
-        if (targetOrderId) {
-          await prisma.order.update({
-            where: { id: targetOrderId },
-            data: { razorpayOrderId: order.id }
-          }).catch(() => {});
-        }
-
-        return res.json({
-          id: order.id,
-          order_id: order.id,
-          razorpayOrderId: order.id,
-          amount: order.amount,
-          currency: order.currency,
-          key: razorpayKeyId,
-          receipt: order.receipt
-        });
-      } catch (err: any) {
-        console.error('Razorpay SDK error creating order:', err);
-      }
-    }
-
-    // Fallback simulated order if SDK call or real key not present
-    const simId = `order_${Math.random().toString(36).substring(2, 11).toUpperCase()}`;
     if (targetOrderId) {
       await prisma.order.update({
         where: { id: targetOrderId },
-        data: { razorpayOrderId: simId }
+        data: { razorpayOrderId: cfOrder.orderId }
       }).catch(() => {});
     }
 
     return res.json({
-      id: simId,
-      order_id: simId,
-      razorpayOrderId: simId,
-      amount: amountInPaise,
-      currency,
-      key: razorpayKeyId || '',
-      receipt: receipt || `rcpt_${Date.now()}`
+      id: cfOrder.orderId,
+      order_id: cfOrder.orderId,
+      cf_order_id: cfOrder.cfOrderId,
+      cashfreeOrderId: cfOrder.orderId,
+      payment_session_id: cfOrder.paymentSessionId,
+      paymentSessionId: cfOrder.paymentSessionId,
+      environment: cfOrder.environment,
+      amount: cfOrder.amount,
+      currency: cfOrder.currency,
+      isSimulated: cfOrder.isSimulated
     });
   } catch (err: any) {
-    console.error('Error creating Razorpay order:', err);
-    return res.status(500).json({ error: err.message || 'Failed to create Razorpay order' });
+    console.error('Error creating Cashfree order:', err);
+    return res.status(500).json({ error: err.message || 'Failed to create Cashfree order' });
   }
 };
 
@@ -6583,43 +6563,42 @@ async function incrementCouponUsageForOrder(order: any, previousPaymentStatus?: 
   }
 }
 
-// Handler for Razorpay Payment Verification
-const handleRazorpayVerifyPayment = async (req: AuthenticatedRequest, res: Response) => {
+// Handler for Cashfree Payment Verification (authoritative server-to-server status verification)
+const handleCashfreeVerifyPayment = async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, orderId } = req.body;
+    const {
+      orderId,
+      cashfree_order_id,
+      cfOrderId,
+      order_id,
+      cashfree_payment_id,
+      cfPaymentId,
+      signature
+    } = req.body;
 
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      return res.status(400).json({
-        success: false,
-        error: 'Missing required payment verification fields (razorpay_order_id, razorpay_payment_id, razorpay_signature required)'
-      });
-    }
+    let existingOrder: any = null;
+    const candidateCfOrderId = cashfree_order_id || cfOrderId || order_id;
 
-    const isValid = verifyRazorpaySignature(razorpay_order_id, razorpay_payment_id, razorpay_signature);
-    if (!isValid) {
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid payment signature mismatch. Verification failed.'
-      });
-    }
-
-    let updatedOrder = null;
-    let prevPaymentStatus: string | undefined = undefined;
-
-    let existingOrder = null;
     if (orderId) {
       existingOrder = await prisma.order.findUnique({
         where: { id: orderId }
       }).catch(() => null);
     }
-    if (!existingOrder && razorpay_order_id) {
+    if (!existingOrder && candidateCfOrderId) {
       existingOrder = await prisma.order.findFirst({
-        where: { razorpayOrderId: razorpay_order_id }
+        where: { razorpayOrderId: candidateCfOrderId }
       }).catch(() => null);
     }
 
+    const effectiveCfOrderId = candidateCfOrderId || existingOrder?.razorpayOrderId;
+    if (!effectiveCfOrderId) {
+      return res.status(400).json({
+        success: false,
+        error: 'Missing Cashfree order_id for payment verification'
+      });
+    }
+
     if (existingOrder) {
-      // Authorization check: non-admin users can only verify their own orders
       const isUserAdmin = req.user?.role === 'ADMIN' || req.user?.isAdmin;
       if (!isUserAdmin && req.user?.id && existingOrder.userId !== req.user.id) {
         return res.status(403).json({
@@ -6628,20 +6607,71 @@ const handleRazorpayVerifyPayment = async (req: AuthenticatedRequest, res: Respo
         });
       }
 
-      prevPaymentStatus = existingOrder?.paymentStatus;
+      if (existingOrder.paymentStatus === 'PAID') {
+        const alreadyPaid = await prisma.order.findUnique({
+          where: { id: existingOrder.id },
+          include: { items: { include: { product: true } }, user: true, shipment: true }
+        }).catch(() => existingOrder);
+        return res.json({
+          success: true,
+          message: 'Order payment is already verified',
+          cashfree_order_id: effectiveCfOrderId,
+          cashfree_payment_id: existingOrder.razorpayPaymentId || cashfree_payment_id || cfPaymentId,
+          order: alreadyPaid
+        });
+      }
+    }
+
+    const cfg = getCashfreeConfig();
+    let verifiedPaymentId = cashfree_payment_id || cfPaymentId || '';
+    let isVerified = false;
+
+    if (cfg.isConfigured && !isCashfreeSimulatedAllowed(effectiveCfOrderId, verifiedPaymentId, signature)) {
+      const cfCheck = await verifyCashfreeOrderPayment(effectiveCfOrderId);
+      if (cfCheck.isPaid) {
+        isVerified = true;
+        if (cfCheck.paymentId) verifiedPaymentId = cfCheck.paymentId;
+      } else {
+        return res.status(400).json({
+          success: false,
+          error: `Cashfree payment not confirmed yet (Gateway status: ${cfCheck.orderStatus}).`
+        });
+      }
+    } else if (isCashfreeSimulatedAllowed(effectiveCfOrderId, verifiedPaymentId, signature)) {
+      isVerified = true;
+      if (!verifiedPaymentId) {
+        verifiedPaymentId = `cf_pay_sim_${Date.now()}`;
+      }
+    } else {
+      return res.status(400).json({
+        success: false,
+        error: 'Cashfree gateway verification failed or credentials missing.'
+      });
+    }
+
+    if (!isVerified) {
+      return res.status(400).json({
+        success: false,
+        error: 'Payment verification failed.'
+      });
+    }
+
+    let updatedOrder = null;
+    if (existingOrder) {
+      const prevPaymentStatus = existingOrder.paymentStatus;
 
       updatedOrder = await prisma.order.update({
         where: { id: existingOrder.id },
         data: {
           status: 'CONFIRMED',
           paymentStatus: 'PAID',
-          razorpayOrderId: razorpay_order_id,
-          razorpayPaymentId: razorpay_payment_id,
-          razorpaySignature: razorpay_signature
+          razorpayOrderId: effectiveCfOrderId,
+          razorpayPaymentId: verifiedPaymentId,
+          razorpaySignature: signature || 'cashfree_verified'
         },
         include: { items: { include: { product: true } }, user: true, shipment: true }
       }).catch((updateErr) => {
-        console.error('[Razorpay Verify Update Failed]:', updateErr);
+        console.error('[Cashfree Verify Update Failed]:', updateErr);
         return null;
       });
 
@@ -6651,7 +6681,6 @@ const handleRazorpayVerifyPayment = async (req: AuthenticatedRequest, res: Respo
         const processed = await autoProcessShipment(updatedOrder.id, updatedOrder.shippingProvider);
         if (processed) updatedOrder = processed;
 
-        // Send payment confirmation email notification to nexra3d@gmail.com
         sendNewOrderNotificationEmail(updatedOrder, 'PAID').catch((e) => {
           console.error('[Payment Notification Email Failed]', e);
         });
@@ -6660,44 +6689,68 @@ const handleRazorpayVerifyPayment = async (req: AuthenticatedRequest, res: Respo
 
     return res.json({
       success: true,
-      message: 'Payment verified and order confirmed successfully',
-      razorpay_payment_id,
-      razorpay_order_id,
+      message: 'Cashfree payment verified and order confirmed successfully',
+      cashfree_order_id: effectiveCfOrderId,
+      cashfree_payment_id: verifiedPaymentId,
       order: updatedOrder
     });
   } catch (err: any) {
-    console.error('Verify payment error:', err);
+    console.error('Verify Cashfree payment error:', err);
     return res.status(500).json({ success: false, error: err.message || 'Failed to verify payment' });
   }
 };
 
-// Register endpoints for Razorpay Create Order & Verify Payment
-app.post(['/api/create-order', '/api/checkout/razorpay/create-order', '/api/payments/razorpay/create-order'], requireAuthMiddleware, handleRazorpayCreateOrder);
-app.post(['/api/verify-payment', '/api/checkout/razorpay/verify-payment', '/api/payments/razorpay/verify'], requireAuthMiddleware, handleRazorpayVerifyPayment);
+// Register endpoints for Cashfree Create Order & Verify Payment
+app.post(
+  ['/api/create-order', '/api/checkout/cashfree/create-order', '/api/payments/cashfree/create-order'],
+  requireAuthMiddleware,
+  handleCashfreeCreateOrder
+);
+app.post(
+  ['/api/verify-payment', '/api/checkout/cashfree/verify-payment', '/api/payments/cashfree/verify'],
+  requireAuthMiddleware,
+  handleCashfreeVerifyPayment
+);
 
-// Razorpay Webhook Handler with Cryptographic Signature Verification
-app.post(['/api/payments/razorpay/webhook', '/api/webhooks/razorpay'], async (req: Request, res: Response) => {
-  const signature = (req.headers['x-razorpay-signature'] as string) || '';
+// Cashfree Webhook Handler with HMAC-SHA256 Base64 Signature Verification
+app.post(['/api/payments/cashfree/webhook', '/api/webhooks/cashfree'], async (req: Request, res: Response) => {
+  const signature = (req.headers['x-webhook-signature'] as string) || '';
+  const timestamp = (req.headers['x-webhook-timestamp'] as string) || '';
   const rawBody = (req as any).rawBody || JSON.stringify(req.body);
 
-  const isValid = verifyRazorpayWebhookSignature(rawBody, signature);
+  const isValid = verifyCashfreeWebhookSignature(rawBody, signature, timestamp);
   if (!isValid) {
-    console.warn('[Razorpay Webhook Warning] Webhook signature verification failed');
+    console.warn('[Cashfree Webhook Warning] Webhook signature verification failed');
     return res.status(400).json({ error: 'Invalid webhook signature' });
   }
 
-  const event = req.body?.event;
-  const payload = req.body?.payload;
+  const eventType = String(req.body?.type || req.body?.event || '').toUpperCase();
+  const data = req.body?.data || req.body?.payload || {};
 
   try {
-    if (event === 'payment.captured' || event === 'order.paid') {
-      const paymentEntity = payload?.payment?.entity;
-      const rzpOrderId = paymentEntity?.order_id || payload?.order?.entity?.id;
-      const rzpPaymentId = paymentEntity?.id;
+    const orderEntity = data?.order || {};
+    const paymentEntity = data?.payment || {};
+    const linkEntity = data?.link || {};
 
-      if (rzpOrderId) {
+    const cfOrderId = orderEntity?.order_id || paymentEntity?.order_id || null;
+    const cfPaymentId = paymentEntity?.cf_payment_id ? String(paymentEntity.cf_payment_id) : null;
+    const cfLinkId = linkEntity?.link_id || data?.link_id || orderEntity?.order_tags?.link_id || null;
+    const customOrderIdFromNotes =
+      linkEntity?.link_notes?.custom_order_id ||
+      orderEntity?.order_tags?.custom_order_id ||
+      data?.link_notes?.custom_order_id ||
+      null;
+
+    const paymentStatusStr = String(paymentEntity?.payment_status || orderEntity?.order_status || linkEntity?.link_status || '').toUpperCase();
+    const isSuccessEvent =
+      eventType.includes('PAYMENT_SUCCESS') ||
+      paymentStatusStr === 'SUCCESS' ||
+      paymentStatusStr === 'PAID';
+
+    if (isSuccessEvent) {
+      if (cfOrderId) {
         const order = await prisma.order.findFirst({
-          where: { razorpayOrderId: rzpOrderId }
+          where: { razorpayOrderId: cfOrderId }
         });
 
         if (order && order.paymentStatus !== 'PAID') {
@@ -6707,83 +6760,52 @@ app.post(['/api/payments/razorpay/webhook', '/api/webhooks/razorpay'], async (re
             data: {
               status: 'CONFIRMED',
               paymentStatus: 'PAID',
-              razorpayPaymentId: rzpPaymentId || order.razorpayPaymentId
+              razorpayPaymentId: cfPaymentId || order.razorpayPaymentId
             },
             include: { items: { include: { product: true } }, user: true, shipment: true }
           });
           await incrementCouponUsageForOrder(updated, prevStatus);
           await autoProcessShipment(updated.id, updated.shippingProvider);
+          sendNewOrderNotificationEmail(updated, 'PAID').catch(() => {});
         }
+      }
 
-        const customOrder = await prisma.customOrder.findFirst({
-          where: { razorpayOrderId: rzpOrderId }
+      if (cfOrderId || cfLinkId || customOrderIdFromNotes) {
+        const customOrder = await (prisma as any).customOrder.findFirst({
+          where: {
+            OR: [
+              ...(cfOrderId ? [{ razorpayOrderId: cfOrderId }] : []),
+              ...(cfLinkId ? [{ razorpayQrId: cfLinkId }] : []),
+              ...(customOrderIdFromNotes ? [{ id: customOrderIdFromNotes }] : [])
+            ]
+          }
         });
         if (customOrder && customOrder.paymentStatus !== 'PAID') {
-          await prisma.customOrder.update({
+          await (prisma as any).customOrder.update({
             where: { id: customOrder.id },
             data: {
               paymentStatus: 'PAID',
               paidAt: new Date()
             }
           });
-          console.log(`[Razorpay Webhook] Custom order ${customOrder.id} marked as PAID via ${event}`);
+          console.log(`[Cashfree Webhook] Custom order ${customOrder.id} marked as PAID via ${eventType}`);
         }
       }
-
-      // Also check if payment was made for a custom order via QR code or notes
-      const paymentQrId = paymentEntity?.qr_code_id || payload?.qr_code?.entity?.id;
-      const notesCustomOrderId = paymentEntity?.notes?.custom_order_id || payload?.qr_code?.entity?.notes?.custom_order_id;
-      if (paymentQrId || notesCustomOrderId) {
-        const qrCustomOrder = await prisma.customOrder.findFirst({
-          where: {
-            OR: [
-              ...(paymentQrId ? [{ razorpayQrId: paymentQrId }] : []),
-              ...(notesCustomOrderId ? [{ id: notesCustomOrderId }] : [])
-            ]
-          }
+    } else if (eventType.includes('PAYMENT_FAILED') && cfOrderId) {
+      const order = await prisma.order.findFirst({
+        where: { razorpayOrderId: cfOrderId }
+      });
+      if (order && order.paymentStatus !== 'PAID') {
+        await prisma.order.update({
+          where: { id: order.id },
+          data: { paymentStatus: 'FAILED' }
         });
-        if (qrCustomOrder && qrCustomOrder.paymentStatus !== 'PAID') {
-          await prisma.customOrder.update({
-            where: { id: qrCustomOrder.id },
-            data: {
-              paymentStatus: 'PAID',
-              paidAt: new Date()
-            }
-          });
-          console.log(`[Razorpay Webhook] Custom order ${qrCustomOrder.id} marked as PAID via QR payment ${event}`);
-        }
-      }
-    } else if (event === 'qr_code.credited') {
-      const qrEntity = payload?.qr_code?.entity;
-      const paymentEntity = payload?.payment?.entity;
-      const qrId = qrEntity?.id || paymentEntity?.qr_code_id;
-      const customOrderId = qrEntity?.notes?.custom_order_id || paymentEntity?.notes?.custom_order_id;
-
-      if (qrId || customOrderId) {
-        const customOrder = await prisma.customOrder.findFirst({
-          where: {
-            OR: [
-              ...(qrId ? [{ razorpayQrId: qrId }] : []),
-              ...(customOrderId ? [{ id: customOrderId }] : [])
-            ]
-          }
-        });
-        if (customOrder && customOrder.paymentStatus !== 'PAID') {
-          await prisma.customOrder.update({
-            where: { id: customOrder.id },
-            data: {
-              paymentStatus: 'PAID',
-              paidAt: new Date()
-            }
-          });
-          console.log(`[Razorpay Webhook] Custom order ${customOrder.id} marked as PAID via qr_code.credited`);
-        }
       }
     }
 
     return res.json({ status: 'ok' });
   } catch (err: any) {
-    console.error('[Razorpay Webhook Error]:', err);
+    console.error('[Cashfree Webhook Error]:', err);
     return res.status(500).json({ error: 'Webhook processing error' });
   }
 });
@@ -7609,7 +7631,7 @@ app.get('/api/banners', async (req: Request, res: Response) => {
   }
 });
 
-// Auto-reconcile custom orders with Razorpay to automatically update payment status when customer pays
+// Auto-reconcile custom orders with Cashfree to automatically update payment status when customer pays
 export async function autoReconcilePendingCustomOrders(): Promise<void> {
   try {
     const awaitingOrders = await (prisma as any).customOrder.findMany({
@@ -7624,9 +7646,9 @@ export async function autoReconcilePendingCustomOrders(): Promise<void> {
     if (!awaitingOrders || awaitingOrders.length === 0) return;
 
     for (const ord of awaitingOrders) {
-      if (ord.razorpayQrId && !ord.razorpayQrId.startsWith('qr_sim_')) {
+      if (ord.razorpayQrId && !ord.razorpayQrId.startsWith('qr_sim_') && !ord.razorpayQrId.startsWith('cflink_sim_')) {
         try {
-          const check = await checkRazorpayQrPayment(ord.razorpayQrId, ord.razorpayOrderId);
+          const check = await checkCashfreeCustomOrderPayment(ord.razorpayQrId, ord.razorpayOrderId);
           if (check.isPaid) {
             await (prisma as any).customOrder.update({
               where: { id: ord.id },
@@ -7636,7 +7658,7 @@ export async function autoReconcilePendingCustomOrders(): Promise<void> {
                 updatedAt: new Date().toISOString()
               }
             });
-            console.log(`[Auto-Reconcile] Custom order ${ord.id} automatically updated to PAID from Razorpay!`);
+            console.log(`[Auto-Reconcile] Custom order ${ord.id} automatically updated to PAID from Cashfree!`);
           }
         } catch (checkErr) {
           // ignore transient check error
@@ -7648,7 +7670,7 @@ export async function autoReconcilePendingCustomOrders(): Promise<void> {
   }
 }
 
-// Auto-expire custom orders past validity (only if genuinely unpaid after verifying with Razorpay)
+// Auto-expire custom orders past validity (only if genuinely unpaid after verifying with Cashfree)
 export async function autoExpirePendingCustomOrders(): Promise<void> {
   try {
     const awaitingOrders = await (prisma as any).customOrder.findMany({
@@ -7663,10 +7685,10 @@ export async function autoExpirePendingCustomOrders(): Promise<void> {
     if (expiredOrders.length === 0) return;
 
     for (const ord of expiredOrders) {
-      // First verify with Razorpay to make sure customer didn't already pay
-      if (ord.razorpayQrId && !ord.razorpayQrId.startsWith('qr_sim_')) {
+      // First verify with Cashfree to make sure customer didn't already pay
+      if (ord.razorpayQrId && !ord.razorpayQrId.startsWith('qr_sim_') && !ord.razorpayQrId.startsWith('cflink_sim_')) {
         try {
-          const check = await checkRazorpayQrPayment(ord.razorpayQrId, ord.razorpayOrderId);
+          const check = await checkCashfreeCustomOrderPayment(ord.razorpayQrId, ord.razorpayOrderId);
           if (check.isPaid) {
             await (prisma as any).customOrder.update({
               where: { id: ord.id },
@@ -8077,7 +8099,7 @@ app.post('/api/reviews/:id/report', async (req: Request, res: Response) => {
   return res.json({ success: true, message: 'Review reported' });
 });
 
-app.post('/api/payments/razorpay/fail', requireAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+app.post(['/api/payments/cashfree/fail', '/api/payments/razorpay/fail'], requireAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { orderId } = req.body;
     if (!orderId) {
@@ -8114,7 +8136,8 @@ app.post('/api/orders/:id/retry-payment', requireAuthMiddleware, async (req: Aut
   try {
     const { id } = req.params;
     const order = await prisma.order.findFirst({
-      where: { OR: [{ id }, { orderNumber: id }] }
+      where: { OR: [{ id }, { orderNumber: id }] },
+      include: { user: true }
     });
     if (!order) return res.status(404).json({ error: 'Order not found' });
 
@@ -8127,20 +8150,39 @@ app.post('/api/orders/:id/retry-payment', requireAuthMiddleware, async (req: Aut
       return res.status(400).json({ error: 'This order has already been paid' });
     }
 
-    const razorpayOrderId = `order_retry_${Math.random().toString(36).substring(2, 10).toUpperCase()}`;
+    const shipAddr: any = (order as any).shippingAddress || {};
+    const originHeader = (req.headers.origin || process.env.FRONTEND_URL || process.env.APP_URL || '').replace(/\/$/, '');
+    const cfOrder = await createCashfreeOrder({
+      dbOrderId: order.id,
+      orderNumber: order.orderNumber,
+      amount: Number(order.totalAmount),
+      currency: 'INR',
+      customerId: order.userId || req.user?.id,
+      customerName: shipAddr?.fullName || (order as any).user?.name || req.user?.name,
+      customerEmail: shipAddr?.email || (order as any).user?.email || req.user?.email,
+      customerPhone: shipAddr?.phone || (order as any).user?.phone || req.user?.phone,
+      returnUrl: originHeader ? `${originHeader}/?cashfree_order_id={order_id}&db_order_id=${encodeURIComponent(order.id)}` : undefined,
+      note: `Retry Payment for Order ${order.orderNumber}`
+    });
+
     await prisma.order.update({
       where: { id: order.id },
-      data: { razorpayOrderId, paymentStatus: 'PENDING' }
+      data: { razorpayOrderId: cfOrder.orderId, paymentStatus: 'PENDING' }
     });
+
     return res.json({
+      success: true,
       orderId: order.id,
-      razorpayOrderId,
-      amount: Math.round(Number(order.totalAmount) * 100),
-      currency: 'INR',
-      key: process.env.RAZORPAY_KEY_ID || ''
+      cashfreeOrderId: cfOrder.orderId,
+      payment_session_id: cfOrder.paymentSessionId,
+      paymentSessionId: cfOrder.paymentSessionId,
+      environment: cfOrder.environment,
+      isSimulated: cfOrder.isSimulated,
+      amount: cfOrder.amount,
+      currency: 'INR'
     });
-  } catch (err) {
-    return res.status(500).json({ error: 'Failed to retry payment' });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to retry payment' });
   }
 });
 
@@ -8265,7 +8307,7 @@ app.post('/api/admin/orders/:id/shipments', requireAdminMiddleware, async (req: 
           userId: adminUser.id,
           status: 'PROCESSING',
           paymentStatus: 'PAID',
-          paymentMethod: 'RAZORPAY',
+          paymentMethod: 'CASHFREE',
           subtotal: 0,
           discountAmount: 0,
           taxAmount: 0,
@@ -8450,26 +8492,39 @@ app.get('/api/admin/payments/reconciliation', requireAdminMiddleware, async (req
 app.post('/api/admin/orders/:id/reconcile', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { paymentStatus = 'PAID' } = req.body;
+    let targetPaymentStatus = req.body?.paymentStatus || 'PAID';
     const targetOrder = await prisma.order.findFirst({
       where: { OR: [{ id }, { orderNumber: id }] }
     });
     if (!targetOrder) return res.status(404).json({ error: 'Order not found' });
+
+    let cfPaymentId = targetOrder.razorpayPaymentId;
+    if (targetOrder.razorpayOrderId && getCashfreeConfig().isConfigured && !targetOrder.razorpayOrderId.startsWith('cf_sim_')) {
+      const cfCheck = await verifyCashfreeOrderPayment(targetOrder.razorpayOrderId);
+      if (cfCheck.isPaid) {
+        targetPaymentStatus = 'PAID';
+        if (cfCheck.paymentId) cfPaymentId = cfCheck.paymentId;
+      } else if (cfCheck.orderStatus === 'EXPIRED' || cfCheck.orderStatus === 'TERMINATED') {
+        targetPaymentStatus = 'FAILED';
+      }
+    }
+
     const order = await prisma.order.update({
       where: { id: targetOrder.id },
       data: {
-        paymentStatus,
-        status: paymentStatus === 'PAID' ? 'CONFIRMED' : 'PENDING'
+        paymentStatus: targetPaymentStatus,
+        status: targetPaymentStatus === 'PAID' ? 'CONFIRMED' : targetOrder.status,
+        ...(cfPaymentId ? { razorpayPaymentId: cfPaymentId } : {})
       }
     });
-    return res.json(order);
+    return res.json({ success: true, order, ...order });
   } catch (err) {
     return res.status(500).json({ error: 'Failed to reconcile order' });
   }
 });
 
 // ==========================================
-// CUSTOM ORDERS & RAZORPAY QR REST APIs
+// CUSTOM ORDERS & CASHFREE QR REST APIs
 // ==========================================
 
 // 1. Get all custom orders (Admin)
@@ -8478,7 +8533,7 @@ app.get('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request,
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
-    // Automatically reconcile payments from Razorpay before any expiration checks
+    // Automatically reconcile payments from Cashfree before any expiration checks
     await autoReconcilePendingCustomOrders();
     await autoExpirePendingCustomOrders();
 
@@ -8650,7 +8705,7 @@ app.get('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: Requ
   }
 });
 
-// 3. Create custom order and generate Razorpay QR (Admin)
+// 3. Create custom order and generate Cashfree QR & Payment Link (Admin)
 app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
     const { customerName, phone, email, description, amount, deliveryType, notes, customOrderName, imageUrl, isPublic, validityMinutes } = req.body;
@@ -8675,8 +8730,8 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
     const parsedValidity = Number(validityMinutes);
     const chosenValidityMinutes = (!isNaN(parsedValidity) && parsedValidity >= 15) ? parsedValidity : (7 * 24 * 60);
 
-    // Generate Dynamic Razorpay QR Code & UPI payment link
-    const qrResult = await generateRazorpayCustomOrderQr({
+    // Generate Dynamic Cashfree Payment Link & QR Code
+    const qrResult = await generateCashfreeCustomOrderQr({
       orderDbId,
       customerName: customerName.trim(),
       phone: cleanPhone,
@@ -8701,8 +8756,8 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
         deliveryType: deliveryType === 'HOME_DELIVERY' ? 'HOME_DELIVERY' : 'STORE_PICKUP',
         notes: notes ? String(notes).trim() : null,
         paymentStatus: 'AWAITING_PAYMENT',
-        razorpayOrderId: qrResult.razorpayOrderId,
-        razorpayQrId: qrResult.razorpayQrId,
+        razorpayOrderId: qrResult.orderId,
+        razorpayQrId: qrResult.qrOrLinkId,
         qrImageUrl: qrResult.qrImageUrl,
         paymentLink: qrResult.paymentLink,
         isSimulated: qrResult.isSimulated,
@@ -8719,7 +8774,7 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
       customOrder,
       message: qrResult.isSimulated
         ? `Custom order created with dynamic QR (Simulated UPI mode, ${validityText}).`
-        : `Custom order created and Razorpay QR activated (${validityText}).`
+        : `Custom order created and Cashfree QR / Payment Link activated (${validityText}).`
     });
   } catch (err: any) {
     console.error('Error creating custom order:', err);
@@ -8727,7 +8782,7 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
   }
 });
 
-// 4. Verify status of custom order with Razorpay (Admin)
+// 4. Verify status of custom order with Cashfree (Admin)
 // Supports verification even after expiry or past 1 hour
 app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
@@ -8744,8 +8799,8 @@ app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, a
     let isPaid = false;
     let paymentDetails: any = null;
 
-    if (order.razorpayQrId && !order.razorpayQrId.startsWith('qr_sim_')) {
-      const check = await checkRazorpayQrPayment(order.razorpayQrId, order.razorpayOrderId);
+    if (order.razorpayQrId && !order.razorpayQrId.startsWith('qr_sim_') && !order.razorpayQrId.startsWith('cflink_sim_')) {
+      const check = await checkCashfreeCustomOrderPayment(order.razorpayQrId, order.razorpayOrderId);
       if (check.isPaid) {
         isPaid = true;
         paymentDetails = check;
@@ -8764,15 +8819,15 @@ app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, a
       return res.json({
         customOrder: updated,
         message: paymentDetails?.paymentId
-          ? `Payment confirmed & verified via Razorpay! (Ref: ${paymentDetails.paymentId}) ✅`
-          : 'Payment confirmed & verified via Razorpay! ✅'
+          ? `Payment confirmed & verified via Cashfree! (Ref: ${paymentDetails.paymentId}) ✅`
+          : 'Payment confirmed & verified via Cashfree! ✅'
       });
     }
 
     return res.json({
       customOrder: order,
       message: order.paymentStatus === 'EXPIRED'
-        ? 'Payment has not been detected on Razorpay for this QR code.'
+        ? 'Payment has not been detected on Cashfree for this QR / Payment Link.'
         : 'Payment has not been credited yet. Status remains Awaiting Payment.'
     });
   } catch (err: any) {
@@ -8791,7 +8846,7 @@ app.post('/api/admin/custom-orders/:id/cancel', requireAdminMiddleware, async (r
     }
 
     if (order.razorpayQrId) {
-      await deactivateRazorpayQrCode(order.razorpayQrId);
+      await deactivateCashfreeCustomOrder(order.razorpayQrId);
     }
 
     const updated = await (prisma as any).customOrder.update({
@@ -8802,7 +8857,7 @@ app.post('/api/admin/custom-orders/:id/cancel', requireAdminMiddleware, async (r
       }
     });
 
-    return res.json({ customOrder: updated, message: 'Custom order cancelled and QR code deactivated.' });
+    return res.json({ customOrder: updated, message: 'Custom order cancelled and payment link/QR deactivated.' });
   } catch (err: any) {
     console.error('Error cancelling custom order:', err);
     return res.status(500).json({ error: err.message || 'Failed to cancel custom order' });
@@ -8858,9 +8913,9 @@ app.delete('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: R
       });
     }
 
-    // Deactivate in Razorpay if still active
+    // Deactivate in Cashfree if still active
     if (order.razorpayQrId) {
-      await deactivateRazorpayQrCode(order.razorpayQrId).catch(() => {});
+      await deactivateCashfreeCustomOrder(order.razorpayQrId).catch(() => {});
     }
 
     await (prisma as any).customOrder.delete({
@@ -9385,7 +9440,7 @@ app.post('/api/shipping/estimate', async (req: Request, res: Response) => {
     const volumetricWeightGrams = Math.round(volumetricWeightKg * 1000);
     const chargeableWeightGrams = Math.max(deadWeightGrams, volumetricWeightGrams);
 
-    const effectiveOriginPin = originPincode || process.env.DELHIVERY_ORIGIN_PINCODE || '500032';
+    const effectiveOriginPin = originPincode || process.env.DELHIVERY_ORIGIN_PINCODE || '500090';
 
     console.log('[API /api/shipping/estimate] Request parameters:', {
       originPincode: effectiveOriginPin,
@@ -9454,7 +9509,7 @@ app.post('/api/shipping/estimate', async (req: Request, res: Response) => {
       charge: 0,
       estimatedDays: 0,
       etaText: 'Same Day',
-      description: 'Collect directly from Gachibowli Store, Hyderabad',
+      description: 'Collect directly from Pragati Nagar Studio, Hyderabad',
       codAvailable: true
     };
 
@@ -9604,7 +9659,7 @@ app.post('/api/shipping/estimate', async (req: Request, res: Response) => {
 app.post('/api/shipping/nimbuspost/serviceability', async (req: Request, res: Response) => {
   try {
     const destinationPincode = req.body.pincode || req.body.destinationPincode;
-    const originPincode = req.body.originPincode || process.env.NIMBUSPOST_ORIGIN_PINCODE || process.env.DELHIVERY_ORIGIN_PINCODE || '500032';
+    const originPincode = req.body.originPincode || process.env.NIMBUSPOST_ORIGIN_PINCODE || process.env.DELHIVERY_ORIGIN_PINCODE || '500090';
     const paymentType = req.body.paymentType || req.body.paymentMethod || 'Pre-paid';
     const orderValue = Number(req.body.orderValue) || 0;
 
@@ -9669,7 +9724,7 @@ app.post('/api/shipping/nimbuspost/estimate', async (req: Request, res: Response
     })));
     const deadWeightGrams = parcel.weightInGrams;
     const finalDimensions = parcel.dimensions;
-    const effectiveOriginPin = process.env.NIMBUSPOST_ORIGIN_PINCODE || process.env.DELHIVERY_ORIGIN_PINCODE || '500032';
+    const effectiveOriginPin = process.env.NIMBUSPOST_ORIGIN_PINCODE || process.env.DELHIVERY_ORIGIN_PINCODE || '500090';
 
     const result = await nimbuspostService.calculateShipping(
       effectiveOriginPin,
@@ -9709,8 +9764,8 @@ app.get('/api/shipping/nimbuspost/diagnostic', requireAdminMiddleware, async (re
 // Diagnostic Endpoint for Testing Delhivery API (Admin Only)
 app.get('/api/shipping/diagnostic', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
-    const originPincode = (req.query.o_pin as string) || process.env.DELHIVERY_ORIGIN_PINCODE || '500032';
-    const destinationPincode = (req.query.d_pin as string) || '500032';
+    const originPincode = (req.query.o_pin as string) || process.env.DELHIVERY_ORIGIN_PINCODE || '500090';
+    const destinationPincode = (req.query.d_pin as string) || '500090';
     const weightGrams = Number(req.query.weight) || 1000;
     const length = Number(req.query.l) || 15;
     const width = Number(req.query.w) || 15;
@@ -10065,6 +10120,8 @@ function formatTrackingOrder(orderData: any, req: Request) {
     },
     user: undefined,
     paymentId: null,
+    cashfreeOrderId: null,
+    cashfreePaymentId: null,
     razorpayOrderId: null,
     razorpayPaymentId: null,
     adminNotes: undefined,
@@ -10447,12 +10504,12 @@ app.get('/api/shipping/label/:awb', requireAdminMiddleware, async (req: Request,
       <strong style="color: #0f172a;">SHIP TO (RECIPIENT):</strong><br/>
       VALUED CUSTOMER<br/>
       DELIVERY ADDRESS ON FILE<br/>
-      PIN: 500032 - HYDERABAD, TELANGANA<br/>
+      PIN: 500090 - HYDERABAD, TELANGANA<br/>
       PHONE: +91 98765 43210
     </div>
     <div class="address-section" style="border-top: 1px solid #e2e8f0; padding-top: 10px;">
       <strong style="color: #0f172a;">RETURN / SHIPPER:</strong><br/>
-      NEXRA 3D Printing Hub, Plot no 484, TNGOs Colony, Gachibowli, Hyderabad - 500032
+      NEXRA 3D Printing Hub, Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar, Hyderabad - 500090
     </div>
     <div class="footer">
       Routing: HYD/HUB/DELHIVERY | Package Weight: 0.50 kg | Prepaid
@@ -10491,7 +10548,7 @@ app.get('/api/shipping/manifest/:awb', requireAdminMiddleware, async (req: Reque
     </div>
     <div style="margin-top: 20px; font-size: 14px; line-height: 1.6;">
       <p><strong>Manifest Date:</strong> ${new Date().toLocaleDateString('en-IN')}</p>
-      <p><strong>Pickup Warehouse:</strong> NEXRA 3D Primary Hub (Plot no 484, TNGOs Colony, Gachibowli, PIN: 500032)</p>
+      <p><strong>Pickup Warehouse:</strong> NEXRA 3D Primary Hub (Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar, PIN: 500090)</p>
     </div>
     <table>
       <thead>
@@ -10509,7 +10566,7 @@ app.get('/api/shipping/manifest/:awb', requireAdminMiddleware, async (req: Reque
           <td>1</td>
           <td><strong>${awb}</strong></td>
           <td>Pre-Paid</td>
-          <td>500032</td>
+          <td>500090</td>
           <td>0.50 kg</td>
           <td>___________________</td>
         </tr>

@@ -398,7 +398,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
     setTimeout(() => setActionFeedback(null), 5000);
   };
 
-  // Handle Form Submission: Create Order & Generate Razorpay QR
+  // Handle Form Submission: Create Order & Generate Cashfree QR / Payment Link
   const handleCreateCustomOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
@@ -477,12 +477,12 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
 
         // Open QR Presentation card
         setActiveQrOrder(data.customOrder);
-        setActionFeedback('Payment QR generated successfully! Settlement linked to your Razorpay account.');
+        setActionFeedback('Payment QR & link generated successfully! Settlement linked to your Cashfree account.');
         setTimeout(() => setActionFeedback(null), 5000);
         if (onOrdersChange) onOrdersChange();
       }
     } catch (err: any) {
-      setFormError(err.message || 'Error generating Razorpay QR code.');
+      setFormError(err.message || 'Error generating Cashfree QR code.');
     } finally {
       setIsSubmitting(false);
     }
@@ -925,9 +925,9 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             </div>
             <div>
               <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                <span>Custom Orders & Razorpay QR Payments</span>
+                <span>Custom Orders & Cashfree QR Payments</span>
                 <span className="text-[10px] font-mono font-medium px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
-                  Razorpay Direct Settlement
+                  Cashfree Direct Settlement
                 </span>
               </h2>
               <p className="text-[11px] text-slate-500">
@@ -1026,7 +1026,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             <div className="bg-white border border-slate-200 p-3.5 rounded-2xl space-y-1 shadow-xs">
               <span className="text-[10px] font-bold text-indigo-600 uppercase tracking-wider block">Total Settled Revenue</span>
               <div className="text-xl font-extrabold text-indigo-600">₹{totalSettled.toLocaleString('en-IN')}</div>
-              <span className="text-[10px] text-slate-500">Direct Razorpay account</span>
+              <span className="text-[10px] text-slate-500">Direct Cashfree account</span>
             </div>
           </div>
 
@@ -1281,7 +1281,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                               onClick={() => handleVerifyStatus(order.id)}
                               disabled={isVerifying}
                               className="p-1 px-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 rounded-md transition-colors cursor-pointer flex items-center gap-0.5 text-[10px] font-semibold shrink-0"
-                              title="Check payment status directly with Razorpay"
+                              title="Check payment status directly with Cashfree"
                             >
                               <RefreshCw className={`w-3 h-3 ${isVerifying ? 'animate-spin' : ''}`} />
                               <span>Verify</span>
@@ -1580,7 +1580,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">Create New Custom Order</h3>
-                  <p className="text-[11px] text-slate-500">Generate a custom Razorpay UPI Payment QR</p>
+                  <p className="text-[11px] text-slate-500">Generate a custom Cashfree UPI Payment QR & Link</p>
                 </div>
               </div>
               <button
@@ -1721,7 +1721,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   />
                 </div>
                 <span className="text-[10px] text-slate-500 mt-1 block">
-                  Amount in INR (min ₹1.00). Settles directly into your linked Razorpay bank account.
+                  Amount in INR (min ₹1.00). Settles directly into your linked Cashfree bank account.
                 </span>
               </div>
 
@@ -1763,7 +1763,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                     <Building className={`w-4 h-4 ${deliveryType === 'STORE_PICKUP' ? 'text-indigo-600' : 'text-slate-400'}`} />
                     <div>
                       <div className="font-bold text-xs">Store Pickup</div>
-                      <div className="text-[10px] text-slate-500">Gachibowli Center</div>
+                      <div className="text-[10px] text-slate-500">ALEAP Pragati Nagar</div>
                     </div>
                   </button>
 
@@ -1896,7 +1896,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   {isSubmitting ? (
                     <>
                       <RefreshCw className="w-4 h-4 animate-spin" />
-                      <span>Generating Razorpay QR...</span>
+                      <span>Generating Cashfree QR...</span>
                     </>
                   ) : (
                     <>
@@ -1920,7 +1920,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
       )}
 
       {/* ========================================================================= */}
-      {/* MODAL 2: DYNAMIC RAZORPAY PAYMENT QR PRESENTATION CARD */}
+      {/* MODAL 2: DYNAMIC CASHFREE PAYMENT QR PRESENTATION CARD */}
       {/* ========================================================================= */}
       {activeQrOrder && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-fade-in">
@@ -1932,7 +1932,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   <QrCode className="w-4 h-4" />
                 </div>
                 <span className="font-bold text-slate-900 text-xs">
-                  Razorpay UPI Payment QR Code
+                  Cashfree UPI Payment QR Code
                 </span>
               </div>
               <button
@@ -1990,7 +1990,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 {activeQrOrder.qrImageUrl ? (
                   <img
                     src={activeQrOrder.qrImageUrl}
-                    alt="Razorpay Dynamic Payment QR"
+                    alt="Cashfree Dynamic Payment QR"
                     loading="lazy"
                     decoding="async"
                     className="w-full h-full object-contain"
@@ -2003,7 +2003,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   <div className="absolute inset-0 bg-emerald-900/80 backdrop-blur-xs rounded-xl flex flex-col items-center justify-center text-white p-4">
                     <CheckCircle2 className="w-12 h-12 text-emerald-300 mb-1" />
                     <span className="font-extrabold text-sm text-white">PAID IN FULL</span>
-                    <span className="text-[10px] text-emerald-200">Credited to Razorpay Account</span>
+                    <span className="text-[10px] text-emerald-200">Credited to Cashfree Account</span>
                   </div>
                 )}
               </div>
@@ -2080,10 +2080,10 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                         onClick={() => handleVerifyStatus(activeQrOrder.id)}
                         disabled={isVerifying}
                         className="text-xs text-amber-600 hover:text-amber-700 flex items-center gap-1.5 font-semibold cursor-pointer"
-                        title="Check payment status directly with Razorpay (works even after expiry)"
+                        title="Check payment status directly with Cashfree (works even after expiry)"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${isVerifying ? 'animate-spin' : ''}`} />
-                        <span>{isVerifying ? 'Checking Razorpay...' : 'Check Payment Status'}</span>
+                        <span>{isVerifying ? 'Checking Cashfree...' : 'Check Payment Status'}</span>
                       </button>
 
                       <button

@@ -4,7 +4,7 @@ import bcrypt from 'bcryptjs';
 import app from '../app';
 import { prisma } from '../src/lib/prisma';
 
-describe('Custom Orders & Razorpay Dynamic QR REST API', () => {
+describe('Custom Orders & Cashfree Dynamic QR REST API', () => {
   let adminToken = '';
   let createdOrderId = '';
 

@@ -291,23 +291,51 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
         return;
       }
 
-      // Automatically verify simulated retry payment
-      const verifyRes = await apiFetch('/api/payments/razorpay/verify', {
-        method: 'POST',
-        body: JSON.stringify({
-          orderId: order.id,
-          razorpay_order_id: data.razorpayOrderId,
-          razorpay_payment_id: `pay_retry_${Math.random().toString(36).substring(2, 9).toUpperCase()}`,
-          razorpay_signature: `sig_retry_${Math.random().toString(36).substring(2, 11)}`
-        })
-      });
-
-      const verifyData = await verifyRes.json();
-      if (verifyData.success) {
-        alert(`Payment successful for order ${order.orderNumber}! Status updated.`);
-        window.dispatchEvent(new Event('refresh-user-data'));
+      if (!data.isSimulated && data.paymentSessionId && typeof (window as any).Cashfree === 'function') {
+        const cashfree = (window as any).Cashfree({
+          mode: data.environment === 'PRODUCTION' ? 'production' : 'sandbox'
+        });
+        const checkoutResult = await cashfree.checkout({
+          paymentSessionId: data.paymentSessionId,
+          redirectTarget: '_modal'
+        });
+        if (checkoutResult?.error) {
+          alert(checkoutResult.error.message || 'Payment retry was cancelled or failed.');
+          return;
+        }
+        const verifyRes = await apiFetch('/api/payments/cashfree/verify', {
+          method: 'POST',
+          body: JSON.stringify({
+            orderId: order.id,
+            cashfree_order_id: data.cashfreeOrderId
+          })
+        });
+        const verifyData = await verifyRes.json();
+        if (verifyRes.ok && verifyData.success) {
+          alert(`Payment successful for order ${order.orderNumber}! Status updated.`);
+          window.dispatchEvent(new Event('refresh-user-data'));
+        } else {
+          alert(`Payment retry verification failed: ${verifyData.error}`);
+        }
       } else {
-        alert(`Payment retry verification failed: ${verifyData.error}`);
+        // Automatically verify simulated retry payment
+        const verifyRes = await apiFetch('/api/payments/cashfree/verify', {
+          method: 'POST',
+          body: JSON.stringify({
+            orderId: order.id,
+            cashfree_order_id: data.cashfreeOrderId,
+            cashfree_payment_id: `cf_pay_retry_${Math.random().toString(36).substring(2, 9).toUpperCase()}`,
+            signature: `sig_retry_${Math.random().toString(36).substring(2, 11)}`
+          })
+        });
+
+        const verifyData = await verifyRes.json();
+        if (verifyData.success) {
+          alert(`Payment successful for order ${order.orderNumber}! Status updated.`);
+          window.dispatchEvent(new Event('refresh-user-data'));
+        } else {
+          alert(`Payment retry verification failed: ${verifyData.error}`);
+        }
       }
     } catch (err: any) {
       alert(err.message || 'Error retrying payment');
@@ -1042,10 +1070,10 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                             </span>
                           </div>
 
-                          {((order as any).razorpayPaymentId || (order as any).paymentId) && (
+                          {((order as any).cashfreePaymentId || (order as any).razorpayPaymentId || (order as any).paymentId) && (
                             <div>
                               <span className="text-slate-400 text-[10px] uppercase tracking-wider block font-bold">Payment ID</span>
-                              <span className="font-mono text-emerald-600 font-bold text-xs">{(order as any).razorpayPaymentId || (order as any).paymentId}</span>
+                              <span className="font-mono text-emerald-600 font-bold text-xs">{(order as any).cashfreePaymentId || (order as any).razorpayPaymentId || (order as any).paymentId}</span>
                             </div>
                           )}
 

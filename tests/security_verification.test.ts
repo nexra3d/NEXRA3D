@@ -9,7 +9,7 @@ import {
   validateJwtSecretInProduction,
   validateRasterImageBuffer
 } from '../src/lib/authSecurity';
-import { verifyRazorpayWebhookSignature } from '../src/lib/razorpayCustomOrder';
+import { verifyCashfreeWebhookSignature } from '../src/lib/cashfree';
 import { formatDelhiveryHeaders } from '../src/lib/shipping/delhivery';
 
 describe('NEXRA 3D — Post-Hardening Security Verification & Remediation Audit', () => {
@@ -78,8 +78,8 @@ describe('NEXRA 3D — Post-Hardening Security Verification & Remediation Audit'
         totalAmount: 1000,
         status: 'PENDING',
         paymentStatus: 'PENDING',
-        paymentMethod: 'RAZORPAY',
-        razorpayOrderId: `order_sec_a_${Date.now()}`
+        paymentMethod: 'CASHFREE',
+        razorpayOrderId: `cf_sec_a_${Date.now()}`
       }
     });
     orderCustomerAId = orderA.id;
@@ -103,8 +103,8 @@ describe('NEXRA 3D — Post-Hardening Security Verification & Remediation Audit'
         totalAmount: 2000,
         status: 'PENDING',
         paymentStatus: 'PENDING',
-        paymentMethod: 'RAZORPAY',
-        razorpayOrderId: `order_sec_b_${Date.now()}`
+        paymentMethod: 'CASHFREE',
+        razorpayOrderId: `cf_sec_b_${Date.now()}`
       }
     });
     orderCustomerBId = orderB.id;
@@ -202,7 +202,7 @@ describe('NEXRA 3D — Post-Hardening Security Verification & Remediation Audit'
     it('Customer A cannot mark failure or retry payment for Customer B’s order', async () => {
       // Payment fail IDOR test
       const failRes = await request(app)
-        .post('/api/payments/razorpay/fail')
+        .post('/api/payments/cashfree/fail')
         .set('Authorization', `Bearer ${customerAToken}`)
         .send({ orderId: orderCustomerBId });
 
@@ -269,41 +269,44 @@ describe('NEXRA 3D — Post-Hardening Security Verification & Remediation Audit'
     });
   });
 
-  describe('4. Razorpay Webhook & Signature Verification Security', () => {
-    it('Rejects forged or missing Razorpay webhook signature', async () => {
+  describe('4. Cashfree Webhook & Signature Verification Security', () => {
+    it('Rejects forged or missing Cashfree webhook signature', async () => {
       const payload = {
-        event: 'payment.captured',
-        payload: {
+        type: 'PAYMENT_SUCCESS_WEBHOOK',
+        data: {
+          order: {
+            order_id: 'cf_nonexistent'
+          },
           payment: {
-            entity: {
-              id: 'pay_fraud123',
-              order_id: 'order_nonexistent'
-            }
+            cf_payment_id: 'cf_pay_fraud123',
+            payment_status: 'SUCCESS'
           }
         }
       };
 
       const res = await request(app)
-        .post('/api/payments/razorpay/webhook')
-        .set('x-razorpay-signature', 'forged_fake_signature_1234567890abcdef')
+        .post('/api/payments/cashfree/webhook')
+        .set('x-webhook-signature', 'forged_fake_signature_1234567890abcdef')
+        .set('x-webhook-timestamp', String(Date.now()))
         .send(payload);
 
       expect(res.status).toBe(400);
       expect(res.body.error).toMatch(/Invalid webhook signature/i);
     });
 
-    it('Verifies legitimate Razorpay webhook signature with timingSafeEqual', () => {
+    it('Verifies legitimate Cashfree webhook signature with timingSafeEqual', () => {
       const secret = 'test_webhook_secret_key_32_characters_long';
-      const rawBody = JSON.stringify({ event: 'payment.captured' });
+      const timestamp = '1700000000000';
+      const rawBody = JSON.stringify({ type: 'PAYMENT_SUCCESS_WEBHOOK' });
       const validSig = crypto
         .createHmac('sha256', secret)
-        .update(rawBody)
-        .digest('hex');
+        .update(`${timestamp}${rawBody}`)
+        .digest('base64');
 
-      const isSigValid = verifyRazorpayWebhookSignature(rawBody, validSig, secret);
+      const isSigValid = verifyCashfreeWebhookSignature(rawBody, validSig, timestamp, secret);
       expect(isSigValid).toBe(true);
 
-      const isForgedValid = verifyRazorpayWebhookSignature(rawBody, 'deadbeef1234567890abcdef', secret);
+      const isForgedValid = verifyCashfreeWebhookSignature(rawBody, 'deadbeef1234567890abcdef', timestamp, secret);
       expect(isForgedValid).toBe(false);
     });
   });

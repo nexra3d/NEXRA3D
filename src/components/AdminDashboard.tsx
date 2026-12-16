@@ -2194,7 +2194,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         Custom Orders (QR) Overview
                       </h3>
                       <p className="text-[11px] text-slate-500">
-                        Razorpay Dynamic UPI QR payments & counter orders (1-hour auto-expiry)
+                        Cashfree Dynamic UPI QR & Payment Links for counter & custom orders
                       </p>
                     </div>
                   </div>
@@ -4209,7 +4209,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   <Building2 className="w-4 h-4 text-emerald-600" /> Fulfillment Method: Store Collection
                                 </span>
                                 <span className="text-[10px] text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded font-mono font-bold">
-                                  Store: Gachibowli, Hyderabad
+                                  Store: Pragati Nagar, Hyderabad
                                 </span>
                               </div>
 
@@ -4235,7 +4235,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               )}
 
                               <p className="text-emerald-900 text-[11px] leading-relaxed">
-                                📍 <strong>Collection Location:</strong> NEXRA 3D Store, Plot no 484, TNGOs Colony, Gachibowli, Hyderabad - 500032, Telangana
+                                📍 <strong>Collection Location:</strong> NEXRA 3D Store, Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar, Hyderabad - 500090, Telangana
                                 <span className="block mt-0.5 text-emerald-800 font-medium">Customer Contact: {custPhone} • Registered Email: {custEmail}</span>
                               </p>
                             </div>
@@ -4254,7 +4254,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                         <div className="flex flex-wrap items-center justify-between text-[11px] text-slate-500 gap-2 pt-1 border-t border-slate-200">
                           <span>
-                            Payment: <strong className="text-slate-700">{ord.paymentMethod}</strong> • Payment ID: <span className="font-mono text-emerald-700 font-bold">{(ord as any).razorpayPaymentId || (ord as any).paymentId || 'N/A'}</span>
+                            Payment: <strong className="text-slate-700">{ord.paymentMethod}</strong> • Payment ID: <span className="font-mono text-emerald-700 font-bold">{(ord as any).cashfreePaymentId || (ord as any).razorpayPaymentId || (ord as any).paymentId || 'N/A'}</span>
                           </span>
 
                           <div className="flex items-center gap-1.5">
@@ -5034,7 +5034,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div>
                   <h3 className="text-sm font-bold text-slate-800">Payment Gateway Transactions & Reconciliation</h3>
                   <p className="text-slate-500 text-[11px]">
-                    Audit server-verified Razorpay payments, detect status mismatches, and run automated reconciliation.
+                    Audit server-verified Cashfree payments, detect status mismatches, and run automated reconciliation.
                   </p>
                 </div>
 
@@ -5070,8 +5070,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <tr className="bg-slate-50 text-slate-500 font-bold uppercase border-b border-slate-200">
                       <th className="p-3">Order / Invoice</th>
                       <th className="p-3">Method</th>
-                      <th className="p-3">Razorpay Order ID</th>
-                      <th className="p-3">Razorpay Payment ID</th>
+                      <th className="p-3">Cashfree Order ID</th>
+                      <th className="p-3">Cashfree Payment ID</th>
                       <th className="p-3">Amount</th>
                       <th className="p-3">Status</th>
                       <th className="p-3 text-right">Actions</th>
@@ -5085,8 +5085,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span className="text-[10px] text-slate-500 font-mono">{o.invoiceNumber || 'INV-PENDING'}</span>
                         </td>
                         <td className="p-3 font-semibold text-slate-700">{o.paymentMethod}</td>
-                        <td className="p-3 font-mono text-[11px] text-slate-600">{o.razorpayOrderId || 'N/A'}</td>
-                        <td className="p-3 font-mono text-[11px] text-slate-600">{(o as any).razorpayPaymentId || o.paymentId || 'N/A'}</td>
+                        <td className="p-3 font-mono text-[11px] text-slate-600">{(o as any).cashfreeOrderId || o.razorpayOrderId || 'N/A'}</td>
+                        <td className="p-3 font-mono text-[11px] text-slate-600">{(o as any).cashfreePaymentId || (o as any).razorpayPaymentId || o.paymentId || 'N/A'}</td>
                         <td className="p-3 font-extrabold text-slate-900">₹{Number(o.totalAmount || 0).toLocaleString('en-IN')}</td>
                         <td className="p-3">
                           <span className={`inline-block font-extrabold text-[10px] px-2 py-0.5 rounded ${
@@ -5170,7 +5170,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <span>Initial Development Mode Active</span>
                 </div>
                 <p className="text-amber-900 leading-relaxed">
-                  All external services (PostgreSQL Database, Razorpay Gateway, Cloudinary Media CDN, and Resend Email Service) are <strong>completely optional</strong> during initial development. High-performance in-memory and simulated fallbacks are active so you can build and test all features without creating external accounts yet.
+                  All external services (PostgreSQL Database, Cashfree Payment Gateway, Cloudinary Media CDN, and Resend Email Service) are <strong>completely optional</strong> during initial development. High-performance in-memory and simulated fallbacks are active so you can build and test all features without creating external accounts yet.
                 </p>
               </div>
 
@@ -5264,7 +5264,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <div className="flex items-center justify-between border-b border-emerald-200 pb-2">
                       <div className="flex items-center gap-2 text-emerald-800 font-extrabold text-sm">
                         <Building2 className="w-5 h-5 text-emerald-600" />
-                        <span>🏪 STORE PICKUP ORDER (Gachibowli, Hyderabad)</span>
+                        <span>🏪 STORE PICKUP ORDER (Pragati Nagar, Hyderabad)</span>
                       </div>
                       {isReady && (
                         <span className="bg-emerald-100 border border-emerald-300 text-emerald-800 text-[10px] font-extrabold px-2.5 py-1 rounded-lg">
@@ -5293,7 +5293,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               body: JSON.stringify({
                                 status: 'SHIPPED',
                                 title: 'Ready for Store Pickup',
-                                description: 'Your order is ready for collection at NEXRA 3D Store (Plot no 484, TNGOs Colony, Gachibowli, Hyderabad - 500032). Helpline: +91 8886159998.'
+                                description: 'Your order is ready for collection at NEXRA 3D Store (Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar, Hyderabad - 500090). Helpline: +91 8886159998.'
                               })
                             });
                             const data = await res.json().catch(() => ({}));
@@ -5558,7 +5558,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="flex justify-between items-start border-b-2 border-slate-900 pb-3">
                   <div>
                     <h4 className="font-black text-lg text-slate-900 tracking-tight">NEXRA 3D LOGISTICS</h4>
-                    <span className="text-[10px] text-slate-500 font-mono block">ORIGIN: NEXRA 3D HUB, GACHIBOWLI, HYDERABAD - 500032</span>
+                    <span className="text-[10px] text-slate-500 font-mono block">ORIGIN: NEXRA 3D HUB, PRAGATI NAGAR, HYDERABAD - 500090</span>
                   </div>
                   <div className="text-right">
                     <span className="bg-slate-900 text-white text-[10px] font-bold px-2 py-0.5 rounded">EXPRESS</span>

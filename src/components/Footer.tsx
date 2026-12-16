@@ -82,7 +82,7 @@ export const Footer: React.FC<FooterProps> = ({
             <div className="space-y-1.5 text-slate-400">
               <div className="flex items-start space-x-2">
                 <MapPin className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
-                <span>Plot no 484, TNGOs Colony, Gachibowli, Hyderabad - 500032</span>
+                <span>Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar, Hyderabad - 500090</span>
               </div>
               <div className="flex items-center space-x-2">
                 <WhatsAppIcon className="w-4 h-4 fill-[#25D366] shrink-0" />
@@ -336,7 +336,7 @@ export const Footer: React.FC<FooterProps> = ({
           {/* Payment Gateways Badges */}
           <div className="flex items-center space-x-2">
             <span className="text-[10px] font-bold text-slate-400 uppercase mr-1">Secured By</span>
-            <span className="bg-blue-600 text-white font-black px-2 py-0.5 rounded text-[10px]">RAZORPAY</span>
+            <span className="bg-indigo-600 text-white font-black px-2 py-0.5 rounded text-[10px]">CASHFREE</span>
             <span className="bg-slate-800 text-slate-200 font-bold px-2 py-0.5 rounded text-[10px]">UPI</span>
             <span className="bg-slate-800 text-slate-200 font-bold px-2 py-0.5 rounded text-[10px]">VISA</span>
           </div>

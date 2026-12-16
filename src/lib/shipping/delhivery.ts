@@ -2,7 +2,7 @@ import axios from 'axios';
 
 const DELHIVERY_BASE_URL = process.env.DELHIVERY_BASE_URL || 'https://track.delhivery.com';
 const DELHIVERY_API_TOKEN = process.env.DELHIVERY_API_TOKEN || '';
-const DEFAULT_ORIGIN_PINCODE = process.env.DELHIVERY_ORIGIN_PINCODE || '500032';
+const DEFAULT_ORIGIN_PINCODE = process.env.DELHIVERY_ORIGIN_PINCODE || '500090';
 
 export interface ServiceabilityResult {
   serviceable: boolean;
@@ -291,7 +291,7 @@ export async function checkServiceability(pincode: string): Promise<Serviceabili
 
   const token = process.env.DELHIVERY_API_TOKEN || DELHIVERY_API_TOKEN || '';
   const baseUrl = process.env.DELHIVERY_BASE_URL || DELHIVERY_BASE_URL || 'https://track.delhivery.com';
-  const originPin = process.env.DELHIVERY_ORIGIN_PINCODE || DEFAULT_ORIGIN_PINCODE || '500032';
+  const originPin = process.env.DELHIVERY_ORIGIN_PINCODE || DEFAULT_ORIGIN_PINCODE || '500090';
 
   console.log('[Delhivery Integration] Environment Check:', {
     baseUrl,
@@ -609,7 +609,7 @@ export async function calculateShipping(
       charge: 0,
       estimatedDays: 0,
       etaText: 'Same Day',
-      description: 'Collect directly from Gachibowli Store, Hyderabad'
+      description: 'Collect directly from Pragati Nagar Studio, Hyderabad'
     }
   ];
 
@@ -713,10 +713,10 @@ export async function createShipment(orderData: {
 
   // Pickup address / Google Maps link
   const rawMapsLinkOrAddr = (process.env.DELHIVERY_PICKUP_ADDRESS || process.env.DELHIVERY_PICKUP_MAPS_LINK || '').trim();
-  const pickupAdd = rawMapsLinkOrAddr || 'Plot no 484, TNGOs Colony, Gachibowli';
+  const pickupAdd = rawMapsLinkOrAddr || 'Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar';
   const pickupCity = (process.env.DELHIVERY_PICKUP_CITY || 'Hyderabad').trim();
   const pickupState = (process.env.DELHIVERY_PICKUP_STATE || 'Telangana').trim();
-  const pickupPin = (process.env.DELHIVERY_ORIGIN_PINCODE || DEFAULT_ORIGIN_PINCODE || '500032').trim();
+  const pickupPin = (process.env.DELHIVERY_ORIGIN_PINCODE || DEFAULT_ORIGIN_PINCODE || '500090').trim();
   const pickupPhone = (process.env.DELHIVERY_PICKUP_PHONE || '9876543210').trim();
   const sellerName = (process.env.DELHIVERY_SELLER_NAME || process.env.STORE_NAME || '3D Forge Printing').trim();
 
@@ -735,7 +735,7 @@ export async function createShipment(orderData: {
       {
         name: addr.fullName || addr.name || 'Customer',
         add: `${addr.streetAddress || addr.addressLine1 || ''} ${addr.landmark || ''}`.trim() || 'Delivery Address',
-        pin: (addr.postalCode || addr.pincode || '500032').trim(),
+        pin: (addr.postalCode || addr.pincode || '500090').trim(),
         city: addr.city || 'Hyderabad',
         state: addr.state || 'Telangana',
         country: addr.country || 'India',
@@ -1055,7 +1055,7 @@ export async function trackShipment(awbNumber: string): Promise<TrackingResult> 
     {
       date: new Date(now.getTime() - 86400000 * 1.5).toISOString(),
       status: 'Picked Up',
-      location: 'Gachibowli Fulfillment Center',
+      location: 'ALEAP Industrial Area Fulfillment Center, Pragati Nagar',
       remark: 'Package handed over to courier executive'
     },
     {
