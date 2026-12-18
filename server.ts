@@ -25,9 +25,11 @@ import { getRouteSEOData, injectSEOIntoHtml } from './src/lib/serverSEO.js';
 const PORT = 3000;
 
 async function startServer() {
-  await ensureDbSchema().catch((e) => {
-    console.warn('[Startup] Database schema check notice:', e?.message || e);
-  });
+  if (process.env.NODE_ENV !== 'production' || process.env.ALLOW_RUNTIME_DDL === 'true') {
+    await ensureDbSchema().catch((e) => {
+      console.warn('[Startup] Database schema check notice:', e?.message || e);
+    });
+  }
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

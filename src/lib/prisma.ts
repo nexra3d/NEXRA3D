@@ -65,6 +65,18 @@ if (hasDatabaseUrl) {
   process.env.DATABASE_URL = dbUrl;
 }
 
+export function isStrictProductionMode(): boolean {
+  return process.env.NODE_ENV === 'production' && !process.env.VITEST;
+}
+
+export function isRuntimeDdlAllowed(): boolean {
+  if (!hasDatabaseUrl) return false;
+  if (isStrictProductionMode()) {
+    return process.env.ALLOW_RUNTIME_DDL === 'true';
+  }
+  return true;
+}
+
 let lastDbError: string | null = hasDatabaseUrl
   ? null
   : 'DATABASE_URL environment variable is not configured.';
@@ -75,12 +87,15 @@ export async function getDatabaseStatus(): Promise<{
   mode: 'postgresql' | 'memory_fallback';
   error: string | null;
 }> {
+  const strictProd = isStrictProductionMode();
   if (!hasDatabaseUrl) {
     return {
       configured: false,
       connected: false,
-      mode: 'memory_fallback',
-      error: 'DATABASE_URL is not configured in environment variables. Running in local fallback mode with sample data.'
+      mode: strictProd ? 'postgresql' : 'memory_fallback',
+      error: strictProd
+        ? 'DATABASE_URL is not configured. Production requires a PostgreSQL connection.'
+        : 'DATABASE_URL is not configured in environment variables. Running in local fallback mode with sample data.'
     };
   }
 
@@ -99,7 +114,7 @@ export async function getDatabaseStatus(): Promise<{
     return {
       configured: true,
       connected: false,
-      mode: 'memory_fallback',
+      mode: strictProd ? 'postgresql' : 'memory_fallback',
       error: msg
     };
   }
@@ -127,6 +142,10 @@ let dbSchemaEnsured = false;
 
 export async function ensureDbSchema(): Promise<void> {
   if (!hasDatabaseUrl) {
+    return;
+  }
+  if (!isRuntimeDdlAllowed()) {
+    dbSchemaEnsured = true;
     return;
   }
   if (dbSchemaEnsured) return;
@@ -173,7 +192,71 @@ export async function ensureDbSchema(): Promise<void> {
       `ALTER TABLE custom_orders ADD COLUMN IF NOT EXISTS "imageUrl" TEXT;`,
       `ALTER TABLE custom_orders ADD COLUMN IF NOT EXISTS "image_url" TEXT;`,
       `ALTER TABLE custom_orders ADD COLUMN IF NOT EXISTS "isPublic" BOOLEAN NOT NULL DEFAULT false;`,
-      `ALTER TABLE custom_orders ADD COLUMN IF NOT EXISTS "is_public" BOOLEAN NOT NULL DEFAULT false;`
+      `ALTER TABLE custom_orders ADD COLUMN IF NOT EXISTS "is_public" BOOLEAN NOT NULL DEFAULT false;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "quantity" INTEGER NOT NULL DEFAULT 1;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "unitPrice" DECIMAL(10,2);`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "productSubtotal" DECIMAL(10,2);`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "discountAmount" DECIMAL(10,2) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "taxableAmount" DECIMAL(10,2);`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "gstMode" TEXT NOT NULL DEFAULT 'EXCLUSIVE';`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "gstRate" DECIMAL(5,2) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "supplierState" TEXT NOT NULL DEFAULT 'Telangana';`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "placeOfSupplyState" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "cgstAmount" DECIMAL(10,2) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "sgstAmount" DECIMAL(10,2) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "igstAmount" DECIMAL(10,2) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "totalGstAmount" DECIMAL(10,2) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "deliveryCharges" DECIMAL(10,2) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "deliveryGstRate" DECIMAL(5,2) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "deliveryGstAmount" DECIMAL(10,2) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "finalPayableAmount" DECIMAL(10,2);`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "deliveryAddressLine1" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "deliveryAddressLine2" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "deliveryLandmark" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "deliveryCity" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "deliveryState" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "deliveryPincode" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "packageLengthCm" DOUBLE PRECISION;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "packageWidthCm" DOUBLE PRECISION;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "packageHeightCm" DOUBLE PRECISION;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "actualWeightKg" DOUBLE PRECISION;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "volumetricWeightKg" DOUBLE PRECISION;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "chargeableWeightKg" DOUBLE PRECISION;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "volumetricDivisor" INTEGER;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "delhiveryServiceable" BOOLEAN;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "delhiveryServiceType" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "delhiveryEstimatedDays" INTEGER;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "delhiveryEstimatedText" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "previewApprovedAt" TIMESTAMP(3);`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "previewApprovalHash" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "idempotencyKey" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "qrLockUntil" TIMESTAMP(3);`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "cashfreeOrderId" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "cashfreePaymentId" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "cashfreeLinkId" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "qrRegeneratedCount" INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "emailNotificationStatus" TEXT NOT NULL DEFAULT 'PENDING';`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "emailSentAt" TIMESTAMP(3);`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "emailError" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "emailMessageId" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "smsNotificationStatus" TEXT NOT NULL DEFAULT 'PENDING';`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "smsSentAt" TIMESTAMP(3);`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "smsError" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "smsMessageId" TEXT;`,
+      `ALTER TABLE "custom_orders" ADD COLUMN IF NOT EXISTS "smsProvider" TEXT;`,
+      `ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "deliveryMethod" TEXT NOT NULL DEFAULT 'HOME_DELIVERY';`,
+      `ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "gstMode" TEXT NOT NULL DEFAULT 'EXCLUSIVE';`,
+      `ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "supplierState" TEXT NOT NULL DEFAULT 'Telangana';`,
+      `ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "placeOfSupplyState" TEXT;`,
+      `ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "taxableAmount" DECIMAL(65,30) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "cgstAmount" DECIMAL(65,30) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "sgstAmount" DECIMAL(65,30) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "igstAmount" DECIMAL(65,30) NOT NULL DEFAULT 0;`,
+      `ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "deliveryGstAmount" DECIMAL(65,30) NOT NULL DEFAULT 0;`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "custom_orders_idempotencyKey_key" ON "custom_orders"("idempotencyKey");`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "custom_orders_cashfreeOrderId_key" ON "custom_orders"("cashfreeOrderId");`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "custom_orders_cashfreeLinkId_key" ON "custom_orders"("cashfreeLinkId");`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "custom_orders_cashfreePaymentId_key" ON "custom_orders"("cashfreePaymentId");`
     ];
 
     for (const sql of alterColStatements) {
@@ -181,6 +264,29 @@ export async function ensureDbSchema(): Promise<void> {
         await rawPrisma.$executeRawUnsafe(sql);
       } catch (_) {}
     }
+
+    // 2B. Ensure cashfree_webhook_events table exists for webhook idempotency
+    try {
+      await rawPrisma.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "cashfree_webhook_events" (
+          "id" TEXT NOT NULL,
+          "eventKey" TEXT NOT NULL,
+          "eventType" TEXT NOT NULL,
+          "orderId" TEXT,
+          "customOrderId" TEXT,
+          "cfPaymentId" TEXT,
+          "amount" DECIMAL(10,2),
+          "status" TEXT NOT NULL DEFAULT 'PROCESSED',
+          "payload" JSONB,
+          "processedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT "cashfree_webhook_events_pkey" PRIMARY KEY ("id")
+        );
+      `);
+      await rawPrisma.$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "cashfree_webhook_events_eventKey_key" ON "cashfree_webhook_events"("eventKey");`);
+      await rawPrisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "cashfree_webhook_events_orderId_idx" ON "cashfree_webhook_events"("orderId");`);
+      await rawPrisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS "cashfree_webhook_events_customOrderId_idx" ON "cashfree_webhook_events"("customOrderId");`);
+    } catch (_) {}
 
     // 3. Mirror data across both column casings if both exist
     const syncStatements = [
@@ -310,15 +416,49 @@ export function normalizeCustomOrder(row: any): any {
   const customOrderName = String(row.customOrderName ?? row.custom_order_name ?? row.title ?? row.description ?? 'Custom 3D Print');
   const imageUrl = row.imageUrl ?? row.image_url ?? row.image ?? null;
   const isPublic = Boolean(row.isPublic ?? row.is_public ?? false);
-  const amount = Number(row.amount ?? row.totalAmount ?? row.total ?? 0);
+
+  const amount = Number(row.finalPayableAmount ?? row.amount ?? row.totalAmount ?? row.total ?? 0);
+  const quantity = Math.max(1, Number(row.quantity ?? 1) || 1);
+  const gstRate = Number(row.gstRate ?? row.gst_rate ?? 0);
+  const cgstAmount = Number(row.cgstAmount ?? row.cgst_amount ?? 0);
+  const sgstAmount = Number(row.sgstAmount ?? row.sgst_amount ?? 0);
+  const igstAmount = Number(row.igstAmount ?? row.igst_amount ?? 0);
+  const totalGstAmount = Number(row.totalGstAmount ?? row.total_gst_amount ?? (cgstAmount + sgstAmount + igstAmount));
+  const deliveryCharges = Number(row.deliveryCharges ?? row.delivery_charges ?? 0);
+  const deliveryGstRate = Number(row.deliveryGstRate ?? row.delivery_gst_rate ?? 0);
+  const deliveryGstAmount = Number(row.deliveryGstAmount ?? row.delivery_gst_amount ?? 0);
+  const discountAmount = Number(row.discountAmount ?? row.discount_amount ?? 0);
+  const productSubtotal = row.productSubtotal !== undefined && row.productSubtotal !== null
+    ? Number(row.productSubtotal)
+    : Number(Math.max(0, amount - totalGstAmount - deliveryCharges));
+  const unitPrice = row.unitPrice !== undefined && row.unitPrice !== null
+    ? Number(row.unitPrice)
+    : Number((productSubtotal / quantity).toFixed(2));
+  const taxableAmount = row.taxableAmount !== undefined && row.taxableAmount !== null
+    ? Number(row.taxableAmount)
+    : Number((Math.max(0, amount - totalGstAmount)).toFixed(2));
+  const finalPayableAmount = row.finalPayableAmount !== undefined && row.finalPayableAmount !== null
+    ? Number(row.finalPayableAmount)
+    : amount;
+  const gstMode = String(row.gstMode ?? row.gst_mode ?? 'EXCLUSIVE').toUpperCase() === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE';
+  const supplierState = String(row.supplierState ?? row.supplier_state ?? 'Telangana');
   const deliveryType = String(row.deliveryType ?? row.delivery_type ?? 'STORE_PICKUP');
+  const deliveryState = row.deliveryState ?? row.delivery_state ?? null;
+  const placeOfSupplyState = row.placeOfSupplyState ?? row.place_of_supply_state ?? (deliveryType === 'STORE_PICKUP' ? supplierState : deliveryState || supplierState);
+
   const notes = row.notes ?? row.note ?? null;
   const paymentStatus = String(row.paymentStatus ?? row.payment_status ?? 'AWAITING_PAYMENT').toUpperCase();
-  const razorpayOrderId = row.razorpayOrderId ?? row.razorpay_order_id ?? null;
-  const razorpayQrId = row.razorpayQrId ?? row.razorpay_qr_id ?? null;
+  const razorpayOrderId = row.razorpayOrderId ?? row.razorpay_order_id ?? row.cashfreeOrderId ?? null;
+  const razorpayQrId = row.razorpayQrId ?? row.razorpay_qr_id ?? row.cashfreeLinkId ?? null;
+  const cashfreeOrderId = row.cashfreeOrderId ?? razorpayOrderId;
+  const cashfreeLinkId = row.cashfreeLinkId ?? razorpayQrId;
+  const cashfreePaymentId = row.cashfreePaymentId ?? null;
   const qrImageUrl = row.qrImageUrl ?? row.qr_image_url ?? null;
   const paymentLink = row.paymentLink ?? row.payment_link ?? null;
   const isSimulated = Boolean(row.isSimulated ?? row.is_simulated ?? false);
+  const qrRegeneratedCount = Number(row.qrRegeneratedCount ?? row.qr_regenerated_count ?? 0);
+  const emailNotificationStatus = String(row.emailNotificationStatus ?? 'PENDING').toUpperCase();
+  const smsNotificationStatus = String(row.smsNotificationStatus ?? 'PENDING').toUpperCase();
   const expiresAt = row.expiresAt ?? row.expires_at ?? null;
   const paidAt = row.paidAt ?? row.paid_at ?? null;
   const createdAt = row.createdAt ?? row.created_at ?? new Date().toISOString();
@@ -333,17 +473,66 @@ export function normalizeCustomOrder(row: any): any {
     customOrderName,
     imageUrl,
     isPublic,
+    quantity,
+    unitPrice,
+    productSubtotal,
+    discountAmount,
+    taxableAmount,
+    gstMode,
+    gstRate,
+    supplierState,
+    placeOfSupplyState,
+    cgstAmount,
+    sgstAmount,
+    igstAmount,
+    totalGstAmount,
+    deliveryCharges,
+    deliveryGstRate,
+    deliveryGstAmount,
+    finalPayableAmount,
     amount,
     deliveryType,
+    deliveryAddressLine1: row.deliveryAddressLine1 ?? null,
+    deliveryAddressLine2: row.deliveryAddressLine2 ?? null,
+    deliveryLandmark: row.deliveryLandmark ?? null,
+    deliveryCity: row.deliveryCity ?? null,
+    deliveryState,
+    deliveryPincode: row.deliveryPincode ?? null,
+    packageLengthCm: row.packageLengthCm !== undefined && row.packageLengthCm !== null ? Number(row.packageLengthCm) : null,
+    packageWidthCm: row.packageWidthCm !== undefined && row.packageWidthCm !== null ? Number(row.packageWidthCm) : null,
+    packageHeightCm: row.packageHeightCm !== undefined && row.packageHeightCm !== null ? Number(row.packageHeightCm) : null,
+    actualWeightKg: row.actualWeightKg !== undefined && row.actualWeightKg !== null ? Number(row.actualWeightKg) : null,
+    volumetricWeightKg: row.volumetricWeightKg !== undefined && row.volumetricWeightKg !== null ? Number(row.volumetricWeightKg) : null,
+    chargeableWeightKg: row.chargeableWeightKg !== undefined && row.chargeableWeightKg !== null ? Number(row.chargeableWeightKg) : null,
+    volumetricDivisor: row.volumetricDivisor !== undefined && row.volumetricDivisor !== null ? Number(row.volumetricDivisor) : null,
+    delhiveryServiceable: row.delhiveryServiceable ?? null,
+    delhiveryServiceType: row.delhiveryServiceType ?? null,
+    delhiveryEstimatedDays: row.delhiveryEstimatedDays !== undefined && row.delhiveryEstimatedDays !== null ? Number(row.delhiveryEstimatedDays) : null,
+    delhiveryEstimatedText: row.delhiveryEstimatedText ?? null,
+    previewApprovedAt: row.previewApprovedAt ?? null,
+    previewApprovalHash: row.previewApprovalHash ?? null,
+    idempotencyKey: row.idempotencyKey ?? null,
+    qrLockUntil: row.qrLockUntil ?? null,
     notes,
     paymentStatus,
     razorpayOrderId,
     razorpayQrId,
-    cashfreeOrderId: razorpayOrderId,
-    cashfreeLinkId: razorpayQrId,
+    cashfreeOrderId,
+    cashfreePaymentId,
+    cashfreeLinkId,
     qrImageUrl,
     paymentLink,
     isSimulated,
+    qrRegeneratedCount,
+    emailNotificationStatus,
+    emailSentAt: row.emailSentAt ?? null,
+    emailError: row.emailError ?? null,
+    emailMessageId: row.emailMessageId ?? null,
+    smsNotificationStatus,
+    smsSentAt: row.smsSentAt ?? null,
+    smsError: row.smsError ?? null,
+    smsMessageId: row.smsMessageId ?? null,
+    smsProvider: row.smsProvider ?? null,
     expiresAt,
     paidAt,
     createdAt,
@@ -412,19 +601,81 @@ const VALID_PRISMA_CUSTOM_ORDER_KEYS = new Set([
   'customOrderName',
   'imageUrl',
   'isPublic',
+  'quantity',
+  'unitPrice',
+  'productSubtotal',
+  'discountAmount',
+  'taxableAmount',
+  'gstMode',
+  'gstRate',
+  'supplierState',
+  'placeOfSupplyState',
+  'cgstAmount',
+  'sgstAmount',
+  'igstAmount',
+  'totalGstAmount',
+  'deliveryCharges',
+  'deliveryGstRate',
+  'deliveryGstAmount',
+  'finalPayableAmount',
   'amount',
   'deliveryType',
+  'deliveryAddressLine1',
+  'deliveryAddressLine2',
+  'deliveryLandmark',
+  'deliveryCity',
+  'deliveryState',
+  'deliveryPincode',
+  'packageLengthCm',
+  'packageWidthCm',
+  'packageHeightCm',
+  'actualWeightKg',
+  'volumetricWeightKg',
+  'chargeableWeightKg',
+  'volumetricDivisor',
+  'delhiveryServiceable',
+  'delhiveryServiceType',
+  'delhiveryEstimatedDays',
+  'delhiveryEstimatedText',
+  'previewApprovedAt',
+  'previewApprovalHash',
+  'idempotencyKey',
+  'qrLockUntil',
   'notes',
   'paymentStatus',
   'razorpayOrderId',
   'razorpayQrId',
+  'cashfreeOrderId',
+  'cashfreePaymentId',
+  'cashfreeLinkId',
   'qrImageUrl',
   'paymentLink',
   'isSimulated',
+  'qrRegeneratedCount',
+  'emailNotificationStatus',
+  'emailSentAt',
+  'emailError',
+  'emailMessageId',
+  'smsNotificationStatus',
+  'smsSentAt',
+  'smsError',
+  'smsMessageId',
+  'smsProvider',
   'expiresAt',
   'paidAt',
   'createdAt',
   'updatedAt'
+]);
+
+const DATE_KEYS = new Set([
+  'expiresAt',
+  'paidAt',
+  'createdAt',
+  'updatedAt',
+  'previewApprovedAt',
+  'qrLockUntil',
+  'emailSentAt',
+  'smsSentAt'
 ]);
 
 export function cleanPrismaCustomOrderData(data: any): any {
@@ -452,7 +703,7 @@ export function cleanPrismaCustomOrderData(data: any): any {
   for (const k of Object.keys(source)) {
     if (VALID_PRISMA_CUSTOM_ORDER_KEYS.has(k) && source[k] !== undefined) {
       let v = source[k];
-      if ((k === 'expiresAt' || k === 'paidAt' || k === 'createdAt' || k === 'updatedAt') && v) {
+      if (DATE_KEYS.has(k) && v) {
         if (typeof v === 'string' || typeof v === 'number') {
           const d = new Date(v);
           if (!isNaN(d.getTime())) v = d;
@@ -490,10 +741,16 @@ const CUSTOM_ORDER_DB_COLUMN_MAP: Record<string, string> = {
 
 async function executeResilientCustomOrderQuery(prop: string, args: any[]): Promise<any> {
   const memoryHandler = memoryStore.createModelHandler('customOrder');
+  const strictProd = isStrictProductionMode();
+  let lastPostgresError: any = null;
+
+  if (strictProd && !hasDatabaseUrl) {
+    throw new Error('PostgreSQL DATABASE_URL is required in production. In-memory fallback is disabled.');
+  }
 
   // Strategy 1: If database URL is available, attempt Prisma first
   if (hasDatabaseUrl) {
-    if (!dbSchemaEnsured) {
+    if (!dbSchemaEnsured && isRuntimeDdlAllowed()) {
       await ensureDbSchema().catch(() => {});
     }
 
@@ -516,26 +773,47 @@ async function executeResilientCustomOrderQuery(prop: string, args: any[]): Prom
         });
 
         const result = await rawModel[prop](...sanitizedArgs);
-        if (Array.isArray(result) && result.length > 0) {
+        if (prop === 'count') {
+          return Number(result || 0);
+        }
+        if (prop === 'updateMany' || prop === 'deleteMany' || prop === 'createMany') {
+          return { count: Number(result?.count ?? 0) };
+        }
+        if (prop === 'findMany') {
+          return Array.isArray(result) ? result.map(normalizeCustomOrder) : [];
+        }
+        if (prop === 'findUnique' || prop === 'findFirst') {
+          return result ? normalizeCustomOrder(result) : null;
+        }
+        if (Array.isArray(result)) {
           return result.map(normalizeCustomOrder);
         }
-        if (result && typeof result === 'object' && !Array.isArray(result) && prop !== 'findMany') {
+        if (result && typeof result === 'object' && !Array.isArray(result)) {
           const normalized = normalizeCustomOrder(result);
-          // Keep in-memory cache synchronized with PostgreSQL
-          try {
-            if (prop === 'update') {
-              await (memoryHandler as any).update({ where: args[0]?.where, data: sanitizedArgs[0]?.data || args[0]?.data });
-            } else if (prop === 'create' || prop === 'upsert') {
-              await (memoryHandler as any).upsert({ where: { id: normalized.id }, update: normalized, create: normalized });
-            } else if (prop === 'delete') {
-              await (memoryHandler as any).delete({ where: args[0]?.where });
-            }
-          } catch (_) {}
+          if (!strictProd) {
+            try {
+              if (prop === 'update') {
+                await (memoryHandler as any).update({ where: args[0]?.where, data: sanitizedArgs[0]?.data || args[0]?.data });
+              } else if (prop === 'create' || prop === 'upsert') {
+                await (memoryHandler as any).upsert({ where: { id: normalized.id }, update: normalized, create: normalized });
+              } else if (prop === 'delete') {
+                await (memoryHandler as any).delete({ where: args[0]?.where });
+              }
+            } catch (_) {}
+          }
           return normalized;
         }
+        return result;
       }
     } catch (prismaErr: any) {
-      console.warn('[Prisma Custom Order] Standard Prisma model call threw, executing raw SQL fallback:', prismaErr?.message || prismaErr);
+      lastPostgresError = prismaErr;
+      console.warn('[Prisma Custom Order] Standard Prisma model call threw:', sanitizeDbError(prismaErr?.message || prismaErr));
+      if (
+        prismaErr?.code === 'P2002' ||
+        (strictProd && prismaErr?.name === 'PrismaClientValidationError')
+      ) {
+        throw prismaErr;
+      }
     }
 
     // Raw SQL fallback directly targeting PostgreSQL
@@ -565,6 +843,7 @@ async function executeResilientCustomOrderQuery(prop: string, args: any[]): Prom
       }
     } else if (prop === 'findUnique' || prop === 'findFirst') {
       const whereId = args[0]?.where?.id;
+      const whereIdempotencyKey = args[0]?.where?.idempotencyKey;
       if (whereId) {
         const queries = [
           'SELECT * FROM "custom_orders" WHERE "id" = $1 LIMIT 1',
@@ -573,6 +852,19 @@ async function executeResilientCustomOrderQuery(prop: string, args: any[]): Prom
         for (const q of queries) {
           try {
             const rawRows: any = await rawPrisma.$queryRawUnsafe(q, whereId);
+            if (Array.isArray(rawRows) && rawRows.length > 0) {
+              return normalizeCustomOrder(rawRows[0]);
+            }
+          } catch (_) {}
+        }
+      } else if (whereIdempotencyKey) {
+        const queries = [
+          'SELECT * FROM "custom_orders" WHERE "idempotencyKey" = $1 LIMIT 1',
+          'SELECT * FROM "custom_orders" WHERE "idempotency_key" = $1 LIMIT 1'
+        ];
+        for (const q of queries) {
+          try {
+            const rawRows: any = await rawPrisma.$queryRawUnsafe(q, whereIdempotencyKey);
             if (Array.isArray(rawRows) && rawRows.length > 0) {
               return normalizeCustomOrder(rawRows[0]);
             }
@@ -821,10 +1113,22 @@ async function executeResilientCustomOrderQuery(prop: string, args: any[]): Prom
     }
   }
 
-  // Strategy 3: In-memory store fallback
+  if (strictProd) {
+    throw new Error(
+      `PostgreSQL customOrder.${prop} failed in production: ${sanitizeDbError(lastPostgresError?.message || lastDbError || 'Database unavailable')}`
+    );
+  }
+
+  // Strategy 3: In-memory store fallback (restricted strictly to development/test)
   const fn = (memoryHandler as any)[prop];
   if (typeof fn === 'function') {
     const memResult = await fn(...args);
+    if (prop === 'count') {
+      return Number(memResult || 0);
+    }
+    if (prop === 'updateMany' || prop === 'deleteMany' || prop === 'createMany') {
+      return { count: Number(memResult?.count ?? 0) };
+    }
     if (Array.isArray(memResult)) {
       return memResult.map(normalizeCustomOrder);
     }
@@ -886,9 +1190,15 @@ export function cleanPrismaCustomOrderReviewData(data: any): any {
 
 async function executeResilientCustomOrderReviewQuery(prop: string, args: any[]): Promise<any> {
   const memoryHandler = memoryStore.createModelHandler('customOrderReview');
+  const strictProd = isStrictProductionMode();
+  let lastPostgresError: any = null;
+
+  if (strictProd && !hasDatabaseUrl) {
+    throw new Error('PostgreSQL DATABASE_URL is required in production. In-memory fallback is disabled.');
+  }
 
   if (hasDatabaseUrl) {
-    if (!dbSchemaEnsured) {
+    if (!dbSchemaEnsured && isRuntimeDdlAllowed()) {
       await ensureDbSchema().catch(() => {});
     }
 
@@ -911,26 +1221,38 @@ async function executeResilientCustomOrderReviewQuery(prop: string, args: any[])
         });
 
         const result = await rawModel[prop](...sanitizedArgs);
-        if (Array.isArray(result) && result.length > 0) {
+        if (prop === 'count') {
+          return Number(result || 0);
+        }
+        if (prop === 'findMany') {
+          return Array.isArray(result) ? result.map(normalizeCustomOrderReview) : [];
+        }
+        if (prop === 'findUnique' || prop === 'findFirst') {
+          return result ? normalizeCustomOrderReview(result) : null;
+        }
+        if (Array.isArray(result)) {
           return result.map(normalizeCustomOrderReview);
         }
-        if (result && typeof result === 'object' && !Array.isArray(result) && prop !== 'findMany') {
+        if (result && typeof result === 'object' && !Array.isArray(result)) {
           const normalized = normalizeCustomOrderReview(result);
-          // Sync with in-memory store
-          try {
-            if (prop === 'create' || prop === 'upsert') {
-              await (memoryHandler as any).upsert({ where: { id: normalized.id }, update: normalized, create: normalized });
-            } else if (prop === 'update') {
-              await (memoryHandler as any).update({ where: args[0]?.where, data: normalized });
-            } else if (prop === 'delete') {
-              await (memoryHandler as any).delete({ where: args[0]?.where });
-            }
-          } catch (_) {}
+          if (!strictProd) {
+            try {
+              if (prop === 'create' || prop === 'upsert') {
+                await (memoryHandler as any).upsert({ where: { id: normalized.id }, update: normalized, create: normalized });
+              } else if (prop === 'update') {
+                await (memoryHandler as any).update({ where: args[0]?.where, data: normalized });
+              } else if (prop === 'delete') {
+                await (memoryHandler as any).delete({ where: args[0]?.where });
+              }
+            } catch (_) {}
+          }
           return normalized;
         }
+        return result;
       }
     } catch (prismaErr: any) {
-      console.warn('[Prisma Review] Standard call threw, falling back:', prismaErr?.message || prismaErr);
+      lastPostgresError = prismaErr;
+      console.warn('[Prisma Review] Standard call threw:', sanitizeDbError(prismaErr?.message || prismaErr));
     }
 
     if (prop === 'findMany') {
@@ -1117,6 +1439,12 @@ async function executeResilientCustomOrderReviewQuery(prop: string, args: any[])
     }
   }
 
+  if (strictProd) {
+    throw new Error(
+      `PostgreSQL customOrderReview.${prop} failed in production: ${sanitizeDbError(lastPostgresError?.message || lastDbError || 'Database unavailable')}`
+    );
+  }
+
   const fn = (memoryHandler as any)[prop];
   if (typeof fn === 'function') {
     const memResult = await fn(...args);
@@ -1143,6 +1471,8 @@ function createModelProxy(modelName: string | symbol) {
         return undefined;
       }
       return async (...args: any[]) => {
+        const strictProd = isStrictProductionMode();
+
         // High resilience routing for custom orders and reviews
         if (modelName === 'customOrder') {
           return executeResilientCustomOrderQuery(prop, args);
@@ -1152,6 +1482,9 @@ function createModelProxy(modelName: string | symbol) {
         }
 
         if (!hasDatabaseUrl) {
+          if (strictProd) {
+            throw new Error(`DATABASE_URL is not configured. Cannot execute ${modelName}.${prop} in production.`);
+          }
           const fn = (memoryHandler as any)[prop];
           if (typeof fn === 'function') {
             return fn(...args);
@@ -1161,10 +1494,11 @@ function createModelProxy(modelName: string | symbol) {
 
         const rawModel = (rawPrisma as any)[modelName];
         if (!rawModel || typeof rawModel[prop] !== 'function') {
-          // If the model does not exist on Prisma client, fallback to memory store
-          const fn = (memoryHandler as any)[prop];
-          if (typeof fn === 'function') {
-            return fn(...args);
+          if (!strictProd) {
+            const fn = (memoryHandler as any)[prop];
+            if (typeof fn === 'function') {
+              return fn(...args);
+            }
           }
           throw new Error(`Method '${prop}' does not exist on Prisma model '${modelName}'.`);
         }
@@ -1190,7 +1524,12 @@ function createModelProxy(modelName: string | symbol) {
               (errorMessage.toLowerCase().includes('relation') && errorMessage.toLowerCase().includes('does not exist'));
 
             if (isTableMissing) {
-              console.warn(`[${timestamp}] Table for model '${modelName}' is missing in database. Attempting auto-creation...`);
+              if (!isRuntimeDdlAllowed()) {
+                lastDbError = errorMessage;
+                console.error(`[${timestamp}] Missing database table/column in production for ${queryName}. Run Prisma migrations (npx prisma migrate deploy). Error: ${errorMessage}`);
+                throw err;
+              }
+              console.warn(`[${timestamp}] Table for model '${modelName}' is missing in database. Attempting dev/test auto-creation...`);
               try {
                 await ensureDbSchema();
                 const retryResult = await rawModel[prop](...args);
@@ -1198,11 +1537,14 @@ function createModelProxy(modelName: string | symbol) {
                 return retryResult;
               } catch (retryErr: any) {
                 lastDbError = sanitizeDbError(retryErr?.message || String(retryErr));
-                console.warn(`[${timestamp}] Auto-creation failed or query retry failed: ${lastDbError}. Falling back to memory store for ${queryName}.`);
-                const fn = (memoryHandler as any)[prop];
-                if (typeof fn === 'function') {
-                  return fn(...args);
+                if (!strictProd) {
+                  console.warn(`[${timestamp}] Auto-creation failed or query retry failed: ${lastDbError}. Falling back to memory store for ${queryName}.`);
+                  const fn = (memoryHandler as any)[prop];
+                  if (typeof fn === 'function') {
+                    return fn(...args);
+                  }
                 }
+                throw retryErr;
               }
             }
 
@@ -1221,10 +1563,12 @@ function createModelProxy(modelName: string | symbol) {
 
             if (isDbConnectionFailure) {
               lastDbError = errorMessage;
-              console.warn(`[${timestamp}] Database connection failure in ${queryName}: ${errorMessage}. Serving from high-resilience memory store.`);
-              const fn = (memoryHandler as any)[prop];
-              if (typeof fn === 'function') {
-                return fn(...args);
+              if (!strictProd) {
+                console.warn(`[${timestamp}] Database connection failure in ${queryName}: ${errorMessage}. Serving from dev/test memory store.`);
+                const fn = (memoryHandler as any)[prop];
+                if (typeof fn === 'function') {
+                  return fn(...args);
+                }
               }
             }
 
@@ -1253,12 +1597,14 @@ function createModelProxy(modelName: string | symbol) {
           }
         }
 
-        // Final fallback: If remote database query failed completely, serve from memory store
+        // Final fallback: strictly disabled in production; dev/test only
         lastDbError = sanitizeDbError(lastError?.message || 'Database query failed after retries');
-        const fallbackFn = (memoryHandler as any)[prop];
-        if (typeof fallbackFn === 'function') {
-          console.warn(`[${new Date().toISOString()}] Failover triggered for ${modelName}.${prop}. Serving from in-memory fallback store.`);
-          return fallbackFn(...args);
+        if (!strictProd) {
+          const fallbackFn = (memoryHandler as any)[prop];
+          if (typeof fallbackFn === 'function') {
+            console.warn(`[${new Date().toISOString()}] Failover triggered for ${modelName}.${prop}. Serving from in-memory fallback store.`);
+            return fallbackFn(...args);
+          }
         }
 
         throw lastError;
@@ -1278,6 +1624,9 @@ export const prisma = new Proxy(rawPrisma, {
     if (prop === '$transaction') {
       return async (cbOrArray: any, options?: { maxWait?: number; timeout?: number; isolationLevel?: any }) => {
         if (!hasDatabaseUrl) {
+          if (isStrictProductionMode()) {
+            throw new Error('DATABASE_URL is not configured. Transactions require PostgreSQL in production.');
+          }
           const snapshot = memoryStore.snapshot();
           if (typeof cbOrArray === 'function') {
             try {
@@ -1311,6 +1660,9 @@ export const prisma = new Proxy(rawPrisma, {
     if (prop in target && typeof (target as any)[prop] === 'function') {
       return (...args: any[]) => {
         if (!hasDatabaseUrl) {
+          if (isStrictProductionMode()) {
+            throw new Error(`DATABASE_URL is not configured. Cannot run ${String(prop)} in production.`);
+          }
           return null;
         }
         return (target as any)[prop](...args);

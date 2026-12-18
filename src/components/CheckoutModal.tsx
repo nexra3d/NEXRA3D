@@ -79,12 +79,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [newState, setNewState] = useState('');
   const [newPostalCode, setNewPostalCode] = useState('');
 
-  // Live Delhivery Shipping State
+  // Delivery Method & Live Delhivery Shipping State
+  const [deliveryMethod, setDeliveryMethod] = useState<'HOME_DELIVERY' | 'STORE_PICKUP'>('HOME_DELIVERY');
   const [shippingEstimate, setShippingEstimate] = useState<any | null>(null);
   const [shippingLoading, setShippingLoading] = useState<boolean>(false);
   const [shippingError, setShippingError] = useState<string | null>(null);
   const [selectedShippingOptionId, setSelectedShippingOptionId] = useState<string>('delhivery-surface');
   const [deliveryDetailsExpanded, setDeliveryDetailsExpanded] = useState<boolean>(false);
+  const [gstPreview, setGstPreview] = useState<any | null>(null);
 
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASHFREE');
   const [isProcessingOrder, setIsProcessingOrder] = useState(false);
@@ -193,12 +195,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   // Active Pincode & Cart Weight
   const selectedAddress = addressList.find((a) => a.id === selectedAddressId);
-  const activePincode = (selectedAddress?.postalCode || newPostalCode || '').replace(/\D/g, '').trim();
+  const activePincode = deliveryMethod === 'STORE_PICKUP' ? '500090' : (selectedAddress?.postalCode || newPostalCode || '').replace(/\D/g, '').trim();
+  const activeDestinationState = deliveryMethod === 'STORE_PICKUP' ? 'Telangana' : (selectedAddress?.state || newState || 'Telangana');
   const cartWeightGrams = safeCartItems.reduce((acc, item) => acc + (item.quantity * 250), 500);
 
-  // Auto-Fetch Delhivery Shipping Estimate whenever pincode, address, or cart items change
+  // Auto-Fetch Delhivery Shipping Estimate whenever pincode, address, or cart items change (Home Delivery only)
   useEffect(() => {
-    if (!isOpen) {
+    if (!isOpen || deliveryMethod === 'STORE_PICKUP') {
       setDeliveryDetailsExpanded(false);
       setShippingEstimate(null);
       setShippingError(null);
@@ -293,16 +296,61 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [activePincode, cartWeightGrams, isOpen]);
+  }, [activePincode, cartWeightGrams, isOpen, deliveryMethod]);
+
+  const rawAvailableShippingOptions = shippingEstimate?.options || [];
+  const rawSelectedShippingOption = rawAvailableShippingOptions.find((o: any) => o.id === selectedShippingOptionId) || rawAvailableShippingOptions[0];
+  const rawShippingFee = deliveryMethod === 'STORE_PICKUP'
+    ? 0
+    : ((shippingEstimate && shippingEstimate.serviceable && !shippingError && rawSelectedShippingOption) ? rawSelectedShippingOption.charge : 0);
+
+  // Sync authoritative backend GST breakdown (CGST/SGST/IGST + Inclusive/Exclusive + Delivery GST)
+  useEffect(() => {
+    if (!isOpen || safeCartItems.length === 0) return;
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await apiFetch('/api/checkout/gst-preview', {
+          method: 'POST',
+          body: JSON.stringify({
+            deliveryMethod,
+            deliveryCharges: rawShippingFee,
+            destinationState: activeDestinationState,
+            discountAmount,
+            couponCode: appliedCoupon?.code || undefined,
+            items: safeCartItems.map((item) => ({
+              productId: item.productId || item.product?.id,
+              name: item.product?.name || item.product?.title || 'Product',
+              quantity: item.quantity,
+              unitPrice: Number(item.product?.salePrice || item.product?.price || 0),
+              taxPercentage: Number(item.taxPercentage ?? item.product?.taxPercentage ?? 0)
+            }))
+          })
+        });
+        if (res.ok && active) {
+          const data = await res.json();
+          if (active && data && typeof data.finalPayableAmount === 'number') {
+            setGstPreview(data);
+          }
+        }
+      } catch {
+        // Fallback smoothly to summary numbers if offline
+      }
+    }, 180);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [isOpen, deliveryMethod, rawShippingFee, activeDestinationState, discountAmount, appliedCoupon?.code, safeCartItems.length]);
 
   if (!isOpen) return null;
 
-  // Totals
-  const subtotal = cartSummary?.subtotal ?? safeCartItems.reduce(
+  // Totals (backed by centralized backend GST breakdown when loaded)
+  const fallbackSubtotal = cartSummary?.subtotal ?? safeCartItems.reduce(
     (acc, item) => acc + (item.product ? ((item.product.salePrice || item.product.price) * item.quantity) : 0),
     0
   );
-  const tax = cartSummary?.tax ?? Math.round(
+  const fallbackTax = cartSummary?.tax ?? Math.round(
     safeCartItems.reduce((total, item) => {
       return (
         total +
@@ -311,10 +359,23 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }, 0)
   );
 
-  const availableShippingOptions = shippingEstimate?.options || [];
-  const selectedShippingOption = availableShippingOptions.find((o: any) => o.id === selectedShippingOptionId) || availableShippingOptions[0];
-  const shippingFee = (shippingEstimate && shippingEstimate.serviceable && !shippingError && selectedShippingOption) ? selectedShippingOption.charge : 0;
-  const grandTotal = Math.max(0, subtotal + tax + shippingFee - discountAmount);
+  const availableShippingOptions = rawAvailableShippingOptions;
+  const selectedShippingOption = rawSelectedShippingOption;
+  const shippingFee = gstPreview ? Number(gstPreview.deliveryCharges) : rawShippingFee;
+  const subtotal = gstPreview ? Number(gstPreview.productSubtotal) : fallbackSubtotal;
+  const taxableAmount = gstPreview ? Number(gstPreview.taxableAmount) : Math.max(0, subtotal + shippingFee - discountAmount);
+  const cgstAmount = gstPreview ? Number(gstPreview.cgstAmount || 0) : 0;
+  const sgstAmount = gstPreview ? Number(gstPreview.sgstAmount || 0) : 0;
+  const igstAmount = gstPreview ? Number(gstPreview.igstAmount || 0) : 0;
+  const deliveryGstAmount = gstPreview ? Number(gstPreview.deliveryGstAmount || 0) : 0;
+  const tax = gstPreview ? Number(gstPreview.totalGstAmount) : fallbackTax;
+  const gstMode = gstPreview?.gstMode || 'EXCLUSIVE';
+  const supplierState = gstPreview?.supplierState || 'Telangana';
+  const placeOfSupplyState = gstPreview?.placeOfSupplyState || activeDestinationState;
+  const effectiveDiscount = gstPreview ? Number(gstPreview.discountAmount) : discountAmount;
+  const grandTotal = gstPreview
+    ? Number(gstPreview.finalPayableAmount)
+    : Math.max(0, subtotal + tax + shippingFee - discountAmount);
 
   const handleSaveAddress = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -349,8 +410,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       return;
     }
 
-    const chosenAddress = addressList.find((a) => a.id === selectedAddressId) || addressList[0];
-    if (!chosenAddress && addressList.length > 0) {
+    const chosenAddress = deliveryMethod === 'STORE_PICKUP'
+      ? null
+      : (addressList.find((a) => a.id === selectedAddressId) || addressList[0]);
+    if (deliveryMethod !== 'STORE_PICKUP' && !chosenAddress && addressList.length > 0) {
       setCheckoutError('Please select or add a shipping address.');
       return;
     }
@@ -362,24 +425,39 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       const checkoutPromise = apiFetch('/api/checkout', {
         method: 'POST',
         body: JSON.stringify({
+          deliveryMethod,
           addressId: chosenAddress?.id,
-          shippingAddress: chosenAddress || {
-            fullName: newFullName || currentUser?.name || 'Customer',
-            phone: newPhone || currentUser?.phone || '+91 98765 43210',
-            streetAddress: newStreet || 'Standard Address',
-            city: newCity || 'City',
-            state: newState || 'State',
-            postalCode: newPostalCode || '560001',
-            country: 'India'
-          },
+          shippingAddress: deliveryMethod === 'STORE_PICKUP'
+            ? {
+                fullName: currentUser?.name || newFullName || 'Store Pickup Customer',
+                phone: currentUser?.phone || newPhone || '',
+                email: currentUser?.email || '',
+                streetAddress: 'Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar',
+                city: 'Hyderabad',
+                state: 'Telangana',
+                postalCode: '500090',
+                country: 'India',
+                deliveryMethod: 'PICKUP',
+                fulfillmentType: 'STORE_PICKUP',
+                isStorePickup: true
+              }
+            : (chosenAddress || {
+                fullName: newFullName || currentUser?.name || 'Customer',
+                phone: newPhone || currentUser?.phone || '+91 98765 43210',
+                streetAddress: newStreet || 'Standard Address',
+                city: newCity || 'City',
+                state: newState || 'Telangana',
+                postalCode: newPostalCode || '500090',
+                country: 'India'
+              }),
           paymentMethod,
           couponCode: appliedCoupon?.code,
-          shippingFee,
-          selectedShippingOptionId,
-          shippingProvider: selectedShippingOption?.provider || 'Delhivery',
-          courierName: selectedShippingOption?.name || 'Delhivery Surface',
-          destinationPincode: chosenAddress?.postalCode || newPostalCode || activePincode || '560001',
-          estimatedDeliveryDate: shippingEstimate?.estimatedDeliveryDate,
+          shippingFee: deliveryMethod === 'STORE_PICKUP' ? 0 : shippingFee,
+          selectedShippingOptionId: deliveryMethod === 'STORE_PICKUP' ? 'pickup-store' : selectedShippingOptionId,
+          shippingProvider: deliveryMethod === 'STORE_PICKUP' ? 'NEXRA Store' : (selectedShippingOption?.provider || 'Delhivery'),
+          courierName: deliveryMethod === 'STORE_PICKUP' ? 'Store Pickup - Pragati Nagar, Hyderabad' : (selectedShippingOption?.name || 'Delhivery Surface'),
+          destinationPincode: deliveryMethod === 'STORE_PICKUP' ? '500090' : (chosenAddress?.postalCode || newPostalCode || activePincode || '500090'),
+          estimatedDeliveryDate: deliveryMethod === 'STORE_PICKUP' ? 'Ready for pickup once printed' : shippingEstimate?.estimatedDeliveryDate,
           createPaymentSession: paymentMethod !== 'COD',
           returnUrl: `${window.location.origin}/?cashfree_order_id={order_id}`,
           items: safeCartItems.map((ci) => ({
@@ -666,11 +744,78 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </div>
           )}
 
-          {/* STEP 1: ADDRESS SELECTION & DELIVERY DETAILS */}
+          {/* STEP 1: DELIVERY METHOD, ADDRESS & DELIVERY DETAILS */}
           {step === 'address' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start w-full">
               {/* LEFT COLUMN: 60-65% (col-span-7) */}
               <div className="lg:col-span-7 space-y-6 min-w-0">
+                {/* Delivery Method Selector */}
+                <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-2xs space-y-3">
+                  <h2 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                    <Truck className="w-4 h-4 text-indigo-600" />
+                    <span>Choose Delivery Method</span>
+                  </h2>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryMethod('HOME_DELIVERY')}
+                      className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
+                        deliveryMethod === 'HOME_DELIVERY'
+                          ? 'border-indigo-600 bg-indigo-50/50 ring-2 ring-indigo-500/20'
+                          : 'border-slate-200 bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-black text-xs text-slate-900 flex items-center gap-1.5">
+                          <Truck className="w-4 h-4 text-indigo-600" />
+                          Home Delivery
+                        </span>
+                        <span className="text-[10px] font-bold text-indigo-700 bg-indigo-100 px-2 py-0.5 rounded">Delhivery / Courier</span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-1">Delivered to your door with live shipping & GST calculated by destination state.</p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryMethod('STORE_PICKUP')}
+                      className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
+                        deliveryMethod === 'STORE_PICKUP'
+                          ? 'border-emerald-600 bg-emerald-50/50 ring-2 ring-emerald-500/20'
+                          : 'border-slate-200 bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-black text-xs text-slate-900 flex items-center gap-1.5">
+                          <Building2 className="w-4 h-4 text-emerald-600" />
+                          Store Pickup
+                        </span>
+                        <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">₹0 Shipping</span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-1">Collect from Pragati Nagar Studio, Hyderabad - 500090 (Zero delivery charge).</p>
+                    </button>
+                  </div>
+                </div>
+
+                {deliveryMethod === 'STORE_PICKUP' ? (
+                  <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-6 space-y-3 shadow-2xs">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <h3 className="text-sm font-black text-emerald-950 flex items-center gap-2">
+                        <Building2 className="w-5 h-5 text-emerald-600" />
+                        <span>NEXRA 3D Studio — Store Pickup Address</span>
+                      </h3>
+                      <span className="text-[10px] font-extrabold bg-emerald-600 text-white px-2.5 py-1 rounded-full">
+                        Shipping ₹0 • Intra-State (Telangana)
+                      </span>
+                    </div>
+                    <p className="text-xs text-emerald-900 font-semibold leading-relaxed">
+                      Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar, Hyderabad - 500090, Telangana
+                    </p>
+                    <p className="text-[11px] text-emerald-700">
+                      Delivery address & courier charges are skipped. GST (CGST + SGST) applies on the store counter supply in Telangana.
+                    </p>
+                  </div>
+                ) : (
+                  <>
                 <div className="flex items-center justify-between bg-white p-5 rounded-2xl border border-slate-200/80 shadow-2xs">
                   <h2 className="text-base sm:text-lg font-black text-slate-900 flex items-center gap-2.5">
                     <MapPin className="w-5 h-5 text-indigo-600 shrink-0" />
@@ -814,11 +959,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     </button>
                   </form>
                 )}
+                  </>
+                )}
               </div>
 
               {/* RIGHT COLUMN: 35-40% (col-span-5) */}
               <div className="lg:col-span-5 space-y-6 min-w-0">
-                {/* Delivery Details Card */}
+                {/* Delivery Details Card (Home Delivery only; compact badge for Store Pickup) */}
+                {deliveryMethod === 'HOME_DELIVERY' && (
                 <div className="bg-white p-6 rounded-2xl border border-slate-200 space-y-4 shadow-sm">
                   <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                     <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
@@ -933,6 +1081,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     </div>
                   )}
                 </div>
+                )}
 
                 {/* Promo Code / Coupon Box */}
                 <div className="bg-white p-6 rounded-2xl border border-slate-200 space-y-3 text-xs shadow-sm">
@@ -1021,55 +1170,93 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   )}
                 </div>
 
-                {/* Order Summary Breakdown Box */}
-                <div className="bg-white p-6 rounded-2xl border border-slate-200 space-y-3 text-xs shadow-sm">
-                  <h4 className="font-extrabold text-slate-900 text-xs uppercase tracking-wider pb-2 border-b border-slate-100">
-                    Order Summary
-                  </h4>
+                {/* Order Summary Breakdown Box (Authoritative GST Breakdown) */}
+                <div className="bg-white p-6 rounded-2xl border border-slate-200 space-y-2.5 text-xs shadow-sm">
+                  <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                    <h4 className="font-extrabold text-slate-900 text-xs uppercase tracking-wider">
+                      Order & GST Summary
+                    </h4>
+                    <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded">
+                      {gstMode === 'INCLUSIVE' ? 'GST Inclusive' : 'GST Exclusive'}
+                    </span>
+                  </div>
                   <div className="flex justify-between text-slate-600">
-                    <span>Subtotal</span>
+                    <span>Product Subtotal</span>
                     <span className="font-bold text-slate-800">₹{subtotal.toLocaleString('en-IN')}</span>
                   </div>
-                  {discountAmount > 0 && (
+                  {effectiveDiscount > 0 && (
                     <div className="flex justify-between text-emerald-600 font-bold">
                       <span>Discount {appliedCoupon ? `(${appliedCoupon.code})` : ''}</span>
-                      <span>-₹{discountAmount.toLocaleString('en-IN')}</span>
+                      <span>-₹{effectiveDiscount.toLocaleString('en-IN')}</span>
                     </div>
                   )}
-                  <div className="flex justify-between text-slate-600">
-                    <span>Estimated GST Tax</span>
-                    <span className="font-bold text-slate-800">₹{tax.toLocaleString('en-IN')}</span>
-                  </div>
                   <div className="flex justify-between text-slate-600 items-center">
                     <span className="flex items-center gap-1.5">
-                      <span>Shipping Charge</span>
-                      {selectedShippingOption && (
-                        <span className="text-[10px] text-indigo-600 font-bold bg-indigo-50 px-2 py-0.5 rounded truncate max-w-[130px]">
-                          {selectedShippingOption.name}
-                        </span>
-                      )}
+                      <span>Delivery Charges</span>
+                      <span className="text-[10px] text-indigo-600 font-bold bg-indigo-50 px-2 py-0.5 rounded truncate max-w-[140px]">
+                        {deliveryMethod === 'STORE_PICKUP' ? 'Store Pickup' : (selectedShippingOption?.name || 'Delhivery')}
+                      </span>
                     </span>
                     <span className="font-black text-slate-900">
-                      {shippingLoading ? (
+                      {deliveryMethod === 'STORE_PICKUP' ? (
+                        <span className="text-emerald-600 font-black">₹0</span>
+                      ) : shippingLoading ? (
                         <span className="text-slate-400 italic font-medium">Calculating...</span>
                       ) : shippingError ? (
                         <span className="text-rose-600 font-bold">Unserviceable</span>
                       ) : shippingFee === 0 ? (
-                        <span className="text-emerald-600 uppercase font-black">FREE</span>
+                        <span className="text-emerald-600 uppercase font-black">₹0</span>
                       ) : (
-                        `₹${shippingFee}`
+                        `₹${shippingFee.toLocaleString('en-IN')}`
                       )}
                     </span>
                   </div>
+                  <div className="flex justify-between text-slate-600 border-t border-slate-100 pt-2">
+                    <span>Taxable Amount</span>
+                    <span className="font-bold text-slate-800">₹{taxableAmount.toLocaleString('en-IN')}</span>
+                  </div>
+                  <div className="flex justify-between text-[11px] text-slate-500">
+                    <span>Place of Supply</span>
+                    <span className="font-semibold text-slate-700">
+                      {placeOfSupplyState} ({igstAmount > 0 ? 'Inter-State IGST' : `Intra-State • ${supplierState}`})
+                    </span>
+                  </div>
+                  {igstAmount > 0 ? (
+                    <div className="flex justify-between text-slate-600">
+                      <span>IGST</span>
+                      <span className="font-bold text-slate-800">₹{igstAmount.toLocaleString('en-IN')}</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex justify-between text-slate-600">
+                        <span>CGST</span>
+                        <span className="font-bold text-slate-800">₹{cgstAmount.toLocaleString('en-IN')}</span>
+                      </div>
+                      <div className="flex justify-between text-slate-600">
+                        <span>SGST</span>
+                        <span className="font-bold text-slate-800">₹{sgstAmount.toLocaleString('en-IN')}</span>
+                      </div>
+                    </>
+                  )}
+                  {deliveryGstAmount > 0 && (
+                    <div className="flex justify-between text-[11px] text-slate-500">
+                      <span>GST on Delivery (incl. above)</span>
+                      <span className="font-semibold">₹{deliveryGstAmount.toLocaleString('en-IN')}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-slate-700 font-bold">
+                    <span>Total GST</span>
+                    <span>₹{tax.toLocaleString('en-IN')}</span>
+                  </div>
                   <div className="pt-3 border-t border-slate-200 flex justify-between items-center text-sm font-black text-slate-900">
-                    <span>Grand Total</span>
+                    <span>Final Payable Amount</span>
                     <span className="text-indigo-600 text-lg">₹{grandTotal.toLocaleString('en-IN')}</span>
                   </div>
                 </div>
 
                 {/* Continue to Payment Button */}
                 <button
-                  disabled={!selectedAddressId && !showAddAddressForm || shippingLoading || Boolean(shippingError) || (activePincode.length === 6 && !shippingEstimate?.serviceable)}
+                  disabled={deliveryMethod === 'HOME_DELIVERY' && ((!selectedAddressId && !showAddAddressForm) || shippingLoading || Boolean(shippingError) || (activePincode.length === 6 && !shippingEstimate?.serviceable))}
                   onClick={() => setStep('payment')}
                   className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-black text-base py-4 rounded-2xl flex items-center justify-center space-x-2 transition-all shadow-md cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >

@@ -71,6 +71,18 @@ interface CartResponse {
   tax?: number;
   shippingFee?: number;
   totalAmount: number;
+  gstBreakdown?: {
+    productSubtotal?: number;
+    discountAmount?: number;
+    deliveryCharges?: number;
+    taxableAmount?: number;
+    gstMode?: string;
+    cgstAmount?: number;
+    sgstAmount?: number;
+    igstAmount?: number;
+    totalGstAmount?: number;
+    finalPayableAmount?: number;
+  };
 }
 
 interface CartPageProps {
@@ -144,8 +156,9 @@ export const CartPage: React.FC<CartPageProps> = ({
       : (isAvailable && availableStock >= (item.quantity || 1));
     return !isStockSufficient;
   });
-  const subtotal = cartData?.subtotal || 0;
-  const tax = cartData?.tax ?? Math.round(
+  const gb = cartData?.gstBreakdown;
+  const subtotal = gb?.productSubtotal ?? (cartData?.subtotal || 0);
+  const tax = gb?.totalGstAmount ?? cartData?.tax ?? Math.round(
     items.reduce((total, item) => {
       const prod = item.product || (item as any);
       const unitPrice = Number(item.unitPrice ?? item.price ?? prod.price ?? prod.salePrice ?? 0);
@@ -153,9 +166,13 @@ export const CartPage: React.FC<CartPageProps> = ({
       return total + ((unitPrice * item.quantity * taxRate) / 100);
     }, 0)
   );
+  const taxableAmount = gb?.taxableAmount ?? subtotal;
+  const cgstAmount = gb?.cgstAmount ?? Math.round((tax / 2) * 100) / 100;
+  const sgstAmount = gb?.sgstAmount ?? Math.round((tax - cgstAmount) * 100) / 100;
+  const igstAmount = gb?.igstAmount ?? 0;
   const baseShippingFee = cartData?.shippingFee ?? (subtotal > 999 || items.length === 0 ? 0 : 99);
   const shippingFee = shippingMethod === 'pickup' ? 0 : baseShippingFee;
-  const grandTotal = subtotal + tax + shippingFee;
+  const grandTotal = gb?.finalPayableAmount !== undefined ? (gb.finalPayableAmount + shippingFee) : (subtotal + tax + shippingFee);
 
   const handleQtyChange = async (itemId: string, newQty: number) => {
     if (newQty <= 0) {
@@ -472,14 +489,37 @@ export const CartPage: React.FC<CartPageProps> = ({
               Order Summary
             </h2>
 
-            <div className="space-y-3 text-xs text-slate-600">
+            <div className="space-y-2.5 text-xs text-slate-600">
               <div className="flex justify-between">
-                <span>Subtotal ({cartData?.totalItems || 0} items)</span>
+                <span>Product Subtotal ({cartData?.totalItems || 0} items)</span>
                 <span className="font-bold text-slate-900">₹{Number(subtotal || 0).toLocaleString('en-IN')}</span>
               </div>
 
               <div className="flex justify-between">
-                <span>Estimated GST Tax</span>
+                <span>Taxable Amount</span>
+                <span className="font-bold text-slate-900">₹{Number(taxableAmount || 0).toLocaleString('en-IN')}</span>
+              </div>
+
+              {igstAmount > 0 ? (
+                <div className="flex justify-between">
+                  <span>Estimated IGST</span>
+                  <span className="font-bold text-slate-900">₹{Number(igstAmount).toLocaleString('en-IN')}</span>
+                </div>
+              ) : tax > 0 ? (
+                <>
+                  <div className="flex justify-between">
+                    <span>Estimated CGST</span>
+                    <span className="font-bold text-slate-900">₹{Number(cgstAmount).toLocaleString('en-IN')}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Estimated SGST</span>
+                    <span className="font-bold text-slate-900">₹{Number(sgstAmount).toLocaleString('en-IN')}</span>
+                  </div>
+                </>
+              ) : null}
+
+              <div className="flex justify-between font-semibold text-slate-800">
+                <span>Total GST</span>
                 <span className="font-bold text-slate-900">₹{Number(tax || 0).toLocaleString('en-IN')}</span>
               </div>
 
@@ -487,7 +527,7 @@ export const CartPage: React.FC<CartPageProps> = ({
               <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-2.5 text-[11px] text-slate-600 flex items-center justify-between">
                 <span className="flex items-center gap-1.5 font-medium text-slate-700">
                   <Truck className="w-3.5 h-3.5 text-cyan-600 shrink-0" />
-                  Shipping Options
+                  Delivery Charges
                 </span>
                 <span className="text-[10px] text-cyan-700 font-bold bg-cyan-100/60 px-2 py-0.5 rounded-md">
                   Calculated at Checkout
@@ -497,7 +537,7 @@ export const CartPage: React.FC<CartPageProps> = ({
               <div className="pt-2 flex justify-between items-baseline border-t border-slate-100">
                 <span className="text-sm font-black text-slate-900">Estimated Total</span>
                 <span className="text-xl font-black text-cyan-700">
-                  ₹{Number((subtotal + tax) || 0).toLocaleString('en-IN')}
+                  ₹{Number(gb?.finalPayableAmount ?? (subtotal + tax)).toLocaleString('en-IN')}
                 </span>
               </div>
             </div>

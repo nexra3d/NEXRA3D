@@ -19,11 +19,23 @@ export interface ServiceabilityResult {
   diagnostic?: any;
 }
 
+export type DelhiveryRatesGstMode = 'INCLUSIVE' | 'EXCLUSIVE';
+
+export function getDelhiveryRatesGstMode(): DelhiveryRatesGstMode {
+  const raw = String(process.env.DELHIVERY_RATES_GST_MODE || '').trim().toUpperCase();
+  if (raw === 'EXCLUSIVE') return 'EXCLUSIVE';
+  return 'INCLUSIVE';
+}
+
 export interface ShippingOption {
   id: string;
   name: string;
   provider: string;
   charge: number;
+  baseFreightCharge?: number;
+  carrierGstAmount?: number;
+  chargesIncludeGst?: boolean;
+  deliveryChargesPricingMode?: DelhiveryRatesGstMode;
   estimatedDays: number;
   etaText: string;
   description: string;
@@ -38,6 +50,8 @@ export interface ShippingEstimateResult {
   shippingCharge: number;
   isFreeShipping: boolean;
   baseCharge: number;
+  chargesIncludeGst?: boolean;
+  deliveryChargesPricingMode?: DelhiveryRatesGstMode;
   estimatedDays: number;
   estimatedDeliveryDate: string;
   carrier: string;
@@ -207,7 +221,33 @@ function normalizePositiveNumber(value: unknown): number | null {
   return null;
 }
 
-function extractRateFromValue(input: any): { charge?: number; edd?: string } {
+interface ParsedDelhiveryRate {
+  charge?: number;
+  baseFreightCharge?: number;
+  carrierGstAmount?: number;
+  chargesIncludeGst?: boolean;
+  deliveryChargesPricingMode?: DelhiveryRatesGstMode;
+  edd?: string;
+}
+
+function extractTaxDataSum(taxData: any): number {
+  if (!taxData || typeof taxData !== 'object') return 0;
+  let sum = 0;
+  for (const [k, v] of Object.entries(taxData)) {
+    const upper = k.toUpperCase();
+    if (
+      upper.includes('GST') ||
+      upper.includes('TAX') ||
+      upper.includes('CESS')
+    ) {
+      const n = normalizePositiveNumber(v);
+      if (n !== null) sum += n;
+    }
+  }
+  return Math.round(sum * 100) / 100;
+}
+
+function extractRateFromValue(input: any): ParsedDelhiveryRate {
   if (Array.isArray(input)) {
     for (const item of input) {
       const result = extractRateFromValue(item);
@@ -220,19 +260,91 @@ function extractRateFromValue(input: any): { charge?: number; edd?: string } {
     return {};
   }
 
-  const chargeKeys = ['total_amount', 'total_charge', 'freight_charge', 'gross_amount', 'shipping_charge', 'charge', 'amount', 'totalAmount', 'totalCharge', 'shippingCharge', 'delivery_charge'];
-  for (const key of chargeKeys) {
-    const candidate = normalizePositiveNumber((input as Record<string, unknown>)[key]);
-    if (candidate !== null) {
+  const obj = input as Record<string, any>;
+  const configuredMode = getDelhiveryRatesGstMode();
+  const totalAmount =
+    normalizePositiveNumber(obj.total_amount) ??
+    normalizePositiveNumber(obj.total_charge) ??
+    normalizePositiveNumber(obj.totalAmount) ??
+    normalizePositiveNumber(obj.totalCharge);
+  const grossAmount =
+    normalizePositiveNumber(obj.gross_amount) ??
+    normalizePositiveNumber(obj.freight_charge);
+  const fallbackCharge =
+    normalizePositiveNumber(obj.shipping_charge) ??
+    normalizePositiveNumber(obj.charge) ??
+    normalizePositiveNumber(obj.amount) ??
+    normalizePositiveNumber(obj.shippingCharge) ??
+    normalizePositiveNumber(obj.delivery_charge);
+  const taxDataSum = extractTaxDataSum(obj.tax_data);
+  const edd = typeof obj.delivery_date === 'string' ? String(obj.delivery_date) : undefined;
+
+  if (totalAmount !== null || grossAmount !== null || fallbackCharge !== null) {
+    const carrierGstAmount =
+      taxDataSum > 0
+        ? taxDataSum
+        : totalAmount !== null && grossAmount !== null && totalAmount > grossAmount
+        ? Math.round((totalAmount - grossAmount) * 100) / 100
+        : 0;
+
+    // 1. If the Delhivery response itself includes explicit tax_data or total_amount > gross_amount,
+    //    total_amount is strictly GST-inclusive regardless of env override — never double-tax it.
+    if (carrierGstAmount > 0 && (totalAmount !== null || grossAmount !== null)) {
+      const inclusiveTotal =
+        totalAmount ?? Math.round(((grossAmount as number) + carrierGstAmount) * 100) / 100;
       return {
-        charge: candidate,
-        edd: typeof (input as Record<string, unknown>).delivery_date === 'string' ? String((input as Record<string, unknown>).delivery_date) : undefined
+        charge: inclusiveTotal,
+        baseFreightCharge: grossAmount ?? Math.round((inclusiveTotal - carrierGstAmount) * 100) / 100,
+        carrierGstAmount,
+        chargesIncludeGst: true,
+        deliveryChargesPricingMode: 'INCLUSIVE',
+        edd
       };
     }
+
+    // 2. When tax_data is absent/zero, respect explicit DELHIVERY_RATES_GST_MODE='EXCLUSIVE'
+    if (configuredMode === 'EXCLUSIVE') {
+      const chosenPreTax = grossAmount ?? totalAmount ?? fallbackCharge!;
+      return {
+        charge: chosenPreTax,
+        baseFreightCharge: chosenPreTax,
+        carrierGstAmount: 0,
+        chargesIncludeGst: false,
+        deliveryChargesPricingMode: 'EXCLUSIVE',
+        edd
+      };
+    }
+
+    // 3. Explicit empty tax_data with gross_amount === total_amount means carrier did not apply GST yet
+    if (grossAmount !== null && totalAmount !== null && grossAmount === totalAmount && taxDataSum === 0 && obj.tax_data) {
+      return {
+        charge: totalAmount,
+        baseFreightCharge: grossAmount,
+        carrierGstAmount: 0,
+        chargesIncludeGst: false,
+        deliveryChargesPricingMode: 'EXCLUSIVE',
+        edd
+      };
+    }
+
+    const inclusiveTotal =
+      totalAmount ??
+      (grossAmount !== null && carrierGstAmount > 0
+        ? Math.round((grossAmount + carrierGstAmount) * 100) / 100
+        : grossAmount ?? fallbackCharge!);
+
+    return {
+      charge: inclusiveTotal,
+      baseFreightCharge: grossAmount ?? inclusiveTotal,
+      carrierGstAmount,
+      chargesIncludeGst: true,
+      deliveryChargesPricingMode: 'INCLUSIVE',
+      edd
+    };
   }
 
-  for (const [key, value] of Object.entries(input)) {
-    if (key.toLowerCase().includes('date') || key.toLowerCase().includes('time')) {
+  for (const [key, value] of Object.entries(obj)) {
+    if (key.toLowerCase().includes('date') || key.toLowerCase().includes('time') || key === 'tax_data') {
       continue;
     }
 
@@ -247,7 +359,7 @@ function extractRateFromValue(input: any): { charge?: number; edd?: string } {
   return {};
 }
 
-function parseDelhiveryResponse(data: any): { charge?: number; edd?: string } {
+function parseDelhiveryResponse(data: any): ParsedDelhiveryRate {
   if (data == null) return {};
 
   if (Array.isArray(data)) {
@@ -269,6 +381,94 @@ function parseDelhiveryResponse(data: any): { charge?: number; edd?: string } {
   }
 
   return {};
+}
+
+export function getDelhiveryOriginPincode(): string {
+  const raw =
+    process.env.DELHIVERY_ORIGIN_PINCODE ||
+    process.env.DELHIVERY_PICKUP_PIN ||
+    DEFAULT_ORIGIN_PINCODE ||
+    '500090';
+  const clean = String(raw).trim().replace(/\D/g, '');
+  return clean.length === 6 ? clean : '500090';
+}
+
+export function getDelhiveryVolumetricDivisor(mode: 'S' | 'E' = 'S'): {
+  divisor: number;
+  source: 'ENV_MODE_CONFIG' | 'ENV_ACCOUNT_CONFIG' | 'DELHIVERY_B2C_STANDARD';
+} {
+  const modeSpecificRaw =
+    mode === 'E'
+      ? process.env.DELHIVERY_EXPRESS_VOLUMETRIC_DIVISOR
+      : process.env.DELHIVERY_SURFACE_VOLUMETRIC_DIVISOR;
+  const modeSpecificNum = Number(modeSpecificRaw);
+  if (Number.isFinite(modeSpecificNum) && modeSpecificNum > 0) {
+    return { divisor: modeSpecificNum, source: 'ENV_MODE_CONFIG' };
+  }
+
+  const accountRaw = Number(process.env.DELHIVERY_VOLUMETRIC_DIVISOR);
+  if (Number.isFinite(accountRaw) && accountRaw > 0) {
+    return { divisor: accountRaw, source: 'ENV_ACCOUNT_CONFIG' };
+  }
+
+  // Delhivery One B2C Surface & Express published volumetric weight divisor (L * W * H / 5000)
+  return { divisor: 5000, source: 'DELHIVERY_B2C_STANDARD' };
+}
+
+export interface PackageWeightCalculation {
+  lengthCm: number;
+  widthCm: number;
+  heightCm: number;
+  actualWeightKg: number;
+  volumetricWeightKg: number;
+  chargeableWeightKg: number;
+  chargeableWeightGrams: number;
+  volumetricDivisor: number;
+  volumetricDivisorSource: string;
+}
+
+export function calculatePackageWeights(input: {
+  lengthCm: number;
+  widthCm: number;
+  heightCm: number;
+  actualWeightKg: number;
+  mode?: 'S' | 'E';
+}): PackageWeightCalculation {
+  const lengthCm = Number(input.lengthCm);
+  const widthCm = Number(input.widthCm);
+  const heightCm = Number(input.heightCm);
+  const actualWeightKg = Number(input.actualWeightKg);
+
+  if (
+    !Number.isFinite(lengthCm) || lengthCm <= 0 ||
+    !Number.isFinite(widthCm) || widthCm <= 0 ||
+    !Number.isFinite(heightCm) || heightCm <= 0
+  ) {
+    throw new Error('Box dimensions (length, width, height in cm) must all be greater than 0.');
+  }
+
+  if (!Number.isFinite(actualWeightKg) || actualWeightKg <= 0) {
+    throw new Error('Actual package weight (kg) must be greater than 0.');
+  }
+
+  const { divisor, source } = getDelhiveryVolumetricDivisor(input.mode || 'S');
+  const rawVolumetricKg = (lengthCm * widthCm * heightCm) / divisor;
+  const volumetricWeightKg = Math.round(rawVolumetricKg * 1000) / 1000;
+  const cleanActualKg = Math.round(actualWeightKg * 1000) / 1000;
+  const chargeableWeightKg = Math.max(cleanActualKg, volumetricWeightKg);
+  const chargeableWeightGrams = Math.max(1, Math.round(chargeableWeightKg * 1000));
+
+  return {
+    lengthCm,
+    widthCm,
+    heightCm,
+    actualWeightKg: cleanActualKg,
+    volumetricWeightKg,
+    chargeableWeightKg,
+    chargeableWeightGrams,
+    volumetricDivisor: divisor,
+    volumetricDivisorSource: source
+  };
 }
 
 /**
@@ -432,7 +632,19 @@ async function fetchDelhiveryRate(params: {
   dimensions?: { length?: number; width?: number; height?: number };
   paymentType: 'Pre-paid' | 'COD';
   orderValue?: number;
-}): Promise<{ charge?: number; estimatedDays?: number; edd?: string; error?: string; errorType?: string; statusCode?: number; diagnostic?: any }> {
+}): Promise<{
+  charge?: number;
+  baseFreightCharge?: number;
+  carrierGstAmount?: number;
+  chargesIncludeGst?: boolean;
+  deliveryChargesPricingMode?: DelhiveryRatesGstMode;
+  estimatedDays?: number;
+  edd?: string;
+  error?: string;
+  errorType?: string;
+  statusCode?: number;
+  diagnostic?: any;
+}> {
   const token = process.env.DELHIVERY_API_TOKEN || DELHIVERY_API_TOKEN || '';
   if (!token) {
     return {
@@ -501,7 +713,15 @@ Declared Value: ₹${queryParams.clv || 0}
         }
       }
 
-      return { charge, estimatedDays, edd };
+      return {
+        charge,
+        baseFreightCharge: parsed.baseFreightCharge,
+        carrierGstAmount: parsed.carrierGstAmount,
+        chargesIncludeGst: parsed.chargesIncludeGst,
+        deliveryChargesPricingMode: parsed.deliveryChargesPricingMode,
+        estimatedDays,
+        edd
+      };
     }
 
     const { errorType, message } = classifyDelhiveryError(response.status, response.data, `Unable to determine Delhivery shipping charge from API response`);
@@ -619,6 +839,10 @@ export async function calculateShipping(
       name: 'Delhivery Surface',
       provider: 'Delhivery Ground',
       charge: surfaceRes.charge,
+      baseFreightCharge: surfaceRes.baseFreightCharge,
+      carrierGstAmount: surfaceRes.carrierGstAmount,
+      chargesIncludeGst: surfaceRes.chargesIncludeGst,
+      deliveryChargesPricingMode: surfaceRes.deliveryChargesPricingMode,
       estimatedDays: surfaceRes.estimatedDays || 3,
       etaText: surfaceRes.edd ? `ETA: ${surfaceRes.edd}` : `${surfaceRes.estimatedDays || 3}–${(surfaceRes.estimatedDays || 3) + 2} Days`,
       description: 'Standard ground courier delivery'
@@ -631,6 +855,10 @@ export async function calculateShipping(
       name: 'Delhivery Express',
       provider: 'Delhivery Express Air',
       charge: expressRes.charge,
+      baseFreightCharge: expressRes.baseFreightCharge,
+      carrierGstAmount: expressRes.carrierGstAmount,
+      chargesIncludeGst: expressRes.chargesIncludeGst,
+      deliveryChargesPricingMode: expressRes.deliveryChargesPricingMode,
       estimatedDays: expressRes.estimatedDays || 1,
       etaText: expressRes.edd ? `ETA: ${expressRes.edd}` : `${expressRes.estimatedDays || 1}–${(expressRes.estimatedDays || 1) + 1} Days`,
       description: 'Fast priority air courier'
@@ -676,11 +904,282 @@ export async function calculateShipping(
     shippingCharge: selectedOption.charge,
     isFreeShipping: selectedOption.charge === 0,
     baseCharge: selectedOption.charge,
+    chargesIncludeGst: selectedOption.chargesIncludeGst,
+    deliveryChargesPricingMode: selectedOption.deliveryChargesPricingMode,
     estimatedDays: selectedOption.estimatedDays,
     estimatedDeliveryDate,
     carrier: selectedOption.provider,
     options,
     remarks: 'Live shipping rates calculated successfully via Delhivery API'
+  };
+}
+
+export interface CustomOrderShippingQuoteResult {
+  success: boolean;
+  serviceable: boolean;
+  originPincode: string;
+  destinationPincode: string;
+  city?: string;
+  state?: string;
+  codAvailable: boolean;
+  prepaidAvailable: boolean;
+  actualWeightKg: number;
+  volumetricWeightKg: number;
+  chargeableWeightKg: number;
+  chargeableWeightGrams: number;
+  volumetricDivisor: number;
+  volumetricDivisorSource: string;
+  deliveryCharges: number;
+  baseFreightCharge?: number;
+  carrierGstAmount?: number;
+  chargesIncludeGst: boolean;
+  deliveryChargesPricingMode: DelhiveryRatesGstMode;
+  estimatedDays: number;
+  estimatedDeliveryText?: string;
+  selectedServiceType: 'SURFACE' | 'EXPRESS';
+  options: ShippingOption[];
+  error?: string;
+  errorType?: string;
+  statusCode?: number;
+  diagnostic?: any;
+}
+
+/**
+ * 2B. Dedicated Live Delhivery Rate Estimator for Custom Orders (Home Delivery)
+ * Strictly validates PIN serviceability, calculates volumetric & chargeable weights,
+ * queries live Delhivery rates with ZERO dummy/mock fallbacks, and does NOT create a shipment.
+ */
+export async function calculateCustomOrderDelhiveryRates(params: {
+  destinationPincode: string;
+  lengthCm: number;
+  widthCm: number;
+  heightCm: number;
+  actualWeightKg: number;
+  orderValue?: number;
+  preferredService?: 'SURFACE' | 'EXPRESS';
+}): Promise<CustomOrderShippingQuoteResult> {
+  const cleanPin = String(params.destinationPincode || '').trim().replace(/\D/g, '');
+  const originPincode = getDelhiveryOriginPincode();
+  const preferredMode: 'S' | 'E' = params.preferredService === 'EXPRESS' ? 'E' : 'S';
+  const defaultRatesMode = getDelhiveryRatesGstMode();
+
+  if (!/^[1-9]\d{5}$/.test(cleanPin)) {
+    return {
+      success: false,
+      serviceable: false,
+      originPincode,
+      destinationPincode: cleanPin,
+      codAvailable: false,
+      prepaidAvailable: false,
+      actualWeightKg: Number(params.actualWeightKg) || 0,
+      volumetricWeightKg: 0,
+      chargeableWeightKg: Number(params.actualWeightKg) || 0,
+      chargeableWeightGrams: 0,
+      volumetricDivisor: getDelhiveryVolumetricDivisor(preferredMode).divisor,
+      volumetricDivisorSource: getDelhiveryVolumetricDivisor(preferredMode).source,
+      deliveryCharges: 0,
+      chargesIncludeGst: defaultRatesMode === 'INCLUSIVE',
+      deliveryChargesPricingMode: defaultRatesMode,
+      estimatedDays: 0,
+      selectedServiceType: preferredMode === 'E' ? 'EXPRESS' : 'SURFACE',
+      options: [],
+      error: 'Valid 6-digit Indian destination PIN code is required.',
+      errorType: 'INVALID_PINCODE'
+    };
+  }
+
+  let weights: PackageWeightCalculation;
+  try {
+    weights = calculatePackageWeights({
+      lengthCm: params.lengthCm,
+      widthCm: params.widthCm,
+      heightCm: params.heightCm,
+      actualWeightKg: params.actualWeightKg,
+      mode: preferredMode
+    });
+  } catch (weightErr: any) {
+    const divisorInfo = getDelhiveryVolumetricDivisor(preferredMode);
+    return {
+      success: false,
+      serviceable: false,
+      originPincode,
+      destinationPincode: cleanPin,
+      codAvailable: false,
+      prepaidAvailable: false,
+      actualWeightKg: Number(params.actualWeightKg) || 0,
+      volumetricWeightKg: 0,
+      chargeableWeightKg: 0,
+      chargeableWeightGrams: 0,
+      volumetricDivisor: divisorInfo.divisor,
+      volumetricDivisorSource: divisorInfo.source,
+      deliveryCharges: 0,
+      chargesIncludeGst: defaultRatesMode === 'INCLUSIVE',
+      deliveryChargesPricingMode: defaultRatesMode,
+      estimatedDays: 0,
+      selectedServiceType: preferredMode === 'E' ? 'EXPRESS' : 'SURFACE',
+      options: [],
+      error: weightErr?.message || 'Valid package dimensions and weight are required.',
+      errorType: 'INVALID_PACKAGE'
+    };
+  }
+
+  const serviceRes = await checkServiceability(cleanPin);
+  if (!serviceRes.serviceable) {
+    return {
+      success: false,
+      serviceable: false,
+      originPincode,
+      destinationPincode: cleanPin,
+      city: serviceRes.city,
+      state: serviceRes.state,
+      codAvailable: serviceRes.codAvailable,
+      prepaidAvailable: serviceRes.prepaidAvailable,
+      actualWeightKg: weights.actualWeightKg,
+      volumetricWeightKg: weights.volumetricWeightKg,
+      chargeableWeightKg: weights.chargeableWeightKg,
+      chargeableWeightGrams: weights.chargeableWeightGrams,
+      volumetricDivisor: weights.volumetricDivisor,
+      volumetricDivisorSource: weights.volumetricDivisorSource,
+      deliveryCharges: 0,
+      chargesIncludeGst: defaultRatesMode === 'INCLUSIVE',
+      deliveryChargesPricingMode: defaultRatesMode,
+      estimatedDays: 0,
+      selectedServiceType: preferredMode === 'E' ? 'EXPRESS' : 'SURFACE',
+      options: [],
+      error: serviceRes.error || `PIN code ${cleanPin} is not serviceable by Delhivery.`,
+      errorType: serviceRes.errorType || 'UNSERVICEABLE',
+      statusCode: serviceRes.statusCode,
+      diagnostic: serviceRes.diagnostic
+    };
+  }
+
+  const [surfaceRes, expressRes] = await Promise.all([
+    fetchDelhiveryRate({
+      mode: 'S',
+      originPincode,
+      destinationPincode: cleanPin,
+      weightInGrams: weights.chargeableWeightGrams,
+      dimensions: {
+        length: weights.lengthCm,
+        width: weights.widthCm,
+        height: weights.heightCm
+      },
+      paymentType: 'Pre-paid',
+      orderValue: Number(params.orderValue) > 0 ? Number(params.orderValue) : undefined
+    }),
+    fetchDelhiveryRate({
+      mode: 'E',
+      originPincode,
+      destinationPincode: cleanPin,
+      weightInGrams: weights.chargeableWeightGrams,
+      dimensions: {
+        length: weights.lengthCm,
+        width: weights.widthCm,
+        height: weights.heightCm
+      },
+      paymentType: 'Pre-paid',
+      orderValue: Number(params.orderValue) > 0 ? Number(params.orderValue) : undefined
+    })
+  ]);
+
+  const options: ShippingOption[] = [];
+  if (surfaceRes.charge && surfaceRes.charge > 0) {
+    options.push({
+      id: 'delhivery-surface',
+      name: 'Delhivery Surface',
+      provider: 'Delhivery Ground',
+      charge: surfaceRes.charge,
+      baseFreightCharge: surfaceRes.baseFreightCharge,
+      carrierGstAmount: surfaceRes.carrierGstAmount,
+      chargesIncludeGst: surfaceRes.chargesIncludeGst,
+      deliveryChargesPricingMode: surfaceRes.deliveryChargesPricingMode,
+      estimatedDays: surfaceRes.estimatedDays || 3,
+      etaText: surfaceRes.edd
+        ? `ETA: ${surfaceRes.edd}`
+        : `${surfaceRes.estimatedDays || 3}–${(surfaceRes.estimatedDays || 3) + 2} Days`,
+      description: 'Standard Delhivery ground parcel delivery'
+    });
+  }
+
+  if (expressRes.charge && expressRes.charge > 0) {
+    options.push({
+      id: 'delhivery-express',
+      name: 'Delhivery Express',
+      provider: 'Delhivery Express Air',
+      charge: expressRes.charge,
+      baseFreightCharge: expressRes.baseFreightCharge,
+      carrierGstAmount: expressRes.carrierGstAmount,
+      chargesIncludeGst: expressRes.chargesIncludeGst,
+      deliveryChargesPricingMode: expressRes.deliveryChargesPricingMode,
+      estimatedDays: expressRes.estimatedDays || 2,
+      etaText: expressRes.edd
+        ? `ETA: ${expressRes.edd}`
+        : `${expressRes.estimatedDays || 2}–${(expressRes.estimatedDays || 2) + 1} Days`,
+      description: 'Priority Delhivery air parcel delivery'
+    });
+  }
+
+  if (options.length === 0) {
+    const chosenErr = preferredMode === 'E' ? expressRes : surfaceRes;
+    const altErr = preferredMode === 'E' ? surfaceRes : expressRes;
+    return {
+      success: false,
+      serviceable: true,
+      originPincode,
+      destinationPincode: cleanPin,
+      city: serviceRes.city,
+      state: serviceRes.state,
+      codAvailable: serviceRes.codAvailable,
+      prepaidAvailable: serviceRes.prepaidAvailable,
+      actualWeightKg: weights.actualWeightKg,
+      volumetricWeightKg: weights.volumetricWeightKg,
+      chargeableWeightKg: weights.chargeableWeightKg,
+      chargeableWeightGrams: weights.chargeableWeightGrams,
+      volumetricDivisor: weights.volumetricDivisor,
+      volumetricDivisorSource: weights.volumetricDivisorSource,
+      deliveryCharges: 0,
+      chargesIncludeGst: defaultRatesMode === 'INCLUSIVE',
+      deliveryChargesPricingMode: defaultRatesMode,
+      estimatedDays: 0,
+      selectedServiceType: preferredMode === 'E' ? 'EXPRESS' : 'SURFACE',
+      options: [],
+      error: chosenErr.error || altErr.error || 'Unable to fetch live Delhivery shipping charges.',
+      errorType: chosenErr.errorType || altErr.errorType || 'RATE_UNAVAILABLE',
+      statusCode: chosenErr.statusCode || altErr.statusCode,
+      diagnostic: chosenErr.diagnostic || altErr.diagnostic
+    };
+  }
+
+  const preferredOption =
+    preferredMode === 'E'
+      ? options.find((o) => o.id === 'delhivery-express') || options[0]
+      : options.find((o) => o.id === 'delhivery-surface') || options[0];
+  const resolvedMode: DelhiveryRatesGstMode = preferredOption.deliveryChargesPricingMode || defaultRatesMode;
+
+  return {
+    success: true,
+    serviceable: true,
+    originPincode,
+    destinationPincode: cleanPin,
+    city: serviceRes.city,
+    state: serviceRes.state,
+    codAvailable: serviceRes.codAvailable,
+    prepaidAvailable: serviceRes.prepaidAvailable,
+    actualWeightKg: weights.actualWeightKg,
+    volumetricWeightKg: weights.volumetricWeightKg,
+    chargeableWeightKg: weights.chargeableWeightKg,
+    chargeableWeightGrams: weights.chargeableWeightGrams,
+    volumetricDivisor: weights.volumetricDivisor,
+    volumetricDivisorSource: weights.volumetricDivisorSource,
+    deliveryCharges: preferredOption.charge,
+    baseFreightCharge: preferredOption.baseFreightCharge,
+    carrierGstAmount: preferredOption.carrierGstAmount,
+    chargesIncludeGst: resolvedMode === 'INCLUSIVE',
+    deliveryChargesPricingMode: resolvedMode,
+    estimatedDays: preferredOption.estimatedDays,
+    estimatedDeliveryText: preferredOption.etaText,
+    selectedServiceType: preferredOption.id === 'delhivery-express' ? 'EXPRESS' : 'SURFACE',
+    options
   };
 }
 

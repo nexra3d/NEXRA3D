@@ -1114,6 +1114,27 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                           </div>
                         )}
 
+                        {/* Tax & Price Breakdown Bar */}
+                        <div className="bg-white border border-slate-200/80 rounded-xl px-3.5 py-2.5 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span className="font-bold text-slate-800">
+                              {order.deliveryMethod === 'STORE_PICKUP' ? 'Store Pickup' : 'Home Delivery'}
+                            </span>
+                            <span>Subtotal: <strong className="text-slate-800">₹{Number(order.subtotal || 0).toLocaleString('en-IN')}</strong></span>
+                            {Number(order.discountAmount || 0) > 0 && (
+                              <span className="text-emerald-600 font-semibold">Discount: -₹{Number(order.discountAmount).toLocaleString('en-IN')}</span>
+                            )}
+                            <span>Delivery: <strong className="text-slate-800">₹{Number(order.shippingFee ?? (order as any).shippingCharge ?? 0).toLocaleString('en-IN')}</strong></span>
+                            <span>Taxable: <strong className="text-slate-800">₹{Number(order.taxableAmount ?? order.subtotal ?? 0).toLocaleString('en-IN')}</strong></span>
+                          </div>
+                          <div className="font-semibold text-slate-700">
+                            {Number(order.igstAmount || 0) > 0
+                              ? `IGST: ₹${Number(order.igstAmount).toLocaleString('en-IN')}`
+                              : `CGST: ₹${Number(order.cgstAmount ?? Number(order.tax || 0) / 2).toLocaleString('en-IN')} • SGST: ₹${Number(order.sgstAmount ?? Number(order.tax || 0) / 2).toLocaleString('en-IN')}`}
+                            {' '}• Total GST: <strong className="text-slate-900">₹{Number(order.tax ?? (order as any).taxAmount ?? 0).toLocaleString('en-IN')}</strong>
+                          </div>
+                        </div>
+
                         {/* Items row */}
                         <div className="flex flex-wrap items-center justify-between gap-4">
                           <div className="flex items-center space-x-3 overflow-x-auto">

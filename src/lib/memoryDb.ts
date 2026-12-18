@@ -70,7 +70,8 @@ class MemoryStore {
     privacyRequest: [],
     securityEvent: [],
     customOrder: [],
-    customOrderReview: []
+    customOrderReview: [],
+    cashfreeWebhookEvent: []
   };
 
   private snapshotFilePath: string = path.resolve('.data_store/memory_db_snapshot.json');
@@ -718,8 +719,16 @@ class MemoryStore {
 
       if (val === undefined) continue;
 
+      if (val === null) {
+        if (itemVal !== null && itemVal !== undefined) return false;
+        continue;
+      }
+
       if (val !== null && typeof val === 'object' && !Array.isArray(val) && !(val instanceof Date)) {
         const objVal = val as any;
+        const toComparable = (v: any) =>
+          v instanceof Date ? v.getTime() : typeof v === 'string' && !isNaN(Date.parse(v)) && /\d{4}-\d{2}-\d{2}/.test(v) ? Date.parse(v) : v;
+
         if ('equals' in objVal) {
           if (objVal.mode === 'insensitive') {
             if (String(itemVal ?? '').trim().toLowerCase() !== String(objVal.equals ?? '').trim().toLowerCase()) return false;
@@ -731,7 +740,14 @@ class MemoryStore {
         } else if ('not' in objVal) {
           if (itemVal === objVal.not) return false;
         } else if ('notIn' in objVal && Array.isArray(objVal.notIn)) {
-          if (!objVal.notIn.includes(itemVal)) return false;
+          if (objVal.notIn.includes(itemVal)) return false;
+        } else if ('lt' in objVal || 'lte' in objVal || 'gt' in objVal || 'gte' in objVal) {
+          if (itemVal === null || itemVal === undefined) return false;
+          const lhs = toComparable(itemVal);
+          if ('lt' in objVal && !(lhs < toComparable(objVal.lt))) return false;
+          if ('lte' in objVal && !(lhs <= toComparable(objVal.lte))) return false;
+          if ('gt' in objVal && !(lhs > toComparable(objVal.gt))) return false;
+          if ('gte' in objVal && !(lhs >= toComparable(objVal.gte))) return false;
         } else if ('contains' in objVal) {
           const strVal = String(itemVal || '').toLowerCase();
           const target = String(objVal.contains || '').toLowerCase();
@@ -742,6 +758,9 @@ class MemoryStore {
           if (!this.matchWhere(itemVal || {}, val)) return false;
         }
       } else if (itemVal !== val) {
+        if (itemVal instanceof Date && val instanceof Date && itemVal.getTime() === val.getTime()) {
+          continue;
+        }
         if (
           typeof itemVal === 'string' &&
           typeof val === 'string' &&
@@ -957,6 +976,25 @@ class MemoryStore {
         if (data.payment && typeof data.payment === 'object' && data.payment.create) {
           nestedPaymentToCreate = data.payment.create;
           delete data.payment;
+        }
+
+        const uniqueFieldsByModel: Record<string, string[]> = {
+          customorder: ['id', 'idempotencyKey', 'cashfreeOrderId', 'cashfreeLinkId', 'cashfreePaymentId'],
+          cashfreewebhookevent: ['id', 'eventKey']
+        };
+        const uniqueFields = uniqueFieldsByModel[modelName.toLowerCase()] || ['id'];
+        const candidateCheck = { id, ...data };
+        for (const field of uniqueFields) {
+          const candidateVal = candidateCheck[field];
+          if (candidateVal !== null && candidateVal !== undefined && candidateVal !== '') {
+            const conflict = store.find((existing) => existing[field] === candidateVal);
+            if (conflict) {
+              const p2002: any = new Error(`Unique constraint failed on the fields: (\`${field}\`)`);
+              p2002.code = 'P2002';
+              p2002.meta = { target: [field] };
+              throw p2002;
+            }
+          }
         }
 
         const newItem = {

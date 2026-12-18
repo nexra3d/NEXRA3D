@@ -12,6 +12,18 @@ interface CartDrawerProps {
     tax?: number;
     shippingFee?: number;
     totalAmount?: number;
+    gstBreakdown?: {
+      productSubtotal?: number;
+      discountAmount?: number;
+      deliveryCharges?: number;
+      taxableAmount?: number;
+      gstMode?: string;
+      cgstAmount?: number;
+      sgstAmount?: number;
+      igstAmount?: number;
+      totalGstAmount?: number;
+      finalPayableAmount?: number;
+    };
   } | null;
   onUpdateQuantity: (productId: string, qty: number) => void;
   onRemoveItem: (productId: string) => void;
@@ -42,12 +54,13 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
   if (!isOpen) return null;
 
-  const subtotal = cartSummary?.subtotal ?? cartItems.reduce(
+  const gb = cartSummary?.gstBreakdown;
+  const subtotal = gb?.productSubtotal ?? cartSummary?.subtotal ?? cartItems.reduce(
     (acc, item) => acc + (item.product.salePrice || item.product.price) * item.quantity,
     0
   );
 
-  const tax = cartSummary?.tax ?? Math.round(
+  const tax = gb?.totalGstAmount ?? cartSummary?.tax ?? Math.round(
     cartItems.reduce((total, item) => {
       return (
         total +
@@ -55,11 +68,17 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
       );
     }, 0)
   );
+  const taxableAmount = gb?.taxableAmount ?? Math.max(0, subtotal - discountAmount);
+  const cgstAmount = gb?.cgstAmount ?? Math.round((tax / 2) * 100) / 100;
+  const sgstAmount = gb?.sgstAmount ?? Math.round((tax - cgstAmount) * 100) / 100;
+  const igstAmount = gb?.igstAmount ?? 0;
 
   const baseShippingFee = cartSummary?.shippingFee ?? (subtotal > 999 || cartItems.length === 0 ? 0 : 99);
   const nimbusShippingFee = subtotal > 999 || cartItems.length === 0 ? 0 : 60;
   const shippingFee = shippingMethod === 'pickup' ? 0 : (shippingMethod === 'nimbuspost' ? nimbusShippingFee : baseShippingFee);
-  const grandTotal = Math.max(0, subtotal + tax + shippingFee - discountAmount);
+  const grandTotal = gb?.finalPayableAmount !== undefined && discountAmount === 0
+    ? Math.max(0, gb.finalPayableAmount + shippingFee)
+    : Math.max(0, subtotal + tax + shippingFee - discountAmount);
 
   const handleCouponSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -295,18 +314,8 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
             {/* Subtotal Calculation Breakdown */}
             <div className="space-y-1.5 text-xs text-slate-600 border-t border-slate-200/80 pt-3">
               <div className="flex justify-between">
-                <span>Items Subtotal</span>
+                <span>Product Subtotal</span>
                 <span className="font-bold text-slate-800">₹{Number(subtotal || 0).toLocaleString('en-IN')}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Estimated GST Tax</span>
-                <span className="font-bold text-slate-800">₹{Number(tax || 0).toLocaleString('en-IN')}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Shipping Fee</span>
-                <span className="font-bold text-slate-800">
-                  {shippingFee === 0 ? <span className="text-emerald-600">FREE</span> : `₹${shippingFee}`}
-                </span>
               </div>
               {discountAmount > 0 && (
                 <div className="flex justify-between text-emerald-600 font-bold">
@@ -314,9 +323,40 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   <span>-₹{Number(discountAmount || 0).toLocaleString('en-IN')}</span>
                 </div>
               )}
+              <div className="flex justify-between">
+                <span>Taxable Amount</span>
+                <span className="font-bold text-slate-800">₹{Number(taxableAmount || 0).toLocaleString('en-IN')}</span>
+              </div>
+              {igstAmount > 0 ? (
+                <div className="flex justify-between">
+                  <span>Est. IGST</span>
+                  <span className="font-bold text-slate-800">₹{Number(igstAmount).toLocaleString('en-IN')}</span>
+                </div>
+              ) : tax > 0 ? (
+                <>
+                  <div className="flex justify-between">
+                    <span>Est. CGST</span>
+                    <span className="font-bold text-slate-800">₹{Number(cgstAmount).toLocaleString('en-IN')}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Est. SGST</span>
+                    <span className="font-bold text-slate-800">₹{Number(sgstAmount).toLocaleString('en-IN')}</span>
+                  </div>
+                </>
+              ) : null}
+              <div className="flex justify-between">
+                <span>Total GST</span>
+                <span className="font-bold text-slate-800">₹{Number(tax || 0).toLocaleString('en-IN')}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Delivery Charges</span>
+                <span className="font-bold text-slate-800">
+                  {shippingFee === 0 ? <span className="text-emerald-600">Calculated at Checkout</span> : `₹${shippingFee}`}
+                </span>
+              </div>
 
               <div className="flex justify-between text-base font-black text-slate-900 pt-2 border-t border-slate-200">
-                <span>Grand Total</span>
+                <span>Estimated Total</span>
                 <span className="text-cyan-700 font-black">₹{Number(grandTotal || 0).toLocaleString('en-IN')}</span>
               </div>
             </div>

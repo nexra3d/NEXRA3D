@@ -21,8 +21,24 @@ interface CustomPaySessionData {
   customerFirstName: string;
   customOrderName: string;
   description?: string | null;
+  quantity?: number;
+  unitPrice?: number;
+  productSubtotal?: number;
+  discountAmount?: number;
+  deliveryCharges?: number;
+  taxableAmount?: number;
+  gstRate?: number;
+  gstMode?: string;
+  supplierState?: string;
+  placeOfSupplyState?: string;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  igstAmount?: number;
+  totalGstAmount?: number;
+  finalPayableAmount?: number;
   amount: number;
   deliveryType: string;
+  delhiveryEstimatedText?: string | null;
   paymentStatus: string;
   expiresAt?: string | null;
   paidAt?: string | null;
@@ -220,10 +236,65 @@ export const CustomOrderPayPage: React.FC<CustomOrderPayPageProps> = ({
                   Prepared for <strong className="text-slate-800">{session.customerFirstName}</strong>
                 </p>
                 <div className="text-4xl font-black text-slate-900">
-                  ₹{Number(session.amount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                  ₹{Number(session.finalPayableAmount ?? session.amount).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </div>
-                <p className="text-xs text-slate-600 font-medium">{session.customOrderName}</p>
+                <p className="text-xs text-slate-700 font-semibold">{session.customOrderName}</p>
+                <p className="text-[11px] text-slate-500">
+                  {session.deliveryType === 'HOME_DELIVERY' ? 'Home Delivery (Delhivery)' : 'Store Pickup (Pragati Nagar Studio)'}
+                  {session.delhiveryEstimatedText ? ` • ${session.delhiveryEstimatedText}` : ''}
+                </p>
+                {session.expiresAt && session.paymentStatus === 'AWAITING_PAYMENT' && (
+                  <p className="text-[11px] text-amber-700 font-semibold">
+                    1-Hour QR Validity • Expires at {new Date(session.expiresAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
+                  </p>
+                )}
               </div>
+
+              {(Number(session.totalGstAmount || 0) > 0 || Number(session.deliveryCharges || 0) > 0 || Number(session.discountAmount || 0) > 0) && (
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-xs space-y-1.5">
+                  <div className="flex justify-between text-slate-600">
+                    <span>Product Subtotal {session.quantity && session.quantity > 1 ? `(Qty ${session.quantity})` : ''}</span>
+                    <span className="font-semibold text-slate-900">₹{Number(session.productSubtotal ?? session.amount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                  </div>
+                  {Number(session.discountAmount || 0) > 0 && (
+                    <div className="flex justify-between text-emerald-700">
+                      <span>Discount</span>
+                      <span>-₹{Number(session.discountAmount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-slate-600">
+                    <span>Delivery Charges</span>
+                    <span className="font-semibold text-slate-900">
+                      {Number(session.deliveryCharges || 0) === 0 ? '₹0.00' : `₹${Number(session.deliveryCharges).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-slate-600">
+                    <span>Taxable Amount</span>
+                    <span>₹{Number(session.taxableAmount ?? session.amount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                  </div>
+                  {Number(session.cgstAmount || 0) > 0 || Number(session.sgstAmount || 0) > 0 ? (
+                    <>
+                      <div className="flex justify-between text-slate-600">
+                        <span>CGST</span>
+                        <span>₹{Number(session.cgstAmount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                      </div>
+                      <div className="flex justify-between text-slate-600">
+                        <span>SGST</span>
+                        <span>₹{Number(session.sgstAmount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                      </div>
+                    </>
+                  ) : Number(session.igstAmount || 0) > 0 ? (
+                    <div className="flex justify-between text-slate-600">
+                      <span>IGST</span>
+                      <span>₹{Number(session.igstAmount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                    </div>
+                  ) : null}
+                  <div className="flex justify-between font-bold text-slate-800 pt-1 border-t border-slate-200">
+                    <span>Total GST ({session.gstRate ?? 0}% • {session.placeOfSupplyState || 'Telangana'})</span>
+                    <span>₹{Number(session.totalGstAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                  </div>
+                </div>
+              )}
 
               {session.paymentStatus === 'PAID' ? (
                 <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-5 text-center space-y-2">

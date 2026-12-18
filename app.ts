@@ -7,7 +7,42 @@ const BCRYPT_SALT_ROUNDS = (process.env.NODE_ENV === 'test' || process.env.VITES
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import multer from 'multer';
-import { prisma, getDatabaseStatus } from './src/lib/prisma.js';
+import { prisma, getDatabaseStatus, isStrictProductionMode } from './src/lib/prisma.js';
+
+const keyLockQueues = new Map<string, Promise<void>>();
+async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = keyLockQueues.get(key) || Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.catch(() => {}).then(() => current);
+  keyLockQueues.set(key, chained);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (keyLockQueues.get(key) === chained) {
+      keyLockQueues.delete(key);
+    }
+  }
+}
+
+function isCashfreeAmountMatching(
+  paidRupees: number | null | undefined,
+  expectedRupees: number,
+  requirePresent = false
+): boolean {
+  if (paidRupees === undefined || paidRupees === null) {
+    return !requirePresent;
+  }
+  const n = Number(paidRupees);
+  if (!Number.isFinite(n) || n <= 0) {
+    return false;
+  }
+  return rupeesToPaise(n) === rupeesToPaise(expectedRupees);
+}
 import { sendEmail } from './src/lib/resend.js';
 import { uploadImageToCloudinary, deleteImageFromCloudinary, getCloudinaryConfig } from './src/lib/cloudinary.js';
 import {
@@ -52,9 +87,20 @@ import {
   verifyCashfreeOrderPayment,
   verifyCashfreeWebhookSignature,
   generateCashfreeCustomOrderQr,
+  generateCustomOrderQrPngBuffer,
   checkCashfreeCustomOrderPayment,
   deactivateCashfreeCustomOrder
 } from './src/lib/cashfree.js';
+import {
+  calculateGstBreakdown,
+  getSupplierState,
+  rupeesToPaise,
+  GstPricingMode
+} from './src/lib/gst.js';
+import {
+  sendCustomOrderConfirmationEmail,
+  sendCustomOrderSmsOrWhatsapp
+} from './src/lib/notifications.js';
 import {
   parseOffsetPagination,
   parseCursorPagination,
@@ -599,7 +645,7 @@ async function getCachedShippingRates(params: {
   return { delhiveryRes, nimbusRes };
 }
 
-async function calculateServerShippingFee(input: {
+async function resolveServerShippingQuote(input: {
   items: Array<{ productId?: string; id?: string; quantity?: number; product?: ShippingProduct | null }>;
   destinationPincode: string;
   paymentMethod?: string;
@@ -608,7 +654,8 @@ async function calculateServerShippingFee(input: {
   selectedShippingOptionId?: string;
   shippingFee?: number;
   orderValue?: number;
-}) {
+  deliveryChargesPricingMode?: GstPricingMode;
+}): Promise<{ fee: number; deliveryChargesPricingMode: GstPricingMode }> {
   const isPickup = (
     input.selectedShippingOptionId === 'pickup-store' ||
     input.shippingProvider === 'Store Pickup' ||
@@ -619,7 +666,7 @@ async function calculateServerShippingFee(input: {
   );
 
   if (isPickup) {
-    return 0;
+    return { fee: 0, deliveryChargesPricingMode: 'EXCLUSIVE' };
   }
 
   if (!Array.isArray(input.items) || input.items.length === 0) {
@@ -672,9 +719,11 @@ async function calculateServerShippingFee(input: {
     availableOptions.push(...(nimbusRes.value.options || []));
   }
 
+  const fallbackMode: GstPricingMode = input.deliveryChargesPricingMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE';
+
   if (availableOptions.length === 0) {
     if (typeof input.shippingFee === 'number' && input.shippingFee >= 0) {
-      return Number(input.shippingFee);
+      return { fee: Number(input.shippingFee), deliveryChargesPricingMode: fallbackMode };
     }
     const delhiveryErr = delhiveryRes.status === 'fulfilled' ? delhiveryRes.value?.error || 'Delhivery rate calculation failed' : (delhiveryRes.reason?.message || 'Delhivery rate calculation failed');
     const nimbusErr = nimbusRes.status === 'fulfilled' ? nimbusRes.value?.error || 'NimbusPost rate calculation failed' : (nimbusRes.reason?.message || 'NimbusPost rate calculation failed');
@@ -687,7 +736,12 @@ async function calculateServerShippingFee(input: {
   if (input.selectedShippingOptionId) {
     const directMatch = availableOptions.find((opt) => opt.id === input.selectedShippingOptionId);
     if (directMatch && typeof directMatch.charge === 'number') {
-      return Number(directMatch.charge || 0);
+      const optMode: GstPricingMode = directMatch.deliveryChargesPricingMode === 'INCLUSIVE'
+        ? 'INCLUSIVE'
+        : String(directMatch.provider || '').toLowerCase().includes('delhivery')
+        ? delhiveryService.getDelhiveryRatesGstMode()
+        : 'EXCLUSIVE';
+      return { fee: Number(directMatch.charge || 0), deliveryChargesPricingMode: optMode };
     }
   }
 
@@ -704,12 +758,32 @@ async function calculateServerShippingFee(input: {
   const selectedOption = providerFiltered[0] || candidatePool[0];
   if (!selectedOption || typeof selectedOption.charge !== 'number') {
     if (typeof input.shippingFee === 'number' && input.shippingFee >= 0) {
-      return Number(input.shippingFee);
+      return { fee: Number(input.shippingFee), deliveryChargesPricingMode: fallbackMode };
     }
     throw new Error('Selected courier is unavailable.');
   }
 
-  return Number(selectedOption.charge || 0);
+  const selectedMode: GstPricingMode = selectedOption.deliveryChargesPricingMode === 'INCLUSIVE'
+    ? 'INCLUSIVE'
+    : String(selectedOption.provider || '').toLowerCase().includes('delhivery')
+    ? delhiveryService.getDelhiveryRatesGstMode()
+    : 'EXCLUSIVE';
+
+  return { fee: Number(selectedOption.charge || 0), deliveryChargesPricingMode: selectedMode };
+}
+
+async function calculateServerShippingFee(input: {
+  items: Array<{ productId?: string; id?: string; quantity?: number; product?: ShippingProduct | null }>;
+  destinationPincode: string;
+  paymentMethod?: string;
+  shippingProvider?: string;
+  courierName?: string;
+  selectedShippingOptionId?: string;
+  shippingFee?: number;
+  orderValue?: number;
+}) {
+  const quote = await resolveServerShippingQuote(input);
+  return quote.fee;
 }
 
 async function batchFormatUserResponses(users: any[]) {
@@ -924,7 +998,35 @@ async function calculateLampOptionPrice(
   return resMap.get(item)!;
 }
 
-async function getFormattedCart(userId: string) {
+async function getEffectiveGstSettings(): Promise<{ defaultPricingMode: GstPricingMode; supplierState: string }> {
+  let defaultPricingMode: GstPricingMode = 'EXCLUSIVE';
+  let supplierState = getSupplierState();
+  try {
+    const gstSetting = await prisma.siteSetting.findUnique({ where: { key: 'gst_settings' } }).catch(() => null);
+    const val: any = gstSetting?.value;
+    if (val && typeof val === 'object') {
+      if (String(val.defaultPricingMode || '').toUpperCase() === 'INCLUSIVE') {
+        defaultPricingMode = 'INCLUSIVE';
+      }
+      if (val.supplierState && typeof val.supplierState === 'string' && val.supplierState.trim()) {
+        supplierState = val.supplierState.trim();
+      }
+    }
+  } catch {
+    // default fallback
+  }
+  return { defaultPricingMode, supplierState };
+}
+
+async function getFormattedCart(
+  userId: string,
+  options?: {
+    deliveryMethod?: 'STORE_PICKUP' | 'HOME_DELIVERY';
+    destinationState?: string | null;
+    deliveryCharges?: number;
+    discountAmount?: number;
+  }
+) {
   let cart: any = null;
   try {
     cart = await prisma.cart.upsert({
@@ -1105,18 +1207,28 @@ async function getFormattedCart(userId: string) {
       };
     });
 
-  let subtotal = 0;
-  for (const item of items) {
-    subtotal += item.lineTotal;
-  }
+  const gstSettings = await getEffectiveGstSettings();
+  const deliveryMethod = options?.deliveryMethod === 'STORE_PICKUP' ? 'STORE_PICKUP' : 'HOME_DELIVERY';
+  const gstCalc = calculateGstBreakdown({
+    items: items.map((item: any) => ({
+      id: item.productId,
+      name: item.name,
+      quantity: item.quantity,
+      unitPrice: item.price || 0,
+      gstRate: Number(item.taxPercentage ?? item.product?.taxPercentage ?? 0)
+    })),
+    discountAmount: Number(options?.discountAmount || 0),
+    deliveryMethod,
+    deliveryCharges: deliveryMethod === 'STORE_PICKUP' ? 0 : Number(options?.deliveryCharges || 0),
+    supplierState: gstSettings.supplierState,
+    destinationState: deliveryMethod === 'STORE_PICKUP' ? gstSettings.supplierState : (options?.destinationState || gstSettings.supplierState),
+    defaultPricingMode: gstSettings.defaultPricingMode
+  });
 
-  const tax = Math.round(
-    items.reduce((total: number, item: any) => {
-      return total + ((item.price || 0) * item.quantity * (item.taxPercentage ?? item.product?.taxPercentage ?? 0)) / 100;
-    }, 0)
-  );
-  const shippingFee = 0;
-  const totalAmount = Math.max(0, subtotal + tax + shippingFee);
+  const subtotal = gstCalc.productSubtotal;
+  const tax = gstCalc.totalGstAmount;
+  const shippingFee = gstCalc.deliveryCharges;
+  const totalAmount = gstCalc.finalPayableAmount;
 
   return {
     id: cart.id,
@@ -1127,6 +1239,7 @@ async function getFormattedCart(userId: string) {
     tax,
     shippingFee,
     totalAmount,
+    gstBreakdown: gstCalc,
     updatedAt: safeToISOString(cart.updatedAt)
   };
 }
@@ -1524,40 +1637,70 @@ app.use(express.json({
 }));
 app.use(cookieParser());
 
-// SEC-H01: Strict CORS Allowlist
-const DEFAULT_ALLOWED_ORIGINS = new Set([
-  'http://localhost:3000',
-  'http://localhost:5173',
-  'http://127.0.0.1:3000',
-  'http://127.0.0.1:5173',
-  'https://nexra3d.com',
-  'https://www.nexra3d.com',
+// SEC-H01: Strict CORS Allowlist — restricted to nexra3d.in, www.nexra3d.in, and explicitly configured NEXRA 3D origins
+const PRODUCTION_ALLOWED_ORIGINS = new Set([
   'https://nexra3d.in',
   'https://www.nexra3d.in'
 ]);
 
+const DEV_ALLOWED_ORIGINS = new Set([
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:5173'
+]);
+
+function normalizeOriginCandidate(raw?: string | null): string {
+  const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return `${parsed.protocol}//${parsed.host}`.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function getExplicitConfiguredOrigins(): Set<string> {
+  const allowed = new Set<string>(PRODUCTION_ALLOWED_ORIGINS);
+  const singleEnvVars = [
+    process.env.FRONTEND_URL,
+    process.env.APP_URL,
+    process.env.CF_PAGES_URL,
+    process.env.CLOUDFLARE_DEPLOYMENT_URL,
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : ''
+  ];
+  for (const val of singleEnvVars) {
+    const normalized = normalizeOriginCandidate(val);
+    if (normalized) allowed.add(normalized);
+  }
+
+  const listSources = [process.env.ALLOWED_ORIGINS || '', process.env.CLOUDFLARE_ALLOWED_ORIGINS || ''];
+  for (const rawList of listSources) {
+    for (const entry of rawList.split(',')) {
+      const normalized = normalizeOriginCandidate(entry);
+      if (normalized) allowed.add(normalized);
+    }
+  }
+  return allowed;
+}
+
 function isAllowedOrigin(origin: string | undefined): boolean {
-  if (!origin) return true; // Direct same-origin or server-to-server calls
-  const lower = origin.trim().toLowerCase();
-  if (DEFAULT_ALLOWED_ORIGINS.has(lower)) return true;
-  if (process.env.FRONTEND_URL && lower === process.env.FRONTEND_URL.trim().toLowerCase()) return true;
-  if (process.env.APP_URL && lower === process.env.APP_URL.trim().toLowerCase()) return true;
-  if (process.env.VERCEL_URL && lower === `https://${process.env.VERCEL_URL.trim().toLowerCase()}`) return true;
-  if (lower.endsWith('.vercel.app') || lower.endsWith('.run.app') || lower.endsWith('.nexra3d.in') || lower.endsWith('.nexra3d.com')) return true;
+  if (!origin) return true; // Direct same-origin or server-to-server calls (e.g., Cashfree webhooks)
+  const lower = normalizeOriginCandidate(origin);
+  if (!lower) return false;
 
-  const envOrigins = (process.env.ALLOWED_ORIGINS || '')
-    .split(',')
-    .map((o) => o.trim().toLowerCase())
-    .filter(Boolean);
-
-  if (DEFAULT_ALLOWED_ORIGINS.has(lower) || envOrigins.includes(lower)) {
+  const explicitAllowed = getExplicitConfiguredOrigins();
+  if (explicitAllowed.has(lower)) {
     return true;
   }
 
-  // Cloud Run previews and AI Studio container preview domains
-  if (/^https:\/\/[a-z0-9-]+-[a-z0-9]+-[a-z0-9]+\.a\.run\.app$/i.test(lower)) return true;
-  if (/^https:\/\/[a-z0-9-]+\.run\.app$/i.test(lower)) return true;
-  if (/^https:\/\/([a-z0-9-]+\.)?ai\.studio$/i.test(lower)) return true;
+  // Restrict localhost & AI Studio preview helpers strictly to non-production environments
+  if (!isStrictProductionMode()) {
+    if (DEV_ALLOWED_ORIGINS.has(lower)) return true;
+    if (/^https:\/\/[a-z0-9-]+-[a-z0-9]+-[a-z0-9]+\.a\.run\.app$/i.test(lower)) return true;
+    if (/^https:\/\/([a-z0-9-]+\.)?ai\.studio$/i.test(lower)) return true;
+  }
 
   return false;
 }
@@ -1695,10 +1838,18 @@ app.get('/sitemap.xml', async (req: Request, res: Response) => {
 // API Health Check (Reports accurate database connectivity without leaking PII or credentials)
 app.get('/api/health', async (req: Request, res: Response) => {
   try {
-    const [dbStatus, productCount] = await Promise.all([
-      getDatabaseStatus(),
-      prisma.product.count()
-    ]);
+    const dbStatus = await getDatabaseStatus();
+    if (isStrictProductionMode() && (!dbStatus.configured || !dbStatus.connected)) {
+      return res.status(503).json({
+        status: 'error',
+        timestamp: new Date().toISOString(),
+        database: dbStatus.configured ? 'connection_error' : 'not_configured',
+        databaseConfigured: dbStatus.configured,
+        databaseMode: dbStatus.mode,
+        ...(dbStatus.error ? { databaseNotice: dbStatus.error } : {})
+      });
+    }
+    const productCount = await prisma.product.count();
     res.json({
       status: 'ok',
       timestamp: new Date().toISOString(),
@@ -1713,7 +1864,7 @@ app.get('/api/health', async (req: Request, res: Response) => {
       productCount
     });
   } catch (err: any) {
-    res.status(500).json({ status: 'error', error: err.message || String(err) });
+    res.status(isStrictProductionMode() ? 503 : 500).json({ status: 'error', error: err.message || String(err) });
   }
 });
 
@@ -4790,10 +4941,126 @@ app.post('/api/customization/upload', uploadRateLimiter.middleware(), (req: Requ
 
 app.get('/api/cart', requireAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const cart = await getFormattedCart(req.user.id);
+    const deliveryMethodRaw = String(req.query.deliveryMethod || '').toUpperCase();
+    const deliveryMethod = deliveryMethodRaw === 'STORE_PICKUP' ? 'STORE_PICKUP' : 'HOME_DELIVERY';
+    const destinationState = req.query.state ? String(req.query.state) : undefined;
+    const deliveryCharges = Number(req.query.deliveryCharges || 0) || 0;
+    const discountAmount = Number(req.query.discountAmount || 0) || 0;
+    const cart = await getFormattedCart(req.user.id, {
+      deliveryMethod,
+      destinationState,
+      deliveryCharges,
+      discountAmount
+    });
     return res.json(cart);
   } catch (err: any) {
     return res.status(500).json({ error: 'Failed to fetch cart' });
+  }
+});
+
+app.get('/api/gst-settings', async (_req: Request, res: Response) => {
+  try {
+    const settings = await getEffectiveGstSettings();
+    return res.json(settings);
+  } catch {
+    return res.json({ defaultPricingMode: 'EXCLUSIVE', supplierState: getSupplierState() });
+  }
+});
+
+app.get('/api/admin/gst-settings', requireAdminMiddleware, async (_req: Request, res: Response) => {
+  try {
+    const settings = await getEffectiveGstSettings();
+    return res.json(settings);
+  } catch {
+    return res.status(500).json({ error: 'Failed to fetch GST settings' });
+  }
+});
+
+app.put('/api/admin/gst-settings', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const requestedMode = String(req.body?.defaultPricingMode || 'EXCLUSIVE').toUpperCase() === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE';
+    const requestedState = String(req.body?.supplierState || getSupplierState()).trim() || getSupplierState();
+    const val = { defaultPricingMode: requestedMode, supplierState: requestedState };
+    await prisma.siteSetting.upsert({
+      where: { key: 'gst_settings' },
+      create: { key: 'gst_settings', value: val },
+      update: { value: val }
+    });
+    return res.json(val);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update GST settings' });
+  }
+});
+
+app.post('/api/checkout/gst-preview', requireAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const deliveryMethodRaw = String(req.body?.deliveryMethod || '').toUpperCase();
+    const deliveryMethod = deliveryMethodRaw === 'STORE_PICKUP' ? 'STORE_PICKUP' : 'HOME_DELIVERY';
+    const destinationState = req.body?.destinationState || req.body?.state || null;
+    const deliveryCharges = deliveryMethod === 'STORE_PICKUP' ? 0 : Math.max(0, Number(req.body?.deliveryCharges || 0));
+    const clientItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    const couponCode = req.body?.couponCode ? String(req.body.couponCode).trim().toUpperCase() : null;
+
+    const cart = await getFormattedCart(req.user.id);
+    const activeItems = cart.items.length > 0
+      ? cart.items.map((ci: any) => ({
+          id: ci.productId,
+          name: ci.name,
+          quantity: ci.quantity,
+          unitPrice: ci.price || 0,
+          gstRate: Number(ci.taxPercentage ?? ci.product?.taxPercentage ?? 0)
+        }))
+      : clientItems.map((ci: any) => ({
+          id: ci.productId || ci.id,
+          name: ci.name || ci.title || 'Product',
+          quantity: Number(ci.quantity || 1),
+          unitPrice: Number(ci.unitPrice ?? ci.price ?? ci.product?.price ?? 0),
+          gstRate: Number(ci.taxPercentage ?? ci.product?.taxPercentage ?? 0)
+        }));
+
+    const subtotal = activeItems.reduce((sum: number, it: any) => sum + Number(it.unitPrice) * Number(it.quantity), 0);
+    let discountAmount = Math.max(0, Number(req.body?.discountAmount || 0));
+
+    if (couponCode) {
+      const dbCoupon = await prisma.coupon.findFirst({
+        where: { code: { equals: couponCode, mode: 'insensitive' } }
+      }).catch(() => null);
+      if (dbCoupon && dbCoupon.isActive) {
+        const now = new Date();
+        const isStarted = !dbCoupon.startDate || dbCoupon.startDate <= now;
+        const isNotExpired = !dbCoupon.endDate || dbCoupon.endDate >= now;
+        const isUnderLimit = !dbCoupon.usageLimit || dbCoupon.usageCount < dbCoupon.usageLimit;
+        const meetsMin = subtotal >= Number(dbCoupon.minOrderAmount || 0);
+        if (isStarted && isNotExpired && isUnderLimit && meetsMin) {
+          discountAmount =
+            dbCoupon.type === 'PERCENTAGE'
+              ? Math.round((subtotal * Number(dbCoupon.discountValue)) / 100)
+              : Math.round(Number(dbCoupon.discountValue));
+          if (dbCoupon.type === 'PERCENTAGE' && dbCoupon.maxDiscount !== null && dbCoupon.maxDiscount !== undefined) {
+            discountAmount = Math.min(discountAmount, Number(dbCoupon.maxDiscount));
+          }
+          discountAmount = Math.min(discountAmount, subtotal);
+        }
+      }
+    }
+
+    const gstSettings = await getEffectiveGstSettings();
+    const deliveryChargesPricingMode: GstPricingMode =
+      String(req.body?.deliveryChargesPricingMode || '').toUpperCase() === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE';
+    const gstBreakdown = calculateGstBreakdown({
+      items: activeItems,
+      discountAmount,
+      deliveryMethod,
+      deliveryCharges,
+      deliveryChargesPricingMode,
+      supplierState: gstSettings.supplierState,
+      destinationState: deliveryMethod === 'STORE_PICKUP' ? gstSettings.supplierState : (destinationState || gstSettings.supplierState),
+      defaultPricingMode: gstSettings.defaultPricingMode
+    });
+
+    return res.json(gstBreakdown);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to compute GST preview' });
   }
 });
 
@@ -5324,7 +5591,16 @@ app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(
       ? couponCode.trim().toUpperCase()
       : null;
 
-    const [resolvedAddr, dbCoupon, orderNumber] = await Promise.all([
+    const requestedDeliveryMethodRaw = String(req.body.deliveryMethod || '').toUpperCase();
+    const isStorePickupEarly =
+      requestedDeliveryMethodRaw === 'STORE_PICKUP' ||
+      req.body.selectedShippingOptionId === 'pickup-store' ||
+      req.body.shippingProvider === 'Store Pickup' ||
+      req.body.shippingProvider === 'Pickup from Store' ||
+      req.body.shippingProvider === 'pickup-store' ||
+      req.body.courierName === 'Pickup from Store';
+
+    const [resolvedAddr, dbCoupon, orderNumber, gstSettings] = await Promise.all([
       (async () => {
         let addr: any = null;
         if (addressId) {
@@ -5336,12 +5612,25 @@ app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(
         if (!addr) {
           addr = await prisma.address.findFirst({ where: { userId, isDefault: true } });
         }
+        if (!addr && isStorePickupEarly) {
+          addr = {
+            fullName: req.body.customerName || req.user?.name || 'Store Pickup Customer',
+            phone: req.body.phone || req.user?.phone || '',
+            email: req.body.email || req.user?.email || '',
+            addressLine1: 'Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar',
+            city: 'Hyderabad',
+            state: 'Telangana',
+            postalCode: '500090',
+            country: 'India'
+          };
+        }
         return addr;
       })(),
       normCouponCode
         ? prisma.coupon.findFirst({ where: { code: { equals: normCouponCode, mode: 'insensitive' } } }).catch(() => null)
         : Promise.resolve(null),
-      generateNextOrderNumber()
+      generateNextOrderNumber(),
+      getEffectiveGstSettings()
     ]);
 
     const shippingAddressData: any = resolvedAddr;
@@ -5351,7 +5640,7 @@ app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(
     }
 
     let subtotal = 0;
-    const orderItemsData = [];
+    const orderItemsData: any[] = [];
 
     // Batch-calculate options and variant prices for all cart items in a single query
     const checkoutPriceInputs = cart.items.map((ci: any) => {
@@ -5408,6 +5697,7 @@ app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(
         quantity: ci.quantity,
         total,
         subtotal: total,
+        taxPercentage: Number(p?.taxPercentage ?? 0),
         imageUrl: (p.images && p.images[0]?.url) || p.imageUrl || '',
         customizationImages: cartItemImages.length > 0 ? {
           create: cartItemImages.map((cImg: any, idx: number) => ({
@@ -5444,47 +5734,71 @@ app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(
       }
     }
 
-    const taxAmount = Math.round(
-      cart.items.reduce((total: number, ci: any) => {
-        const p = ci.product;
-        if (!p) return total;
-        const price = ci.variant ? Number(ci.variant.price) : Number(p.price);
-        const taxRate = Number(p.taxPercentage ?? 0);
-        return total + (price * ci.quantity * taxRate) / 100;
-      }, 0)
-    );
+    const isStorePickup = isStorePickupEarly;
+    const resolvedDeliveryMethod = isStorePickup ? 'STORE_PICKUP' : 'HOME_DELIVERY';
+    const resolvedGstMode: GstPricingMode = gstSettings.defaultPricingMode;
 
-    const selectedProvider = req.body.shippingProvider || (req.body.selectedShippingOptionId?.startsWith('nimbuspost') ? 'NimbusPost' : 'Delhivery');
-    let actualShippingFee: number;
+    const selectedProvider = isStorePickup
+      ? 'NEXRA Store'
+      : (req.body.shippingProvider || (req.body.selectedShippingOptionId?.startsWith('nimbuspost') ? 'NimbusPost' : 'Delhivery'));
+    let actualShippingFee = 0;
+    let shippingChargesPricingMode: GstPricingMode = 'EXCLUSIVE';
 
-    try {
-      actualShippingFee = await calculateServerShippingFee({
-        items: cart.items.map((ci: any) => ({
-          productId: ci.productId || ci.product?.id,
-          id: ci.product?.id,
-          quantity: ci.quantity,
-          product: ci.product
-        })),
-        destinationPincode: shippingAddressData?.postalCode || shippingAddressData?.pincode || req.body.destinationPincode || req.body.pincode || '',
-        paymentMethod: paymentMethod,
-        shippingProvider: selectedProvider,
-        courierName: req.body.courierName,
-        selectedShippingOptionId: req.body.selectedShippingOptionId,
-        shippingFee: typeof req.body.shippingFee === 'number' ? req.body.shippingFee : Number(req.body.shippingFee) || undefined,
-        orderValue: subtotal + taxAmount - discountAmount
-      });
-    } catch (error: any) {
-      return res.status(400).json({
-        error: error.message || 'Selected courier is unavailable.',
-        shippingDataConfigured: true
-      });
+    if (!isStorePickup) {
+      try {
+        const quote = await resolveServerShippingQuote({
+          items: cart.items.map((ci: any) => ({
+            productId: ci.productId || ci.product?.id,
+            id: ci.product?.id,
+            quantity: ci.quantity,
+            product: ci.product
+          })),
+          destinationPincode: shippingAddressData?.postalCode || shippingAddressData?.pincode || req.body.destinationPincode || req.body.pincode || '',
+          paymentMethod: paymentMethod,
+          shippingProvider: selectedProvider,
+          courierName: req.body.courierName,
+          selectedShippingOptionId: req.body.selectedShippingOptionId,
+          shippingFee: typeof req.body.shippingFee === 'number' ? req.body.shippingFee : Number(req.body.shippingFee) || undefined,
+          orderValue: Math.max(0, subtotal - discountAmount),
+          deliveryChargesPricingMode: String(req.body?.deliveryChargesPricingMode || '').toUpperCase() === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE'
+        });
+        actualShippingFee = quote.fee;
+        shippingChargesPricingMode = quote.deliveryChargesPricingMode;
+      } catch (error: any) {
+        return res.status(400).json({
+          error: error.message || 'Selected courier is unavailable.',
+          shippingDataConfigured: true
+        });
+      }
     }
 
-    const totalAmount = Math.max(0, subtotal + taxAmount + actualShippingFee - discountAmount);
+    const checkoutGst = calculateGstBreakdown({
+      items: orderItemsData.map((item: any) => ({
+        id: item.productId,
+        name: item.productTitle || 'Product',
+        quantity: item.quantity,
+        unitPrice: item.price,
+        gstRate: Number(item.taxPercentage ?? 0)
+      })),
+      discountAmount,
+      deliveryMethod: resolvedDeliveryMethod,
+      deliveryCharges: actualShippingFee,
+      deliveryChargesPricingMode: shippingChargesPricingMode,
+      supplierState: gstSettings.supplierState,
+      destinationState: isStorePickup ? gstSettings.supplierState : (shippingAddressData?.state || gstSettings.supplierState),
+      defaultPricingMode: resolvedGstMode
+    });
 
-    console.log(`[Checkout] Subtotal: ₹${subtotal}`);
-    console.log(`[Checkout] Shipping: ₹${actualShippingFee}`);
-    console.log(`[Checkout] Tax: ₹${taxAmount}`);
+    // Clean internal taxPercentage helper field before Prisma OrderItem create
+    const cleanOrderItemsData = orderItemsData.map(({ taxPercentage: _tp, ...rest }) => rest);
+
+    const taxAmount = checkoutGst.totalGstAmount;
+    const totalAmount = checkoutGst.finalPayableAmount;
+
+    console.log(`[Checkout] Delivery Method: ${resolvedDeliveryMethod} | POS: ${checkoutGst.placeOfSupplyState}`);
+    console.log(`[Checkout] Subtotal: ₹${checkoutGst.productSubtotal}`);
+    console.log(`[Checkout] Shipping: ₹${actualShippingFee} (Shipping GST: ₹${checkoutGst.deliveryGstAmount})`);
+    console.log(`[Checkout] Tax: ₹${taxAmount} (CGST: ₹${checkoutGst.cgstAmount}, SGST: ₹${checkoutGst.sgstAmount}, IGST: ₹${checkoutGst.igstAmount})`);
     console.log(`[Checkout] Discount: ₹${discountAmount}`);
     console.log(`[Checkout] Grand Total: ₹${totalAmount}`);
 
@@ -5583,8 +5897,17 @@ app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(
             subtotal,
             discountAmount,
             taxAmount,
-            shippingFee: actualShippingFee,
+            shippingFee: checkoutGst.deliveryCharges,
             totalAmount,
+            deliveryMethod: resolvedDeliveryMethod,
+            gstMode: checkoutGst.gstMode,
+            supplierState: checkoutGst.supplierState,
+            placeOfSupplyState: checkoutGst.placeOfSupplyState,
+            taxableAmount: checkoutGst.taxableAmount,
+            cgstAmount: checkoutGst.cgstAmount,
+            sgstAmount: checkoutGst.sgstAmount,
+            igstAmount: checkoutGst.igstAmount,
+            deliveryGstAmount: checkoutGst.deliveryGstAmount,
             shippingProvider: selectedProvider,
             couponCode: couponCode || null,
             couponId: appliedCouponId || null,
@@ -5592,10 +5915,11 @@ app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(
               ...shippingAddressData,
               fullName: shippingAddressData?.fullName || req.user.name || 'Valued Customer',
               email: shippingAddressData?.email || req.user.email || 'customer@store.com',
-              phone: shippingAddressData?.phone || req.user.phone || ''
+              phone: shippingAddressData?.phone || req.user.phone || '',
+              deliveryMethod: resolvedDeliveryMethod
             },
             items: {
-              create: orderItemsData
+              create: cleanOrderItemsData
             }
           },
           include: {
@@ -5853,10 +6177,27 @@ async function sendNewOrderNotificationEmail(orderInput: any, eventType: 'CREATE
               ` : ''}
               <tr>
                 <td style="padding: 4px 0; color: #64748b;">Shipping Fee:</td>
-                <td style="padding: 4px 0; text-align: right; font-weight: bold;">${Number(order.shippingFee) === 0 ? 'FREE' : `₹${Number(order.shippingFee).toLocaleString('en-IN')}`}</td>
+                <td style="padding: 4px 0; text-align: right; font-weight: bold;">${Number(order.shippingFee) === 0 ? 'FREE / ₹0' : `₹${Number(order.shippingFee).toLocaleString('en-IN')}`}</td>
               </tr>
               <tr>
-                <td style="padding: 4px 0; color: #64748b;">Tax / GST:</td>
+                <td style="padding: 4px 0; color: #64748b;">Taxable Amount:</td>
+                <td style="padding: 4px 0; text-align: right; font-weight: bold;">₹${Number(order.taxableAmount ?? order.subtotal ?? 0).toLocaleString('en-IN')}</td>
+              </tr>
+              ${Number(order.igstAmount || 0) > 0 ? `
+              <tr>
+                <td style="padding: 4px 0; color: #64748b;">IGST (${order.placeOfSupplyState || 'Inter-State'}):</td>
+                <td style="padding: 4px 0; text-align: right; font-weight: bold;">₹${Number(order.igstAmount).toLocaleString('en-IN')}</td>
+              </tr>` : `
+              <tr>
+                <td style="padding: 4px 0; color: #64748b;">CGST:</td>
+                <td style="padding: 4px 0; text-align: right; font-weight: bold;">₹${Number(order.cgstAmount ?? Number(order.taxAmount || 0) / 2).toLocaleString('en-IN')}</td>
+              </tr>
+              <tr>
+                <td style="padding: 4px 0; color: #64748b;">SGST:</td>
+                <td style="padding: 4px 0; text-align: right; font-weight: bold;">₹${Number(order.sgstAmount ?? Number(order.taxAmount || 0) / 2).toLocaleString('en-IN')}</td>
+              </tr>`}
+              <tr>
+                <td style="padding: 4px 0; color: #64748b;">Total Tax / GST:</td>
                 <td style="padding: 4px 0; text-align: right; font-weight: bold;">₹${Number(order.taxAmount || 0).toLocaleString('en-IN')}</td>
               </tr>
               <tr style="border-top: 2px solid #cbd5e1;">
@@ -6148,6 +6489,15 @@ const formatOrder = (o: any) => {
     discountAmount: discountValue,
     shippingFee: shippingFeeValue,
     shippingCharge: shippingFeeValue,
+    deliveryMethod: o.deliveryMethod || addr.deliveryMethod || (shippingProvider === 'NEXRA Store' ? 'STORE_PICKUP' : 'HOME_DELIVERY'),
+    gstMode: o.gstMode || 'EXCLUSIVE',
+    supplierState: o.supplierState || getSupplierState(),
+    placeOfSupplyState: o.placeOfSupplyState || addr.state || getSupplierState(),
+    taxableAmount: Number(o.taxableAmount ?? subtotalValue),
+    cgstAmount: Number(o.cgstAmount ?? 0),
+    sgstAmount: Number(o.sgstAmount ?? 0),
+    igstAmount: Number(o.igstAmount ?? 0),
+    deliveryGstAmount: Number(o.deliveryGstAmount ?? 0),
     items,
     orderStatus: o.status,
     shippingProvider,
@@ -6684,98 +7034,198 @@ function isCashfreeSimulatedAllowed(cfOrderId?: string, paymentId?: string, sign
 const handleCashfreeCreateOrder = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { amount, currency = 'INR', orderId, returnUrl } = req.body;
+    const lockKey = orderId ? `cf_create_order_${String(orderId)}` : `cf_create_user_${req.user?.id || 'anon'}`;
 
-    let effectiveAmount: number | null = null;
-    let targetOrderId = orderId;
-    let dbOrderRecord: any = null;
+    return await withKeyLock(lockKey, async () => {
+      let effectiveAmount: number | null = null;
+      let targetOrderId = orderId;
+      let dbOrderRecord: any = null;
 
-    if (targetOrderId) {
-      const dbOrder = await prisma.order.findUnique({ where: { id: targetOrderId } }).catch(() => null);
-      if (!dbOrder) {
-        return res.status(404).json({ error: 'Order not found' });
+      if (targetOrderId) {
+        const dbOrder = await prisma.order.findUnique({ where: { id: targetOrderId } }).catch(() => null);
+        if (!dbOrder) {
+          return res.status(404).json({ error: 'Order not found' });
+        }
+
+        // Enforce customer order ownership
+        const isUserAdmin = req.user?.role === 'ADMIN' || req.user?.isAdmin;
+        if (!isUserAdmin && req.user?.id && dbOrder.userId && dbOrder.userId !== req.user.id) {
+          return res.status(403).json({ error: 'Forbidden: You do not have permission to pay for this order' });
+        }
+
+        if (dbOrder.paymentStatus === 'PAID') {
+          return res.status(400).json({ error: 'This order has already been paid' });
+        }
+
+        dbOrderRecord = dbOrder;
+        if (dbOrder.totalAmount !== null && dbOrder.totalAmount !== undefined) {
+          effectiveAmount = Number(dbOrder.totalAmount);
+        }
       }
 
-      // Enforce customer order ownership
-      const isUserAdmin = req.user?.role === 'ADMIN' || req.user?.isAdmin;
-      if (!isUserAdmin && req.user?.id && dbOrder.userId && dbOrder.userId !== req.user.id) {
-        return res.status(403).json({ error: 'Forbidden: You do not have permission to pay for this order' });
+      // Fallback if no valid orderId: try finding user's latest PENDING order
+      if (effectiveAmount === null && req.user?.id) {
+        const pendingOrder = await prisma.order.findFirst({
+          where: { userId: req.user.id, paymentStatus: 'PENDING' },
+          orderBy: { createdAt: 'desc' }
+        }).catch(() => null);
+        if (pendingOrder && pendingOrder.totalAmount !== null && pendingOrder.totalAmount !== undefined) {
+          effectiveAmount = Number(pendingOrder.totalAmount);
+          targetOrderId = pendingOrder.id;
+          dbOrderRecord = pendingOrder;
+        }
       }
 
-      if (dbOrder.paymentStatus === 'PAID') {
-        return res.status(400).json({ error: 'This order has already been paid' });
+      // Fallback to client-provided amount only if no DB order exists
+      if (effectiveAmount === null) {
+        const rawNum = Number(amount);
+        if (!isNaN(rawNum) && rawNum > 0) {
+          effectiveAmount = rawNum;
+        }
       }
 
-      dbOrderRecord = dbOrder;
-      if (dbOrder.totalAmount !== null && dbOrder.totalAmount !== undefined) {
-        effectiveAmount = Number(dbOrder.totalAmount);
+      if (effectiveAmount === null || isNaN(effectiveAmount) || effectiveAmount < 1) {
+        return res.status(400).json({ error: 'Valid order amount (minimum ₹1) is required' });
       }
-    }
 
-    // Fallback if no valid orderId: try finding user's latest PENDING order
-    if (effectiveAmount === null && req.user?.id) {
-      const pendingOrder = await prisma.order.findFirst({
-        where: { userId: req.user.id, paymentStatus: 'PENDING' },
-        orderBy: { createdAt: 'desc' }
-      }).catch(() => null);
-      if (pendingOrder && pendingOrder.totalAmount !== null && pendingOrder.totalAmount !== undefined) {
-        effectiveAmount = Number(pendingOrder.totalAmount);
-        targetOrderId = pendingOrder.id;
-        dbOrderRecord = pendingOrder;
+      // Check/reuse active Cashfree PG session (and poll briefly if another instance holds a DB claim lock)
+      let currentGatewayOrderId = dbOrderRecord?.razorpayOrderId ? String(dbOrderRecord.razorpayOrderId) : '';
+      if (targetOrderId && currentGatewayOrderId.startsWith('cf_claim_')) {
+        for (let i = 0; i < 12; i++) {
+          await new Promise((r) => setTimeout(r, 180));
+          const polled = await prisma.order.findUnique({ where: { id: targetOrderId } }).catch(() => null);
+          currentGatewayOrderId = polled?.razorpayOrderId ? String(polled.razorpayOrderId) : '';
+          if (polled) dbOrderRecord = polled;
+          if (!currentGatewayOrderId.startsWith('cf_claim_')) break;
+        }
       }
-    }
 
-    // Fallback to client-provided amount only if no DB order exists
-    if (effectiveAmount === null) {
-      const rawNum = Number(amount);
-      if (!isNaN(rawNum) && rawNum > 0) {
-        effectiveAmount = rawNum;
+      if (
+        currentGatewayOrderId &&
+        !currentGatewayOrderId.startsWith('cf_sim_') &&
+        !currentGatewayOrderId.startsWith('cf_claim_')
+      ) {
+        const existingSession = await getCashfreeOrderSession(currentGatewayOrderId).catch(() => null);
+        if (existingSession?.paymentSessionId && existingSession.orderStatus === 'ACTIVE') {
+          return res.json({
+            id: existingSession.orderId,
+            order_id: existingSession.orderId,
+            cf_order_id: existingSession.orderId,
+            cashfreeOrderId: existingSession.orderId,
+            payment_session_id: existingSession.paymentSessionId,
+            paymentSessionId: existingSession.paymentSessionId,
+            environment: existingSession.environment,
+            amount: effectiveAmount,
+            currency,
+            isSimulated: false,
+            reusedSession: true
+          });
+        }
       }
-    }
 
-    if (effectiveAmount === null || isNaN(effectiveAmount) || effectiveAmount < 1) {
-      return res.status(400).json({ error: 'Valid order amount (minimum ₹1) is required' });
-    }
+      // Multi-instance DB-level atomic CAS claim before creating a new Cashfree PG Order
+      let claimToken = '';
+      if (targetOrderId) {
+        claimToken = `cf_claim_${crypto.randomUUID()}`;
+        const claimFilter =
+          currentGatewayOrderId && !currentGatewayOrderId.startsWith('cf_claim_')
+            ? { OR: [{ razorpayOrderId: null }, { razorpayOrderId: currentGatewayOrderId }] }
+            : { razorpayOrderId: null };
 
-    const originHeader = (req.headers.origin || process.env.FRONTEND_URL || process.env.APP_URL || '').replace(/\/$/, '');
-    const resolvedReturnUrl =
-      typeof returnUrl === 'string' && returnUrl.startsWith('http')
-        ? returnUrl
-        : originHeader
-        ? `${originHeader}/?cashfree_order_id={order_id}&db_order_id=${encodeURIComponent(targetOrderId || '')}`
-        : undefined;
+        const claimRes = await prisma.order.updateMany({
+          where: {
+            id: targetOrderId,
+            paymentStatus: { not: 'PAID' },
+            ...claimFilter
+          },
+          data: { razorpayOrderId: claimToken }
+        });
 
-    const shipAddr: any = dbOrderRecord?.shippingAddress || {};
-    const cfOrder = await createCashfreeOrder({
-      dbOrderId: targetOrderId,
-      orderNumber: dbOrderRecord?.orderNumber,
-      amount: effectiveAmount,
-      currency,
-      customerId: req.user?.id || dbOrderRecord?.userId,
-      customerName: shipAddr?.fullName || req.user?.name,
-      customerEmail: shipAddr?.email || req.user?.email,
-      customerPhone: shipAddr?.phone || req.user?.phone,
-      returnUrl: resolvedReturnUrl,
-      note: `NEXRA 3D Order ${dbOrderRecord?.orderNumber || targetOrderId || ''}`
-    });
+        if (claimRes.count === 0) {
+          // Another instance won the DB lease or settled the order — poll briefly for its Cashfree session
+          for (let i = 0; i < 12; i++) {
+            await new Promise((r) => setTimeout(r, 180));
+            const winner = await prisma.order.findUnique({ where: { id: targetOrderId } }).catch(() => null);
+            if (!winner) break;
+            if (winner.paymentStatus === 'PAID') {
+              return res.status(400).json({ error: 'This order has already been paid' });
+            }
+            const winnerCfId = winner.razorpayOrderId ? String(winner.razorpayOrderId) : '';
+            if (winnerCfId && !winnerCfId.startsWith('cf_claim_') && !winnerCfId.startsWith('cf_sim_')) {
+              const winnerSession = await getCashfreeOrderSession(winnerCfId).catch(() => null);
+              if (winnerSession?.paymentSessionId && winnerSession.orderStatus === 'ACTIVE') {
+                return res.json({
+                  id: winnerSession.orderId,
+                  order_id: winnerSession.orderId,
+                  cf_order_id: winnerSession.orderId,
+                  cashfreeOrderId: winnerSession.orderId,
+                  payment_session_id: winnerSession.paymentSessionId,
+                  paymentSessionId: winnerSession.paymentSessionId,
+                  environment: winnerSession.environment,
+                  amount: effectiveAmount,
+                  currency,
+                  isSimulated: false,
+                  reusedSession: true
+                });
+              }
+            }
+          }
+          return res.status(409).json({ error: 'Payment session creation already in progress. Please retry in a moment.' });
+        }
+      }
 
-    if (targetOrderId) {
-      await prisma.order.update({
-        where: { id: targetOrderId },
-        data: { razorpayOrderId: cfOrder.orderId }
-      }).catch(() => {});
-    }
+      const originHeader = (req.headers.origin || process.env.FRONTEND_URL || process.env.APP_URL || '').replace(/\/$/, '');
+      const resolvedReturnUrl =
+        typeof returnUrl === 'string' && returnUrl.startsWith('http')
+          ? returnUrl
+          : originHeader
+          ? `${originHeader}/?cashfree_order_id={order_id}&db_order_id=${encodeURIComponent(targetOrderId || '')}`
+          : undefined;
 
-    return res.json({
-      id: cfOrder.orderId,
-      order_id: cfOrder.orderId,
-      cf_order_id: cfOrder.cfOrderId,
-      cashfreeOrderId: cfOrder.orderId,
-      payment_session_id: cfOrder.paymentSessionId,
-      paymentSessionId: cfOrder.paymentSessionId,
-      environment: cfOrder.environment,
-      amount: cfOrder.amount,
-      currency: cfOrder.currency,
-      isSimulated: cfOrder.isSimulated
+      const shipAddr: any = dbOrderRecord?.shippingAddress || {};
+      let cfOrder: any;
+      try {
+        cfOrder = await createCashfreeOrder({
+          dbOrderId: targetOrderId,
+          orderNumber: dbOrderRecord?.orderNumber,
+          amount: effectiveAmount,
+          currency,
+          customerId: req.user?.id || dbOrderRecord?.userId,
+          customerName: shipAddr?.fullName || req.user?.name,
+          customerEmail: shipAddr?.email || req.user?.email,
+          customerPhone: shipAddr?.phone || req.user?.phone,
+          returnUrl: resolvedReturnUrl,
+          note: `NEXRA 3D Order ${dbOrderRecord?.orderNumber || targetOrderId || ''}`
+        });
+      } catch (cfErr) {
+        if (targetOrderId && claimToken) {
+          await prisma.order.updateMany({
+            where: { id: targetOrderId, razorpayOrderId: claimToken },
+            data: { razorpayOrderId: currentGatewayOrderId && !currentGatewayOrderId.startsWith('cf_claim_') ? currentGatewayOrderId : null }
+          }).catch(() => {});
+        }
+        throw cfErr;
+      }
+
+      if (targetOrderId) {
+        await prisma.order.updateMany({
+          where: claimToken ? { id: targetOrderId, razorpayOrderId: claimToken } : { id: targetOrderId },
+          data: { razorpayOrderId: cfOrder.orderId }
+        }).catch(() => {});
+      }
+
+      return res.json({
+        id: cfOrder.orderId,
+        order_id: cfOrder.orderId,
+        cf_order_id: cfOrder.cfOrderId,
+        cashfreeOrderId: cfOrder.orderId,
+        payment_session_id: cfOrder.paymentSessionId,
+        paymentSessionId: cfOrder.paymentSessionId,
+        environment: cfOrder.environment,
+        amount: cfOrder.amount,
+        currency: cfOrder.currency,
+        isSimulated: cfOrder.isSimulated
+      });
     });
   } catch (err: any) {
     console.error('Error creating Cashfree order:', err);
@@ -6808,6 +7258,45 @@ async function incrementCouponUsageForOrder(order: any, previousPaymentStatus?: 
     }
   } catch (err) {
     console.warn(`[Coupon Usage Warning] Could not increment usageCount for order ${order.id}:`, err);
+  }
+}
+
+async function upsertSettledPaymentRecord(
+  order: any,
+  cfOrderId: string | null | undefined,
+  cfPaymentId: string | null | undefined,
+  amountRupees: number
+) {
+  if (!order?.id) return;
+  try {
+    const cleanTxId = cfPaymentId ? String(cfPaymentId).trim() : null;
+    await prisma.payment.upsert({
+      where: { orderId: order.id },
+      create: {
+        orderId: order.id,
+        userId: order.userId || null,
+        paymentMethod: order.paymentMethod || 'CASHFREE',
+        paymentGateway: 'CASHFREE',
+        transactionId: cleanTxId,
+        razorpayOrderId: cfOrderId || order.razorpayOrderId || null,
+        razorpayPaymentId: cleanTxId,
+        amount: amountRupees,
+        currency: 'INR',
+        paymentStatus: 'PAID',
+        paidAt: new Date()
+      },
+      update: {
+        paymentGateway: 'CASHFREE',
+        ...(cleanTxId ? { transactionId: cleanTxId, razorpayPaymentId: cleanTxId } : {}),
+        ...(cfOrderId ? { razorpayOrderId: cfOrderId } : {}),
+        paymentStatus: 'PAID',
+        paidAt: new Date()
+      }
+    });
+  } catch (err: any) {
+    if (err?.code !== 'P2002') {
+      console.warn(`[Payment Record Warning] Could not upsert payment for order ${order.id}:`, err?.message || err);
+    }
   }
 }
 
@@ -6846,107 +7335,125 @@ const handleCashfreeVerifyPayment = async (req: AuthenticatedRequest, res: Respo
       });
     }
 
-    if (existingOrder) {
-      const isUserAdmin = req.user?.role === 'ADMIN' || req.user?.isAdmin;
-      if (!isUserAdmin && req.user?.id && existingOrder.userId !== req.user.id) {
-        return res.status(403).json({
-          success: false,
-          error: 'Forbidden: You cannot verify payments for another customer’s order'
-        });
-      }
-
-      if (existingOrder.paymentStatus === 'PAID') {
-        const alreadyPaid = await prisma.order.findUnique({
-          where: { id: existingOrder.id },
-          include: { items: { include: { product: true } }, user: true, shipment: true }
+    const lockKey = existingOrder ? `order_verify_${existingOrder.id}` : `order_verify_cf_${effectiveCfOrderId}`;
+    return await withKeyLock(lockKey, async () => {
+      if (existingOrder) {
+        const freshOrder = await prisma.order.findUnique({
+          where: { id: existingOrder.id }
         }).catch(() => existingOrder);
-        return res.json({
-          success: true,
-          message: 'Order payment is already verified',
-          cashfree_order_id: effectiveCfOrderId,
-          cashfree_payment_id: existingOrder.razorpayPaymentId || cashfree_payment_id || cfPaymentId,
-          order: alreadyPaid
-        });
+        if (freshOrder) existingOrder = freshOrder;
+
+        const isUserAdmin = req.user?.role === 'ADMIN' || req.user?.isAdmin;
+        if (!isUserAdmin && req.user?.id && existingOrder.userId !== req.user.id) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: You cannot verify payments for another customer’s order'
+          });
+        }
+
+        if (existingOrder.paymentStatus === 'PAID') {
+          const alreadyPaid = await prisma.order.findUnique({
+            where: { id: existingOrder.id },
+            include: { items: { include: { product: true } }, user: true, shipment: true }
+          }).catch(() => existingOrder);
+          return res.json({
+            success: true,
+            message: 'Order payment is already verified',
+            cashfree_order_id: effectiveCfOrderId,
+            cashfree_payment_id: existingOrder.razorpayPaymentId || cashfree_payment_id || cfPaymentId,
+            order: alreadyPaid ? formatOrder(alreadyPaid) : alreadyPaid
+          });
+        }
       }
-    }
 
-    const cfg = getCashfreeConfig();
-    let verifiedPaymentId = cashfree_payment_id || cfPaymentId || '';
-    let isVerified = false;
+      const cfg = getCashfreeConfig();
+      let verifiedPaymentId = cashfree_payment_id || cfPaymentId || '';
+      let isVerified = false;
 
-    if (cfg.isConfigured && !isCashfreeSimulatedAllowed(effectiveCfOrderId, verifiedPaymentId, signature)) {
-      const cfCheck = await verifyCashfreeOrderPayment(effectiveCfOrderId);
-      if (cfCheck.isPaid) {
+      if (cfg.isConfigured && !isCashfreeSimulatedAllowed(effectiveCfOrderId, verifiedPaymentId, signature)) {
+        const cfCheck = await verifyCashfreeOrderPayment(effectiveCfOrderId);
+        if (cfCheck.isPaid) {
+          if (
+            existingOrder &&
+            !isCashfreeAmountMatching(cfCheck.amount, Number(existingOrder.totalAmount), false)
+          ) {
+            return res.status(400).json({
+              success: false,
+              error: 'Cashfree paid amount does not match the expected order total.'
+            });
+          }
+          isVerified = true;
+          if (cfCheck.paymentId) verifiedPaymentId = cfCheck.paymentId;
+        } else {
+          return res.status(400).json({
+            success: false,
+            error: `Cashfree payment not confirmed yet (Gateway status: ${cfCheck.orderStatus}).`
+          });
+        }
+      } else if (isCashfreeSimulatedAllowed(effectiveCfOrderId, verifiedPaymentId, signature)) {
         isVerified = true;
-        if (cfCheck.paymentId) verifiedPaymentId = cfCheck.paymentId;
+        if (!verifiedPaymentId) {
+          verifiedPaymentId = `cf_pay_sim_${Date.now()}`;
+        }
       } else {
         return res.status(400).json({
           success: false,
-          error: `Cashfree payment not confirmed yet (Gateway status: ${cfCheck.orderStatus}).`
+          error: 'Cashfree gateway verification failed or credentials missing.'
         });
       }
-    } else if (isCashfreeSimulatedAllowed(effectiveCfOrderId, verifiedPaymentId, signature)) {
-      isVerified = true;
-      if (!verifiedPaymentId) {
-        verifiedPaymentId = `cf_pay_sim_${Date.now()}`;
+
+      if (!isVerified) {
+        return res.status(400).json({
+          success: false,
+          error: 'Payment verification failed.'
+        });
       }
-    } else {
-      return res.status(400).json({
-        success: false,
-        error: 'Cashfree gateway verification failed or credentials missing.'
-      });
-    }
 
-    if (!isVerified) {
-      return res.status(400).json({
-        success: false,
-        error: 'Payment verification failed.'
-      });
-    }
+      let updatedOrder = null;
+      if (existingOrder) {
+        const prevPaymentStatus = existingOrder.paymentStatus;
+        const claim = await prisma.order.updateMany({
+          where: { id: existingOrder.id, paymentStatus: { not: 'PAID' } },
+          data: {
+            status: 'CONFIRMED',
+            paymentStatus: 'PAID',
+            razorpayOrderId: effectiveCfOrderId,
+            razorpayPaymentId: verifiedPaymentId,
+            razorpaySignature: signature || 'cashfree_verified'
+          }
+        }).catch(() => ({ count: 0 }));
 
-    let updatedOrder = null;
-    if (existingOrder) {
-      const prevPaymentStatus = existingOrder.paymentStatus;
+        updatedOrder = await prisma.order.findUnique({
+          where: { id: existingOrder.id },
+          include: { items: { include: { product: true } }, user: true, shipment: true }
+        }).catch(() => null);
 
-      updatedOrder = await prisma.order.update({
-        where: { id: existingOrder.id },
-        data: {
-          status: 'CONFIRMED',
-          paymentStatus: 'PAID',
-          razorpayOrderId: effectiveCfOrderId,
-          razorpayPaymentId: verifiedPaymentId,
-          razorpaySignature: signature || 'cashfree_verified'
-        },
-        include: { items: { include: { product: true } }, user: true, shipment: true }
-      }).catch((updateErr) => {
-        console.error('[Cashfree Verify Update Failed]:', updateErr);
-        return null;
-      });
+        if (updatedOrder && claim.count > 0) {
+          await upsertSettledPaymentRecord(updatedOrder, effectiveCfOrderId, verifiedPaymentId, Number(updatedOrder.totalAmount));
+          if (updatedOrder.couponId || updatedOrder.couponCode) {
+            incrementCouponUsageForOrder(updatedOrder, prevPaymentStatus).catch(() => {});
+          }
 
-      if (updatedOrder) {
-        if (updatedOrder.couponId || updatedOrder.couponCode) {
-          incrementCouponUsageForOrder(updatedOrder, prevPaymentStatus).catch(() => {});
+          const shipmentPromise = autoProcessShipment(updatedOrder, updatedOrder.shippingProvider).catch(() => null);
+          const processed = await Promise.race([
+            shipmentPromise,
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+          ]);
+          if (processed) updatedOrder = processed;
+
+          sendNewOrderNotificationEmail(updatedOrder, 'PAID').catch((e) => {
+            console.error('[Payment Notification Email Failed]', e);
+          });
         }
-
-        const shipmentPromise = autoProcessShipment(updatedOrder, updatedOrder.shippingProvider).catch(() => null);
-        const processed = await Promise.race([
-          shipmentPromise,
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
-        ]);
-        if (processed) updatedOrder = processed;
-
-        sendNewOrderNotificationEmail(updatedOrder, 'PAID').catch((e) => {
-          console.error('[Payment Notification Email Failed]', e);
-        });
       }
-    }
 
-    return res.json({
-      success: true,
-      message: 'Cashfree payment verified and order confirmed successfully',
-      cashfree_order_id: effectiveCfOrderId,
-      cashfree_payment_id: verifiedPaymentId,
-      order: updatedOrder ? formatOrder(updatedOrder) : updatedOrder
+      return res.json({
+        success: true,
+        message: 'Cashfree payment verified and order confirmed successfully',
+        cashfree_order_id: effectiveCfOrderId,
+        cashfree_payment_id: verifiedPaymentId,
+        order: updatedOrder ? formatOrder(updatedOrder) : updatedOrder
+      });
     });
   } catch (err: any) {
     console.error('Verify Cashfree payment error:', err);
@@ -6966,12 +7473,18 @@ app.post(
   handleCashfreeVerifyPayment
 );
 
-// Cashfree Webhook Handler with HMAC-SHA256 Base64 Signature Verification
+// Cashfree Webhook Handler with HMAC-SHA256 Base64 Signature Verification, Idempotency & Exact Integer-Paise Validation
 app.post(['/api/payments/cashfree/webhook', '/api/webhooks/cashfree'], async (req: Request, res: Response) => {
   const signature = (req.headers['x-webhook-signature'] as string) || '';
   const timestamp = (req.headers['x-webhook-timestamp'] as string) || '';
-  const rawBody = (req as any).rawBody || JSON.stringify(req.body);
+  const rawBodyBuf = (req as any).rawBody;
 
+  if (isStrictProductionMode() && !Buffer.isBuffer(rawBodyBuf)) {
+    console.warn('[Cashfree Webhook Warning] Raw request buffer missing in production');
+    return res.status(400).json({ error: 'Raw webhook payload is required for signature verification' });
+  }
+
+  const rawBody: Buffer | string = Buffer.isBuffer(rawBodyBuf) ? rawBodyBuf : JSON.stringify(req.body);
   const isValid = verifyCashfreeWebhookSignature(rawBody, signature, timestamp);
   if (!isValid) {
     console.warn('[Cashfree Webhook Warning] Webhook signature verification failed');
@@ -7006,69 +7519,177 @@ app.post(['/api/payments/cashfree/webhook', '/api/webhooks/cashfree'], async (re
         data?.link_status ||
         ''
     ).toUpperCase();
-    const isSuccessEvent =
-      eventType.includes('PAYMENT_SUCCESS') ||
-      paymentStatusStr === 'SUCCESS' ||
-      paymentStatusStr === 'PAID';
 
-    if (isSuccessEvent) {
-      if (cfOrderId) {
-        const order = await prisma.order.findFirst({
-          where: { razorpayOrderId: cfOrderId }
-        });
+    const paidAmountRaw =
+      paymentEntity?.payment_amount ??
+      orderEntity?.order_amount ??
+      linkEntity?.link_amount_paid ??
+      linkEntity?.link_amount ??
+      data?.amount ??
+      null;
+    const paidAmountRupees = paidAmountRaw !== null && paidAmountRaw !== undefined ? Number(paidAmountRaw) : null;
 
-        if (order && order.paymentStatus !== 'PAID') {
-          const prevStatus = order.paymentStatus;
-          const updated = await prisma.order.update({
-            where: { id: order.id },
-            data: {
-              status: 'CONFIRMED',
-              paymentStatus: 'PAID',
-              razorpayPaymentId: cfPaymentId || order.razorpayPaymentId
-            },
-            include: { items: { include: { product: true } }, user: true, shipment: true }
-          });
-          await incrementCouponUsageForOrder(updated, prevStatus);
-          await autoProcessShipment(updated.id, updated.shippingProvider);
-          sendNewOrderNotificationEmail(updated, 'PAID').catch(() => {});
-        }
-      }
+    // Exclude retry timestamp from deterministic digest so Cashfree retries with updated timestamps are deduplicated
+    const headerEventId = String(req.headers['x-webhook-id'] || req.body?.event_id || '').trim();
+    const deterministicDigest = crypto
+      .createHash('sha256')
+      .update(
+        `${eventType}|${cfOrderId || ''}|${cfLinkId || ''}|${cfLinkNumericId || ''}|${cfPaymentId || ''}|${paymentStatusStr}|${paidAmountRaw ?? ''}`
+      )
+      .digest('hex')
+      .slice(0, 32);
+    const eventKey = headerEventId || `${eventType || 'CF_EVENT'}_${cfPaymentId || cfOrderId || cfLinkId || 'ANON'}_${deterministicDigest}`;
 
-      if (cfOrderId || cfLinkId || cfLinkNumericId || customOrderIdFromNotes) {
-        const customOrder = await (prisma as any).customOrder.findFirst({
-          where: {
-            OR: [
-              ...(cfOrderId ? [{ razorpayOrderId: cfOrderId }, { razorpayQrId: cfOrderId }] : []),
-              ...(cfLinkId ? [{ razorpayQrId: cfLinkId }, { razorpayOrderId: cfLinkId }] : []),
-              ...(cfLinkNumericId ? [{ razorpayOrderId: cfLinkNumericId }] : []),
-              ...(customOrderIdFromNotes ? [{ id: customOrderIdFromNotes }] : [])
-            ]
+    return await withKeyLock(`cf_webhook_${eventKey}`, async () => {
+      // Multi-instance DB-level event claim via UNIQUE eventKey BEFORE executing any payment side effects
+      let claimedEventRowId: string | null = null;
+      try {
+        const createdEvt = await (prisma as any).cashfreeWebhookEvent?.create({
+          data: {
+            eventKey,
+            eventType: eventType || 'UNKNOWN',
+            orderId: cfOrderId,
+            customOrderId: customOrderIdFromNotes,
+            cfPaymentId,
+            amount: paidAmountRupees,
+            status: 'PROCESSING',
+            payload: req.body
           }
         });
-        if (customOrder && customOrder.paymentStatus !== 'PAID') {
-          await (prisma as any).customOrder.update({
-            where: { id: customOrder.id },
-            data: {
-              paymentStatus: 'PAID',
-              paidAt: new Date()
-            }
-          });
-          console.log(`[Cashfree Webhook] Custom order ${customOrder.id} marked as PAID via ${eventType}`);
+        claimedEventRowId = createdEvt?.id || null;
+      } catch (claimErr: any) {
+        if (claimErr?.code === 'P2002') {
+          return res.json({ status: 'ok', duplicate: true, eventKey });
         }
+        throw claimErr;
       }
-    } else if (eventType.includes('PAYMENT_FAILED') && cfOrderId) {
-      const order = await prisma.order.findFirst({
-        where: { razorpayOrderId: cfOrderId }
-      });
-      if (order && order.paymentStatus !== 'PAID') {
-        await prisma.order.update({
-          where: { id: order.id },
-          data: { paymentStatus: 'FAILED' }
-        });
-      }
-    }
 
-    return res.json({ status: 'ok' });
+      const isSuccessEvent =
+        eventType.includes('PAYMENT_SUCCESS') ||
+        paymentStatusStr === 'SUCCESS' ||
+        paymentStatusStr === 'PAID';
+
+      let matchedOrderId: string | null = null;
+      let matchedCustomOrderId: string | null = null;
+      let processedStatus = 'PROCESSED';
+
+      try {
+        if (isSuccessEvent) {
+          if (cfOrderId) {
+            await withKeyLock(`order_verify_cf_${cfOrderId}`, async () => {
+              const order = await prisma.order.findFirst({
+                where: { razorpayOrderId: cfOrderId }
+              });
+
+              if (order) {
+                matchedOrderId = order.id;
+                if (!isCashfreeAmountMatching(paidAmountRupees, Number(order.totalAmount), true)) {
+                  processedStatus = 'AMOUNT_MISMATCH';
+                  console.warn(
+                    `[Cashfree Webhook] Order ${order.id} amount mismatch: got ₹${paidAmountRupees}, expected ₹${order.totalAmount}`
+                  );
+                } else if (order.paymentStatus !== 'PAID') {
+                  const prevStatus = order.paymentStatus;
+                  const claim = await prisma.order.updateMany({
+                    where: { id: order.id, paymentStatus: { not: 'PAID' } },
+                    data: {
+                      status: 'CONFIRMED',
+                      paymentStatus: 'PAID',
+                      razorpayPaymentId: cfPaymentId || order.razorpayPaymentId
+                    }
+                  });
+                  if (claim.count > 0) {
+                    const updated = await prisma.order.findUnique({
+                      where: { id: order.id },
+                      include: { items: { include: { product: true } }, user: true, shipment: true }
+                    });
+                    if (updated) {
+                      await upsertSettledPaymentRecord(updated, cfOrderId, cfPaymentId, Number(updated.totalAmount));
+                      await incrementCouponUsageForOrder(updated, prevStatus);
+                      await autoProcessShipment(updated.id, updated.shippingProvider);
+                      sendNewOrderNotificationEmail(updated, 'PAID').catch(() => {});
+                    }
+                  }
+                }
+              }
+            });
+          }
+
+          if (cfOrderId || cfLinkId || cfLinkNumericId || customOrderIdFromNotes) {
+            const customOrder = await (prisma as any).customOrder.findFirst({
+              where: {
+                OR: [
+                  ...(cfOrderId ? [{ cashfreeOrderId: cfOrderId }, { razorpayOrderId: cfOrderId }, { razorpayQrId: cfOrderId }] : []),
+                  ...(cfLinkId ? [{ cashfreeLinkId: cfLinkId }, { razorpayQrId: cfLinkId }, { razorpayOrderId: cfLinkId }] : []),
+                  ...(cfLinkNumericId ? [{ cashfreeOrderId: cfLinkNumericId }, { razorpayOrderId: cfLinkNumericId }] : []),
+                  ...(customOrderIdFromNotes ? [{ id: customOrderIdFromNotes }] : [])
+                ]
+              }
+            });
+            if (customOrder) {
+              await withKeyLock(`custom_pay_${customOrder.id}`, async () => {
+                matchedCustomOrderId = customOrder.id;
+                const expectedCustomAmount = Number(customOrder.finalPayableAmount ?? customOrder.amount ?? 0);
+                if (!isCashfreeAmountMatching(paidAmountRupees, expectedCustomAmount, true)) {
+                  processedStatus = 'AMOUNT_MISMATCH';
+                  console.warn(
+                    `[Cashfree Webhook] CustomOrder ${customOrder.id} amount mismatch: got ₹${paidAmountRupees}, expected ₹${expectedCustomAmount}`
+                  );
+                } else if (customOrder.paymentStatus !== 'PAID') {
+                  await (prisma as any).customOrder.updateMany({
+                    where: { id: customOrder.id, paymentStatus: { not: 'PAID' } },
+                    data: {
+                      paymentStatus: 'PAID',
+                      paidAt: new Date(),
+                      cashfreePaymentId: cfPaymentId || customOrder.cashfreePaymentId || null,
+                      cashfreeOrderId: cfOrderId || customOrder.cashfreeOrderId || null,
+                      updatedAt: new Date()
+                    }
+                  });
+                  console.log(`[Cashfree Webhook] Custom order ${customOrder.id} marked as PAID via ${eventType}`);
+                }
+              });
+            }
+          }
+        } else if (eventType.includes('PAYMENT_FAILED') && cfOrderId) {
+          const order = await prisma.order.findFirst({
+            where: { razorpayOrderId: cfOrderId }
+          });
+          if (order && order.paymentStatus !== 'PAID') {
+            matchedOrderId = order.id;
+            await prisma.order.updateMany({
+              where: { id: order.id, paymentStatus: { not: 'PAID' } },
+              data: { paymentStatus: 'FAILED' }
+            });
+          }
+        }
+
+        if (claimedEventRowId) {
+          await (prisma as any).cashfreeWebhookEvent?.update({
+            where: { id: claimedEventRowId },
+            data: {
+              orderId: matchedOrderId,
+              customOrderId: matchedCustomOrderId,
+              status: processedStatus,
+              processedAt: new Date()
+            }
+          }).catch(() => {});
+        }
+      } catch (processingErr) {
+        if (claimedEventRowId) {
+          await (prisma as any).cashfreeWebhookEvent?.delete({
+            where: { id: claimedEventRowId }
+          }).catch(() => {});
+        }
+        throw processingErr;
+      }
+
+      if (processedStatus === 'AMOUNT_MISMATCH') {
+        return res.status(400).json({ error: 'Payment amount mismatch' });
+      }
+
+      return res.json({ status: 'ok' });
+    });
   } catch (err: any) {
     console.error('[Cashfree Webhook Error]:', err);
     return res.status(500).json({ error: 'Webhook processing error' });
@@ -7897,8 +8518,8 @@ app.get('/api/banners', async (req: Request, res: Response) => {
 });
 
 export function isRealCashfreeCustomOrder(ord: any): boolean {
-  const qrId = String(ord?.razorpayQrId || '').trim();
-  const ordId = String(ord?.razorpayOrderId || '').trim();
+  const qrId = String(ord?.cashfreeLinkId || ord?.razorpayQrId || '').trim();
+  const ordId = String(ord?.cashfreeOrderId || ord?.razorpayOrderId || '').trim();
   const hasRealQr = Boolean(qrId && !qrId.startsWith('qr_sim_') && !qrId.startsWith('cflink_sim_'));
   const hasRealOrd = Boolean(ordId && !ordId.startsWith('cf_sim_') && !ordId.startsWith('order_sim_'));
   return hasRealQr || hasRealOrd;
@@ -7940,7 +8561,12 @@ export async function autoReconcilePendingCustomOrders(): Promise<void> {
     const awaitingOrders = await (prisma as any).customOrder.findMany({
       where: {
         paymentStatus: { in: ['AWAITING_PAYMENT', 'EXPIRED'] },
-        OR: [{ razorpayQrId: { not: null } }, { razorpayOrderId: { not: null } }]
+        OR: [
+          { razorpayQrId: { not: null } },
+          { razorpayOrderId: { not: null } },
+          { cashfreeLinkId: { not: null } },
+          { cashfreeOrderId: { not: null } }
+        ]
       },
       take: 20,
       orderBy: { createdAt: 'desc' }
@@ -7952,13 +8578,20 @@ export async function autoReconcilePendingCustomOrders(): Promise<void> {
       awaitingOrders.map(async (ord: any) => {
         if (isRealCashfreeCustomOrder(ord)) {
           try {
-            const check = await checkCashfreeCustomOrderPayment(ord.razorpayQrId, ord.razorpayOrderId);
-            if (check.isPaid) {
-              await (prisma as any).customOrder.update({
-                where: { id: ord.id },
+            const check = await checkCashfreeCustomOrderPayment(
+              ord.cashfreeLinkId || ord.razorpayQrId,
+              ord.cashfreeOrderId || ord.razorpayOrderId
+            );
+            const expectedAmount = Number(ord.finalPayableAmount ?? ord.amount ?? 0);
+            const amountValid = isCashfreeAmountMatching(check.amount, expectedAmount, false);
+
+            if (check.isPaid && amountValid) {
+              await (prisma as any).customOrder.updateMany({
+                where: { id: ord.id, paymentStatus: { not: 'PAID' } },
                 data: {
                   paymentStatus: 'PAID',
                   paidAt: ord.paidAt || new Date().toISOString(),
+                  cashfreePaymentId: check.paymentId || ord.cashfreePaymentId || null,
                   updatedAt: new Date().toISOString()
                 }
               });
@@ -7993,13 +8626,20 @@ export async function autoExpirePendingCustomOrders(): Promise<void> {
       expiredOrders.map(async (ord: any) => {
         if (isRealCashfreeCustomOrder(ord)) {
           try {
-            const check = await checkCashfreeCustomOrderPayment(ord.razorpayQrId, ord.razorpayOrderId);
-            if (check.isPaid) {
-              await (prisma as any).customOrder.update({
-                where: { id: ord.id },
+            const check = await checkCashfreeCustomOrderPayment(
+              ord.cashfreeLinkId || ord.razorpayQrId,
+              ord.cashfreeOrderId || ord.razorpayOrderId
+            );
+            const expectedAmount = Number(ord.finalPayableAmount ?? ord.amount ?? 0);
+            const amountValid = isCashfreeAmountMatching(check.amount, expectedAmount, false);
+
+            if (check.isPaid && amountValid) {
+              await (prisma as any).customOrder.updateMany({
+                where: { id: ord.id, paymentStatus: { not: 'PAID' } },
                 data: {
                   paymentStatus: 'PAID',
                   paidAt: new Date().toISOString(),
+                  cashfreePaymentId: check.paymentId || ord.cashfreePaymentId || null,
                   updatedAt: new Date().toISOString()
                 }
               });
@@ -8074,6 +8714,15 @@ app.get('/api/admin/analytics', requireAdminMiddleware, async (req: Request, res
         select: {
           id: true,
           amount: true,
+          finalPayableAmount: true,
+          productSubtotal: true,
+          discountAmount: true,
+          deliveryCharges: true,
+          taxableAmount: true,
+          cgstAmount: true,
+          sgstAmount: true,
+          igstAmount: true,
+          totalGstAmount: true,
           paymentStatus: true,
           createdAt: true
         }
@@ -8090,11 +8739,56 @@ app.get('/api/admin/analytics', requireAdminMiddleware, async (req: Request, res
     // Custom Orders (QR) Analytics - Kept strictly separate from Direct Orders
     const totalCustomOrders = customOrders.length;
     const paidCustomOrders = customOrders.filter((co: any) => co.paymentStatus === 'PAID');
+    const awaitingCustomOrders = customOrders.filter((co: any) => co.paymentStatus === 'AWAITING_PAYMENT');
     const customOrdersPaidCount = paidCustomOrders.length;
-    // Business rule: "Custom Order Revenue" includes Paid/Completed orders, but excludes Awaiting Payment, Cancelled/Expired, and Deleted orders.
-    const customOrdersRevenue = paidCustomOrders.reduce((sum: number, co: any) => sum + Number(co.amount || 0), 0);
-    const customOrdersAwaitingCount = customOrders.filter((co: any) => co.paymentStatus === 'AWAITING_PAYMENT').length;
+    const customOrdersAwaitingCount = awaitingCustomOrders.length;
     const customOrdersCancelledCount = customOrders.filter((co: any) => co.paymentStatus === 'CANCELLED' || co.paymentStatus === 'EXPIRED').length;
+
+    // Exact paise sums across paid custom orders (unpaid/expired/cancelled excluded from collected metrics)
+    let productRevPaise = 0;
+    let shippingRevPaise = 0;
+    let gstRevPaise = 0;
+    let cgstRevPaise = 0;
+    let sgstRevPaise = 0;
+    let igstRevPaise = 0;
+    let totalCollectedPaise = 0;
+
+    for (const co of paidCustomOrders) {
+      const totalPaise = rupeesToPaise(co.finalPayableAmount ?? co.amount ?? 0);
+      const shipPaise = rupeesToPaise(co.deliveryCharges ?? 0);
+      const gstPaise = rupeesToPaise(co.totalGstAmount ?? 0);
+      const cgstPaise = rupeesToPaise(co.cgstAmount ?? 0);
+      const sgstPaise = rupeesToPaise(co.sgstAmount ?? 0);
+      const igstPaise = rupeesToPaise(co.igstAmount ?? 0);
+      const prodPaise = Math.max(0, totalPaise - shipPaise - gstPaise);
+
+      totalCollectedPaise += totalPaise;
+      shippingRevPaise += shipPaise;
+      gstRevPaise += gstPaise;
+      cgstRevPaise += cgstPaise;
+      sgstRevPaise += sgstPaise;
+      igstRevPaise += igstPaise;
+      productRevPaise += prodPaise;
+    }
+
+    const pendingPaymentsPaise = awaitingCustomOrders.reduce(
+      (sum: number, co: any) => sum + rupeesToPaise(co.finalPayableAmount ?? co.amount ?? 0),
+      0
+    );
+
+    const customOrdersRevenue = totalCollectedPaise / 100;
+    const customOrdersBreakdown = {
+      productRevenue: productRevPaise / 100,
+      shippingCollected: shippingRevPaise / 100,
+      gstCollected: gstRevPaise / 100,
+      cgstCollected: cgstRevPaise / 100,
+      sgstCollected: sgstRevPaise / 100,
+      igstCollected: igstRevPaise / 100,
+      totalCollected: totalCollectedPaise / 100,
+      pendingPaymentsAmount: pendingPaymentsPaise / 100,
+      pendingPaymentsCount: customOrdersAwaitingCount,
+      successfulPaymentsCount: customOrdersPaidCount
+    };
 
     // 7 days revenue trend
     const days: { [date: string]: { date: string; revenue: number; orders: number } } = {};
@@ -8174,7 +8868,8 @@ app.get('/api/admin/analytics', requireAdminMiddleware, async (req: Request, res
       customOrdersPaidCount,
       totalCustomOrders,
       customOrdersAwaitingCount,
-      customOrdersCancelledCount
+      customOrdersCancelledCount,
+      customOrdersBreakdown
     });
   } catch (err: any) {
     return res.status(500).json({ error: 'Failed to fetch analytics' });
@@ -8886,6 +9581,108 @@ app.post('/api/admin/orders/:id/reconcile', requireAdminMiddleware, async (req: 
 // CUSTOM ORDERS & CASHFREE QR REST APIs
 // ==========================================
 
+const CUSTOM_ORDER_QR_VALIDITY_MINUTES = 60; // Strict 1-hour expiry across Cashfree QR, DB, notifications, UI
+const PREVIEW_APPROVAL_TTL_MS = 15 * 60 * 1000; // 15-minute validity on signed preview approval hashes & Delhivery quote
+
+function canonicalizeCustomOrderPreviewPayload(payload: Record<string, any>): string {
+  const isHomeDelivery = payload.deliveryType === 'HOME_DELIVERY';
+  return JSON.stringify({
+    customerName: String(payload.customerName || '').trim(),
+    phone: String(payload.phone || '').trim(),
+    email: String(payload.email || '').trim().toLowerCase(),
+    customOrderName: String(payload.customOrderName || '').trim(),
+    quantity: Number(payload.quantity || 1),
+    unitPricePaise: rupeesToPaise(payload.unitPrice),
+    discountPaise: rupeesToPaise(payload.discountAmount || 0),
+    gstRate: Number(payload.gstRate || 0),
+    gstMode: String(payload.gstMode || 'EXCLUSIVE').toUpperCase(),
+    deliveryType: isHomeDelivery ? 'HOME_DELIVERY' : 'STORE_PICKUP',
+    deliveryAddressLine1: isHomeDelivery ? String(payload.deliveryAddressLine1 || '').trim() : '',
+    deliveryCity: isHomeDelivery ? String(payload.deliveryCity || '').trim() : '',
+    deliveryState: isHomeDelivery ? String(payload.deliveryState || '').trim() : '',
+    deliveryPincode: isHomeDelivery ? String(payload.deliveryPincode || '').trim() : '',
+    deliveryChargesPaise: isHomeDelivery ? rupeesToPaise(payload.deliveryCharges || 0) : 0,
+    packageLengthCm: isHomeDelivery ? Number(payload.packageLengthCm || 0) : 0,
+    packageWidthCm: isHomeDelivery ? Number(payload.packageWidthCm || 0) : 0,
+    packageHeightCm: isHomeDelivery ? Number(payload.packageHeightCm || 0) : 0,
+    actualWeightKg: isHomeDelivery ? Number(payload.actualWeightKg || 0) : 0,
+    finalPayablePaise: rupeesToPaise(payload.finalPayableAmount || 0),
+    placeOfSupplyState: String(payload.placeOfSupplyState || '')
+  });
+}
+
+function signCustomOrderPreviewPayload(payload: Record<string, any>, expiresAtMs?: number): string {
+  const expMs = Number.isFinite(Number(expiresAtMs)) ? Number(expiresAtMs) : Date.now() + PREVIEW_APPROVAL_TTL_MS;
+  const canonical = canonicalizeCustomOrderPreviewPayload(payload);
+  const sigHex = crypto.createHmac('sha256', JWT_SECRET).update(`${expMs}:${canonical}`).digest('hex');
+  return `${expMs}.${sigHex}`;
+}
+
+function verifyCustomOrderPreviewHash(
+  payload: Record<string, any>,
+  token: string | undefined | null
+): { valid: boolean; reason?: 'MISSING' | 'MALFORMED' | 'EXPIRED' | 'MISMATCH'; expiresAtMs?: number } {
+  const raw = String(token || '').trim();
+  if (!raw) return { valid: false, reason: 'MISSING' };
+  const parts = raw.split('.');
+  if (parts.length !== 2) return { valid: false, reason: 'MALFORMED' };
+
+  const expMs = Number(parts[0]);
+  const providedSig = parts[1];
+  if (!Number.isFinite(expMs) || expMs <= 0 || !providedSig) {
+    return { valid: false, reason: 'MALFORMED' };
+  }
+  if (Date.now() > expMs) {
+    return { valid: false, reason: 'EXPIRED', expiresAtMs: expMs };
+  }
+
+  const canonical = canonicalizeCustomOrderPreviewPayload(payload);
+  const expectedSig = crypto.createHmac('sha256', JWT_SECRET).update(`${expMs}:${canonical}`).digest('hex');
+  const providedBuf = Buffer.from(providedSig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+    return { valid: false, reason: 'MISMATCH', expiresAtMs: expMs };
+  }
+  return { valid: true, expiresAtMs: expMs };
+}
+
+// 0. Public QR PNG endpoint so customer emails embed reliable public QR images
+app.get('/api/custom-orders/:id/qr.png', async (req: Request, res: Response) => {
+  try {
+    const cleanId = String(req.params.id || '').trim();
+    const order = await (prisma as any).customOrder.findUnique({ where: { id: cleanId } });
+    if (!order) {
+      return res.status(404).set('Cache-Control', 'no-store').send('QR not found');
+    }
+
+    const status = String(order.paymentStatus || '').toUpperCase();
+    const isExpiredByTime = Boolean(order.expiresAt && new Date(order.expiresAt).getTime() <= Date.now());
+    if (status === 'PAID' || status === 'CANCELLED' || status === 'EXPIRED' || isExpiredByTime) {
+      return res.status(410).set('Cache-Control', 'no-store').send('QR code is no longer valid');
+    }
+
+    const rawQr = String(order.qrImageUrl || '').trim();
+    if (rawQr.startsWith('data:image/png;base64,')) {
+      const base64Part = rawQr.slice('data:image/png;base64,'.length);
+      const buf = Buffer.from(base64Part, 'base64');
+      res.set('Content-Type', 'image/png');
+      res.set('Cache-Control', 'private, no-store, max-age=0');
+      return res.send(buf);
+    }
+
+    const payContent = String(order.paymentLink || `${resolvePublicOrigin(req)}/custom-pay/${encodeURIComponent(order.id)}`);
+    const generatedBuf = await generateCustomOrderQrPngBuffer(payContent);
+    if (generatedBuf) {
+      res.set('Content-Type', 'image/png');
+      res.set('Cache-Control', 'private, no-store, max-age=0');
+      return res.send(generatedBuf);
+    }
+    return res.status(404).set('Cache-Control', 'no-store').send('QR unavailable');
+  } catch {
+    return res.status(500).set('Cache-Control', 'no-store').send('Failed to serve QR image');
+  }
+});
+
 // 1. Get all custom orders (Admin)
 app.get('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
@@ -8896,7 +9693,7 @@ app.get('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request,
     await autoReconcilePendingCustomOrders();
     await autoExpirePendingCustomOrders();
 
-    const { limit, cursor, decoded: decodedCursor, page } = parseCursorPagination(req.query, 20);
+    const { limit, decoded: decodedCursor, page } = parseCursorPagination(req.query, 20);
     const isAll = req.query.all === 'true';
     const whereClause: any = {};
 
@@ -8974,6 +9771,255 @@ app.get('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request,
   }
 });
 
+// 1.0 Saved customers directory for Custom Order autofill (Admin, registered BEFORE /:id)
+app.get('/api/admin/custom-orders/customers', requireAdminMiddleware, async (_req: Request, res: Response) => {
+  try {
+    const orders = await (prisma as any).customOrder.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: 250
+    });
+
+    const customerMap = new Map<string, any>();
+    for (const o of orders || []) {
+      const phoneKey = String(o.phone || '').replace(/\D/g, '').slice(-10);
+      if (!phoneKey) continue;
+      const existing = customerMap.get(phoneKey);
+      const hasAddress = Boolean(o.deliveryAddressLine1 || o.deliveryPincode);
+      if (!existing) {
+        customerMap.set(phoneKey, {
+          customerName: o.customerName,
+          phone: phoneKey,
+          email: o.email || '',
+          deliveryAddressLine1: o.deliveryAddressLine1 || '',
+          deliveryAddressLine2: o.deliveryAddressLine2 || '',
+          deliveryLandmark: o.deliveryLandmark || '',
+          deliveryCity: o.deliveryCity || '',
+          deliveryState: o.deliveryState || '',
+          deliveryPincode: o.deliveryPincode || '',
+          lastOrderId: o.id,
+          orderCount: 1,
+          lastOrderAt: o.createdAt
+        });
+      } else {
+        existing.orderCount += 1;
+        if (!existing.email && o.email) existing.email = o.email;
+        if (!existing.deliveryAddressLine1 && hasAddress) {
+          existing.deliveryAddressLine1 = o.deliveryAddressLine1 || '';
+          existing.deliveryAddressLine2 = o.deliveryAddressLine2 || '';
+          existing.deliveryLandmark = o.deliveryLandmark || '';
+          existing.deliveryCity = o.deliveryCity || '';
+          existing.deliveryState = o.deliveryState || '';
+          existing.deliveryPincode = o.deliveryPincode || '';
+        }
+      }
+    }
+
+    return res.json({ customers: Array.from(customerMap.values()) });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Failed to load saved custom order customers' });
+  }
+});
+
+// 1.0B Live Delhivery shipping calculation for Custom Orders (Home Delivery) - NEVER creates a shipment
+app.post('/api/admin/custom-orders/calculate-shipping', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const {
+      destinationPincode,
+      pincode,
+      lengthCm,
+      widthCm,
+      heightCm,
+      actualWeightKg,
+      orderValue,
+      preferredService
+    } = req.body || {};
+
+    const quote = await delhiveryService.calculateCustomOrderDelhiveryRates({
+      destinationPincode: String(destinationPincode || pincode || ''),
+      lengthCm: Number(lengthCm),
+      widthCm: Number(widthCm),
+      heightCm: Number(heightCm),
+      actualWeightKg: Number(actualWeightKg),
+      orderValue: Number(orderValue || 0) || undefined,
+      preferredService: preferredService === 'EXPRESS' ? 'EXPRESS' : 'SURFACE'
+    });
+
+    if (!quote.success || !quote.serviceable) {
+      return res.status(quote.statusCode && quote.statusCode >= 400 ? quote.statusCode : 400).json(quote);
+    }
+
+    return res.json(quote);
+  } catch (err: any) {
+    console.error('[Custom Order Delhivery Estimate Error]:', err);
+    return res.status(500).json({
+      success: false,
+      serviceable: false,
+      error: err?.message || 'Failed to calculate Delhivery shipping charges.'
+    });
+  }
+});
+
+// 1.0C Order Preview & Admin Confirmation builder (computes authoritative GST + live Delhivery shipping)
+app.post('/api/admin/custom-orders/preview', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const customerName = String(body.customerName || '').trim();
+    const cleanPhone = String(body.phone || '').trim().replace(/\D/g, '');
+    const email = body.email ? String(body.email).trim() : '';
+    const customOrderName = String(body.customOrderName || body.productName || '').trim();
+    const description = body.description ? String(body.description).trim() : '';
+    const quantity = Math.max(1, Math.floor(Number(body.quantity || 1)));
+    const unitPrice = Number(body.unitPrice ?? (Number(body.amount || 0) / quantity));
+    const discountAmount = Math.max(0, Number(body.discountAmount || 0));
+    const gstRate = Number(body.gstRate ?? 0);
+    const gstMode: GstPricingMode = String(body.gstMode || 'EXCLUSIVE').toUpperCase() === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE';
+    const deliveryType = body.deliveryType === 'HOME_DELIVERY' ? 'HOME_DELIVERY' : 'STORE_PICKUP';
+
+    if (customerName.length < 2) {
+      return res.status(400).json({ error: 'Customer Name is required (min 2 characters).' });
+    }
+    if (!/^[6-9]\d{9}$/.test(cleanPhone)) {
+      return res.status(400).json({ error: 'Valid 10-digit Indian mobile number is required.' });
+    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Please provide a valid customer email address.' });
+    }
+    if (!customOrderName && !description) {
+      return res.status(400).json({ error: 'Product Name or Description is required.' });
+    }
+    if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+      return res.status(400).json({ error: 'Unit price must be greater than ₹0.' });
+    }
+    if (!Number.isFinite(gstRate) || gstRate < 0 || gstRate > 100) {
+      return res.status(400).json({ error: 'GST rate must be between 0% and 100%.' });
+    }
+
+    const gstSettings = await getEffectiveGstSettings();
+    let shippingQuote: any = null;
+    let deliveryCharges = 0;
+    let destinationState = gstSettings.supplierState;
+
+    if (deliveryType === 'HOME_DELIVERY') {
+      const addr1 = String(body.deliveryAddressLine1 || '').trim();
+      const city = String(body.deliveryCity || '').trim();
+      const state = String(body.deliveryState || '').trim();
+      const pincode = String(body.deliveryPincode || '').trim().replace(/\D/g, '');
+      const l = Number(body.packageLengthCm);
+      const w = Number(body.packageWidthCm);
+      const h = Number(body.packageHeightCm);
+      const wt = Number(body.actualWeightKg);
+
+      if (!addr1 || !city || !state || !/^[1-9]\d{5}$/.test(pincode)) {
+        return res.status(400).json({
+          error: 'Complete delivery address (Address Line 1, City, State, and valid 6-digit PIN code) is required for Home Delivery.'
+        });
+      }
+      if (!Number.isFinite(l) || l <= 0 || !Number.isFinite(w) || w <= 0 || !Number.isFinite(h) || h <= 0 || !Number.isFinite(wt) || wt <= 0) {
+        return res.status(400).json({
+          error: 'Box dimensions (Length, Width, Height in cm) and Actual Weight (kg) must all be greater than 0.'
+        });
+      }
+
+      shippingQuote = await delhiveryService.calculateCustomOrderDelhiveryRates({
+        destinationPincode: pincode,
+        lengthCm: l,
+        widthCm: w,
+        heightCm: h,
+        actualWeightKg: wt,
+        orderValue: Math.max(0, quantity * unitPrice - discountAmount),
+        preferredService: body.delhiveryServiceType === 'EXPRESS' ? 'EXPRESS' : 'SURFACE'
+      });
+
+      if (!shippingQuote.success || !shippingQuote.serviceable) {
+        return res.status(400).json({
+          error: shippingQuote.error || 'Delhivery shipping check failed. Order cannot be confirmed.',
+          shippingQuote
+        });
+      }
+
+      deliveryCharges = shippingQuote.deliveryCharges;
+      destinationState = state;
+    }
+
+    const gstBreakdown = calculateGstBreakdown({
+      items: [
+        {
+          id: 'custom-item',
+          name: customOrderName || description || 'Custom Order',
+          quantity,
+          unitPrice,
+          gstRate,
+          pricingMode: gstMode
+        }
+      ],
+      discountAmount,
+      deliveryMethod: deliveryType,
+      deliveryCharges,
+      deliveryChargesPricingMode:
+        deliveryType === 'HOME_DELIVERY'
+          ? (shippingQuote?.deliveryChargesPricingMode || delhiveryService.getDelhiveryRatesGstMode())
+          : 'EXCLUSIVE',
+      deliveryGstRate: body.deliveryGstRate !== undefined && body.deliveryGstRate !== null ? Number(body.deliveryGstRate) : undefined,
+      supplierState: gstSettings.supplierState,
+      destinationState,
+      defaultPricingMode: gstMode
+    });
+
+    const previewData = {
+      customerName,
+      phone: cleanPhone,
+      email: email || null,
+      customOrderName: customOrderName || description,
+      description: description || null,
+      quantity,
+      unitPrice,
+      productSubtotal: gstBreakdown.productSubtotal,
+      discountAmount: gstBreakdown.discountAmount,
+      deliveryType,
+      deliveryAddressLine1: deliveryType === 'HOME_DELIVERY' ? String(body.deliveryAddressLine1 || '').trim() : null,
+      deliveryAddressLine2: deliveryType === 'HOME_DELIVERY' ? (String(body.deliveryAddressLine2 || '').trim() || null) : null,
+      deliveryLandmark: deliveryType === 'HOME_DELIVERY' ? (String(body.deliveryLandmark || '').trim() || null) : null,
+      deliveryCity: deliveryType === 'HOME_DELIVERY' ? String(body.deliveryCity || '').trim() : null,
+      deliveryState: deliveryType === 'HOME_DELIVERY' ? String(body.deliveryState || '').trim() : null,
+      deliveryPincode: deliveryType === 'HOME_DELIVERY' ? String(body.deliveryPincode || '').trim().replace(/\D/g, '') : null,
+      packageLengthCm: deliveryType === 'HOME_DELIVERY' ? Number(body.packageLengthCm) : null,
+      packageWidthCm: deliveryType === 'HOME_DELIVERY' ? Number(body.packageWidthCm) : null,
+      packageHeightCm: deliveryType === 'HOME_DELIVERY' ? Number(body.packageHeightCm) : null,
+      actualWeightKg: deliveryType === 'HOME_DELIVERY' ? shippingQuote.actualWeightKg : null,
+      volumetricWeightKg: deliveryType === 'HOME_DELIVERY' ? shippingQuote.volumetricWeightKg : null,
+      chargeableWeightKg: deliveryType === 'HOME_DELIVERY' ? shippingQuote.chargeableWeightKg : null,
+      volumetricDivisor: deliveryType === 'HOME_DELIVERY' ? shippingQuote.volumetricDivisor : null,
+      shippingQuote,
+      gstBreakdown,
+      deliveryCharges: gstBreakdown.deliveryCharges,
+      taxableAmount: gstBreakdown.taxableAmount,
+      gstRate: gstBreakdown.effectiveGstRate,
+      gstMode: gstBreakdown.gstMode,
+      supplierState: gstBreakdown.supplierState,
+      placeOfSupplyState: gstBreakdown.placeOfSupplyState,
+      cgstAmount: gstBreakdown.cgstAmount,
+      sgstAmount: gstBreakdown.sgstAmount,
+      igstAmount: gstBreakdown.igstAmount,
+      totalGstAmount: gstBreakdown.totalGstAmount,
+      deliveryGstAmount: gstBreakdown.deliveryGstAmount,
+      finalPayableAmount: gstBreakdown.finalPayableAmount,
+      validityMinutes: CUSTOM_ORDER_QR_VALIDITY_MINUTES
+    };
+
+    const previewExpiresAtMs = Date.now() + PREVIEW_APPROVAL_TTL_MS;
+    const previewApprovalHash = signCustomOrderPreviewPayload(previewData, previewExpiresAtMs);
+
+    return res.json({
+      approvedPayloadHash: previewApprovalHash,
+      previewExpiresAt: new Date(previewExpiresAtMs).toISOString(),
+      preview: previewData
+    });
+  } catch (err: any) {
+    console.error('Error building custom order preview:', err);
+    return res.status(500).json({ error: err?.message || 'Failed to generate order preview' });
+  }
+});
+
 // 1.1 Get all custom order reviews for moderation (Admin only - registered BEFORE /:id)
 app.get('/api/admin/custom-orders/reviews', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
@@ -9048,7 +10094,7 @@ app.get('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: Requ
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
     const { id } = req.params;
-    if (id === 'reviews' || id === 'upload-image') {
+    if (id === 'reviews' || id === 'upload-image' || id === 'customers' || id === 'calculate-shipping' || id === 'preview') {
       return next();
     }
     const order = await (prisma as any).customOrder.findUnique({
@@ -9064,10 +10110,44 @@ app.get('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: Requ
   }
 });
 
-// 3. Create custom order and generate Cashfree QR & Payment Link (Admin)
+// 3. Create custom order and generate 1-hour Cashfree QR & Payment Link + dispatch notifications (Admin)
 app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
-    const { customerName, phone, email, description, amount, deliveryType, notes, customOrderName, imageUrl, isPublic, validityMinutes } = req.body;
+    const body = req.body || {};
+    const {
+      customerName,
+      phone,
+      email,
+      description,
+      amount,
+      deliveryType,
+      notes,
+      customOrderName,
+      imageUrl,
+      isPublic,
+      validityMinutes,
+      workflow,
+      previewConfirmed,
+      previewApprovalHash,
+      quantity: rawQty,
+      unitPrice: rawUnitPrice,
+      discountAmount: rawDiscount,
+      gstRate: rawGstRate,
+      gstMode: rawGstMode,
+      deliveryGstRate: rawDeliveryGstRate,
+      deliveryAddressLine1,
+      deliveryAddressLine2,
+      deliveryLandmark,
+      deliveryCity,
+      deliveryState,
+      deliveryPincode,
+      packageLengthCm,
+      packageWidthCm,
+      packageHeightCm,
+      actualWeightKg,
+      delhiveryServiceType,
+      sendNotifications
+    } = body;
 
     if (!customerName || typeof customerName !== 'string' || customerName.trim().length < 2) {
       return res.status(400).json({ error: 'Customer Name is required (min 2 characters).' });
@@ -9078,63 +10158,464 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
       return res.status(400).json({ error: 'Valid 10-digit Indian phone number is required.' });
     }
 
-    const numAmount = Number(amount);
-    if (isNaN(numAmount) || numAmount < 1) {
-      return res.status(400).json({ error: 'Amount must be at least ₹1.' });
+    const cleanEmail = email ? String(email).trim() : null;
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid customer email address.' });
     }
 
-    const orderDbId = await generateNextCustomOrderNumber();
+    const normalizedDeliveryType = deliveryType === 'HOME_DELIVERY' ? 'HOME_DELIVERY' : 'STORE_PICKUP';
 
-    // Default validity to 7 days (10080 minutes) if not provided, or custom provided validity (min 15 mins)
-    const parsedValidity = Number(validityMinutes);
-    const chosenValidityMinutes = (!isNaN(parsedValidity) && parsedValidity >= 15) ? parsedValidity : (7 * 24 * 60);
+    // Detect enhanced structured workflow vs legacy simple test payload
+    const isEnhancedWorkflow =
+      workflow === 'ENHANCED' ||
+      rawUnitPrice !== undefined ||
+      rawGstRate !== undefined ||
+      previewConfirmed !== undefined ||
+      previewApprovalHash !== undefined ||
+      deliveryPincode !== undefined ||
+      packageLengthCm !== undefined;
 
-    // Generate Dynamic Cashfree Payment Link / Dynamic UPI QR Code
-    const qrResult = await generateCashfreeCustomOrderQr({
-      orderDbId,
-      customerName: customerName.trim(),
-      phone: cleanPhone,
-      email: email ? String(email).trim() : null,
-      description: description ? String(description).trim() : null,
-      amount: numAmount,
-      deliveryType: deliveryType === 'HOME_DELIVERY' ? 'HOME_DELIVERY' : 'STORE_PICKUP',
-      validityMinutes: chosenValidityMinutes,
-      publicOrigin: resolvePublicOrigin(req)
-    });
+    if (isEnhancedWorkflow && previewConfirmed !== true) {
+      return res.status(400).json({
+        error: 'Order Preview and Admin confirmation are required before generating the Cashfree payment QR code.'
+      });
+    }
 
-    const customOrder = await (prisma as any).customOrder.create({
-      data: {
-        id: orderDbId,
-        customerName: customerName.trim(),
-        phone: cleanPhone,
-        email: email ? String(email).trim() : null,
-        description: description ? String(description).trim() : null,
-        customOrderName: customOrderName ? String(customOrderName).trim() : null,
-        imageUrl: imageUrl ? String(imageUrl).trim() : null,
-        isPublic: Boolean(isPublic),
-        amount: numAmount,
-        deliveryType: deliveryType === 'HOME_DELIVERY' ? 'HOME_DELIVERY' : 'STORE_PICKUP',
-        notes: notes ? String(notes).trim() : null,
-        paymentStatus: 'AWAITING_PAYMENT',
-        razorpayOrderId: qrResult.orderId,
-        razorpayQrId: qrResult.qrOrLinkId,
-        qrImageUrl: qrResult.qrImageUrl,
-        paymentLink: qrResult.paymentLink,
-        isSimulated: qrResult.isSimulated,
-        expiresAt: safeToISOString(qrResult.expiresAt),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
+    const gstSettings = await getEffectiveGstSettings();
+    let finalAmountNum = 0;
+    let createPayloadFields: Record<string, any> = {};
+
+    if (isEnhancedWorkflow) {
+      const qty = Math.max(1, Math.floor(Number(rawQty || 1)));
+      const unitPrice = Number(rawUnitPrice ?? (Number(amount || 0) / qty));
+      const discountAmount = Math.max(0, Number(rawDiscount || 0));
+      const gstRate = Number(rawGstRate ?? 0);
+      const gstMode: GstPricingMode = String(rawGstMode || 'EXCLUSIVE').toUpperCase() === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE';
+
+      if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+        return res.status(400).json({ error: 'Unit price must be greater than ₹0.' });
       }
-    });
+      if (!Number.isFinite(gstRate) || gstRate < 0 || gstRate > 100) {
+        return res.status(400).json({ error: 'GST rate must be between 0% and 100%.' });
+      }
 
-    const validityDays = Math.round(chosenValidityMinutes / (24 * 60));
-    const validityText = validityDays >= 1 ? `${validityDays}d validity` : `${chosenValidityMinutes}m validity`;
+      let deliveryCharges = 0;
+      let destinationState = gstSettings.supplierState;
+      let shippingQuote: any = null;
+      let cleanPincode: string | null = null;
+      let cleanCity: string | null = null;
+      let cleanState: string | null = null;
+      let cleanAddr1: string | null = null;
+      let cleanAddr2: string | null = null;
+      let cleanLandmark: string | null = null;
 
-    return res.status(201).json({
-      customOrder,
-      message: qrResult.isSimulated
-        ? `Custom order created with test preview QR (Cashfree keys not configured, ${validityText}).`
-        : `Custom order created and Cashfree QR / Payment Link activated (${validityText}).`
+      if (normalizedDeliveryType === 'HOME_DELIVERY') {
+        cleanAddr1 = String(deliveryAddressLine1 || '').trim();
+        cleanAddr2 = String(deliveryAddressLine2 || '').trim() || null;
+        cleanLandmark = String(deliveryLandmark || '').trim() || null;
+        cleanCity = String(deliveryCity || '').trim();
+        cleanState = String(deliveryState || '').trim();
+        cleanPincode = String(deliveryPincode || '').trim().replace(/\D/g, '');
+        const l = Number(packageLengthCm);
+        const w = Number(packageWidthCm);
+        const h = Number(packageHeightCm);
+        const wt = Number(actualWeightKg);
+
+        if (!cleanAddr1 || !cleanCity || !cleanState || !/^[1-9]\d{5}$/.test(cleanPincode)) {
+          return res.status(400).json({
+            error: 'Complete delivery address (Line 1, City, State, and valid 6-digit PIN code) is required for Home Delivery.'
+          });
+        }
+        if (!Number.isFinite(l) || l <= 0 || !Number.isFinite(w) || w <= 0 || !Number.isFinite(h) || h <= 0 || !Number.isFinite(wt) || wt <= 0) {
+          return res.status(400).json({
+            error: 'Box dimensions and actual weight must all be greater than 0 for Home Delivery.'
+          });
+        }
+
+        shippingQuote = await delhiveryService.calculateCustomOrderDelhiveryRates({
+          destinationPincode: cleanPincode,
+          lengthCm: l,
+          widthCm: w,
+          heightCm: h,
+          actualWeightKg: wt,
+          orderValue: Math.max(0, qty * unitPrice - discountAmount),
+          preferredService: delhiveryServiceType === 'EXPRESS' ? 'EXPRESS' : 'SURFACE'
+        });
+
+        if (!shippingQuote.success || !shippingQuote.serviceable) {
+          return res.status(400).json({
+            error: shippingQuote.error || 'Delhivery PIN code check / rate fetch failed. Cannot confirm Home Delivery order.',
+            shippingQuote
+          });
+        }
+
+        deliveryCharges = shippingQuote.deliveryCharges;
+        destinationState = cleanState;
+      }
+
+      const gstCalc = calculateGstBreakdown({
+        items: [
+          {
+            id: 'custom-item',
+            name: String(customOrderName || description || 'Custom Order').trim(),
+            quantity: qty,
+            unitPrice,
+            gstRate,
+            pricingMode: gstMode
+          }
+        ],
+        discountAmount,
+        deliveryMethod: normalizedDeliveryType,
+        deliveryCharges,
+        deliveryChargesPricingMode:
+          normalizedDeliveryType === 'HOME_DELIVERY'
+            ? (shippingQuote?.deliveryChargesPricingMode || delhiveryService.getDelhiveryRatesGstMode())
+            : 'EXCLUSIVE',
+        deliveryGstRate: rawDeliveryGstRate !== undefined && rawDeliveryGstRate !== null ? Number(rawDeliveryGstRate) : undefined,
+        supplierState: gstSettings.supplierState,
+        destinationState,
+        defaultPricingMode: gstMode
+      });
+
+      const approvalCheck = verifyCustomOrderPreviewHash(
+        {
+          customerName: customerName.trim(),
+          phone: cleanPhone,
+          email: cleanEmail || '',
+          customOrderName: String(customOrderName || description || '').trim(),
+          quantity: qty,
+          unitPrice,
+          discountAmount: gstCalc.discountAmount,
+          gstRate: gstCalc.effectiveGstRate,
+          gstMode: gstCalc.gstMode,
+          deliveryType: normalizedDeliveryType,
+          deliveryAddressLine1: cleanAddr1 || '',
+          deliveryCity: cleanCity || '',
+          deliveryState: cleanState || '',
+          deliveryPincode: cleanPincode || '',
+          deliveryCharges: gstCalc.deliveryCharges,
+          packageLengthCm: normalizedDeliveryType === 'HOME_DELIVERY' ? Number(packageLengthCm) : 0,
+          packageWidthCm: normalizedDeliveryType === 'HOME_DELIVERY' ? Number(packageWidthCm) : 0,
+          packageHeightCm: normalizedDeliveryType === 'HOME_DELIVERY' ? Number(packageHeightCm) : 0,
+          actualWeightKg: normalizedDeliveryType === 'HOME_DELIVERY' ? Number(actualWeightKg) : 0,
+          finalPayableAmount: gstCalc.finalPayableAmount,
+          placeOfSupplyState: gstCalc.placeOfSupplyState
+        },
+        previewApprovalHash
+      );
+
+      if (!approvalCheck.valid) {
+        if (approvalCheck.reason === 'MISSING') {
+          return res.status(400).json({
+            error: 'Preview approval signature is missing. Please click "Preview Order" before generating the QR code.'
+          });
+        }
+        if (approvalCheck.reason === 'EXPIRED') {
+          return res.status(400).json({
+            error: 'Order preview has expired. Please click "Preview Order" again to refresh totals and shipping rates.'
+          });
+        }
+        return res.status(400).json({
+          error: 'Order values or Delhivery shipping quote changed after preview approval. Please click "Preview Order" again to confirm updated totals.'
+        });
+      }
+
+      finalAmountNum = gstCalc.finalPayableAmount;
+      createPayloadFields = {
+        quantity: qty,
+        unitPrice,
+        productSubtotal: gstCalc.productSubtotal,
+        discountAmount: gstCalc.discountAmount,
+        taxableAmount: gstCalc.taxableAmount,
+        gstMode: gstCalc.gstMode,
+        gstRate: gstCalc.effectiveGstRate,
+        supplierState: gstCalc.supplierState,
+        placeOfSupplyState: gstCalc.placeOfSupplyState,
+        cgstAmount: gstCalc.cgstAmount,
+        sgstAmount: gstCalc.sgstAmount,
+        igstAmount: gstCalc.igstAmount,
+        totalGstAmount: gstCalc.totalGstAmount,
+        deliveryCharges: gstCalc.deliveryCharges,
+        deliveryGstRate: gstCalc.deliveryGstRate,
+        deliveryGstAmount: gstCalc.deliveryGstAmount,
+        finalPayableAmount: gstCalc.finalPayableAmount,
+        deliveryAddressLine1: cleanAddr1,
+        deliveryAddressLine2: cleanAddr2,
+        deliveryLandmark: cleanLandmark,
+        deliveryCity: cleanCity,
+        deliveryState: cleanState,
+        deliveryPincode: cleanPincode,
+        packageLengthCm: normalizedDeliveryType === 'HOME_DELIVERY' ? Number(packageLengthCm) : null,
+        packageWidthCm: normalizedDeliveryType === 'HOME_DELIVERY' ? Number(packageWidthCm) : null,
+        packageHeightCm: normalizedDeliveryType === 'HOME_DELIVERY' ? Number(packageHeightCm) : null,
+        actualWeightKg: normalizedDeliveryType === 'HOME_DELIVERY' ? shippingQuote.actualWeightKg : null,
+        volumetricWeightKg: normalizedDeliveryType === 'HOME_DELIVERY' ? shippingQuote.volumetricWeightKg : null,
+        chargeableWeightKg: normalizedDeliveryType === 'HOME_DELIVERY' ? shippingQuote.chargeableWeightKg : null,
+        volumetricDivisor: normalizedDeliveryType === 'HOME_DELIVERY' ? shippingQuote.volumetricDivisor : null,
+        delhiveryServiceable: normalizedDeliveryType === 'HOME_DELIVERY' ? Boolean(shippingQuote.serviceable) : null,
+        delhiveryServiceType: normalizedDeliveryType === 'HOME_DELIVERY' ? shippingQuote.selectedServiceType : null,
+        delhiveryEstimatedDays: normalizedDeliveryType === 'HOME_DELIVERY' ? shippingQuote.estimatedDays : null,
+        delhiveryEstimatedText: normalizedDeliveryType === 'HOME_DELIVERY' ? (shippingQuote.estimatedDeliveryText || null) : null,
+        previewApprovedAt: new Date().toISOString(),
+        previewApprovalHash: String(previewApprovalHash)
+      };
+    } else {
+      const numAmount = Number(amount);
+      if (isNaN(numAmount) || numAmount < 1) {
+        return res.status(400).json({ error: 'Amount must be at least ₹1.' });
+      }
+      finalAmountNum = numAmount;
+      createPayloadFields = {
+        quantity: 1,
+        unitPrice: numAmount,
+        productSubtotal: numAmount,
+        discountAmount: 0,
+        taxableAmount: numAmount,
+        gstMode: 'EXCLUSIVE',
+        gstRate: 0,
+        supplierState: gstSettings.supplierState,
+        placeOfSupplyState: gstSettings.supplierState,
+        cgstAmount: 0,
+        sgstAmount: 0,
+        igstAmount: 0,
+        totalGstAmount: 0,
+        deliveryCharges: 0,
+        deliveryGstRate: 0,
+        deliveryGstAmount: 0,
+        finalPayableAmount: numAmount
+      };
+    }
+
+    const submissionIdempotencyKey = !body.forceNew
+      ? String(body.idempotencyKey || (previewApprovalHash ? `preview:${String(previewApprovalHash)}` : '')).trim() || null
+      : body.idempotencyKey
+      ? String(body.idempotencyKey).trim()
+      : null;
+
+    const createLockKey = `custom_order_create_${cleanPhone}_${String(submissionIdempotencyKey || finalAmountNum)}`;
+    return await withKeyLock(createLockKey, async () => {
+      // Fast pre-check via DB idempotencyKey or active non-expired matching order
+      if (submissionIdempotencyKey) {
+        const existingByKey = await (prisma as any).customOrder
+          .findUnique({ where: { idempotencyKey: submissionIdempotencyKey } })
+          .catch(() => null);
+        if (existingByKey) {
+          return res.status(200).json({
+            customOrder: existingByKey,
+            reusedActiveQr: true,
+            message: 'An active 1-hour QR code already exists for this order.'
+          });
+        }
+      }
+
+      if (!body.forceNew) {
+        const recentCandidates = await (prisma as any).customOrder.findMany({
+          where: {
+            phone: cleanPhone,
+            paymentStatus: 'AWAITING_PAYMENT'
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 5
+        }).catch(() => []);
+
+        const recentDuplicate = (recentCandidates || []).find((cand: any) => {
+          const isAlive = Boolean(cand?.expiresAt && new Date(cand.expiresAt).getTime() > Date.now());
+          if (!isAlive) return false;
+          if (previewApprovalHash && cand.previewApprovalHash === String(previewApprovalHash)) {
+            return true;
+          }
+          return (
+            Boolean(body.idempotencyKey && body.preventDuplicateActiveQr !== false) &&
+            rupeesToPaise(cand.finalPayableAmount ?? cand.amount) === rupeesToPaise(finalAmountNum) &&
+            String(cand.customOrderName || '') === String(customOrderName || '').trim() &&
+            String(cand.deliveryType || '') === normalizedDeliveryType
+          );
+        });
+
+        if (recentDuplicate) {
+          return res.status(200).json({
+            customOrder: recentDuplicate,
+            reusedActiveQr: true,
+            message: 'An active 1-hour QR code already exists for this order.'
+          });
+        }
+      }
+
+      const chosenValidityMinutes = CUSTOM_ORDER_QR_VALIDITY_MINUTES; // Strict 1-hour validity
+      const publicOrigin = resolvePublicOrigin(req);
+      const nowIso = new Date().toISOString();
+      const provisionalExpiryIso = new Date(Date.now() + chosenValidityMinutes * 60 * 1000).toISOString();
+
+      // Multi-instance DB-level claim: insert placeholder row with UNIQUE idempotencyKey BEFORE calling Cashfree
+      let orderDbId = '';
+      let claimedRow: any = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        orderDbId = await generateNextCustomOrderNumber();
+        if (attempt > 0) {
+          orderDbId = `${orderDbId}-${Math.random().toString(36).substring(2, 5).toUpperCase()}`;
+        }
+        try {
+          claimedRow = await (prisma as any).customOrder.create({
+            data: {
+              id: orderDbId,
+              idempotencyKey: submissionIdempotencyKey,
+              customerName: customerName.trim(),
+              phone: cleanPhone,
+              email: cleanEmail,
+              description: description ? String(description).trim() : null,
+              customOrderName: customOrderName ? String(customOrderName).trim() : null,
+              imageUrl: imageUrl ? String(imageUrl).trim() : null,
+              isPublic: Boolean(isPublic),
+              amount: finalAmountNum,
+              deliveryType: normalizedDeliveryType,
+              notes: notes ? String(notes).trim() : null,
+              paymentStatus: 'PENDING_QR',
+              razorpayOrderId: null,
+              razorpayQrId: null,
+              cashfreeOrderId: null,
+              cashfreeLinkId: null,
+              cashfreePaymentId: null,
+              qrImageUrl: null,
+              paymentLink: null,
+              isSimulated: false,
+              qrRegeneratedCount: 0,
+              emailNotificationStatus: sendNotifications === false ? 'PENDING' : (cleanEmail ? 'PENDING' : 'FAILED'),
+              smsNotificationStatus: sendNotifications === false ? 'PENDING' : 'PENDING',
+              expiresAt: provisionalExpiryIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+              ...createPayloadFields
+            }
+          });
+          break;
+        } catch (claimErr: any) {
+          if (claimErr?.code === 'P2002') {
+            const target = Array.isArray(claimErr?.meta?.target)
+              ? claimErr.meta.target.join(',')
+              : String(claimErr?.message || '');
+            if (submissionIdempotencyKey && target.toLowerCase().includes('idempotencykey')) {
+              let existingWinner = await (prisma as any).customOrder
+                .findUnique({ where: { idempotencyKey: submissionIdempotencyKey } })
+                .catch(() => null);
+              for (let poll = 0; poll < 10 && existingWinner?.paymentStatus === 'PENDING_QR'; poll++) {
+                await new Promise((r) => setTimeout(r, 200));
+                existingWinner = await (prisma as any).customOrder
+                  .findUnique({ where: { idempotencyKey: submissionIdempotencyKey } })
+                  .catch(() => existingWinner);
+              }
+              if (existingWinner && existingWinner.paymentStatus !== 'PENDING_QR') {
+                return res.status(200).json({
+                  customOrder: existingWinner,
+                  reusedActiveQr: true,
+                  message: 'An active 1-hour QR code already exists for this order.'
+                });
+              }
+              return res.status(409).json({ error: 'Custom order creation already in progress. Please wait a moment and retry.' });
+            }
+            // Retry ID collision on next iteration
+            continue;
+          }
+          throw claimErr;
+        }
+      }
+
+      if (!claimedRow) {
+        return res.status(500).json({ error: 'Could not allocate unique custom order ID after retries.' });
+      }
+
+      // Generate Dynamic Cashfree Payment Link / Dynamic UPI QR Code ONLY by the winning DB claimer
+      let qrResult: any;
+      try {
+        qrResult = await generateCashfreeCustomOrderQr({
+          orderDbId,
+          customerName: customerName.trim(),
+          phone: cleanPhone,
+          email: cleanEmail,
+          description: description ? String(description).trim() : (customOrderName ? String(customOrderName).trim() : null),
+          amount: finalAmountNum,
+          deliveryType: normalizedDeliveryType,
+          validityMinutes: chosenValidityMinutes,
+          publicOrigin
+        });
+      } catch (qrErr) {
+        await (prisma as any).customOrder.deleteMany({
+          where: { id: orderDbId, paymentStatus: 'PENDING_QR' }
+        }).catch(() => {});
+        throw qrErr;
+      }
+
+      let customOrder = await (prisma as any).customOrder.update({
+        where: { id: orderDbId },
+        data: {
+          paymentStatus: 'AWAITING_PAYMENT',
+          razorpayOrderId: qrResult.orderId,
+          razorpayQrId: qrResult.qrOrLinkId,
+          cashfreeOrderId: qrResult.orderId,
+          cashfreeLinkId: qrResult.qrOrLinkId,
+          qrImageUrl: qrResult.qrImageUrl,
+          paymentLink: qrResult.paymentLink,
+          isSimulated: qrResult.isSimulated,
+          expiresAt: safeToISOString(qrResult.expiresAt),
+          updatedAt: new Date().toISOString()
+        }
+      });
+
+      let notificationResults: { email: any; sms: any } = { email: null, sms: null };
+
+      // Automatically dispatch Customer Email & SMS/WhatsApp notifications once on QR generation;
+      // retain order & QR even if either notification fails.
+      if (sendNotifications !== false) {
+        const [emailRes, smsRes] = await Promise.all([
+          sendCustomOrderConfirmationEmail(customOrder, publicOrigin).catch((e: any) => ({
+            success: false,
+            status: 'FAILED' as const,
+            provider: 'Resend',
+            messageId: undefined as string | undefined,
+            sentAt: undefined as string | undefined,
+            error: e?.message || 'Email dispatch error'
+          })),
+          sendCustomOrderSmsOrWhatsapp(customOrder, publicOrigin).catch((e: any) => ({
+            success: false,
+            status: 'FAILED' as const,
+            provider: 'SMS/WhatsApp',
+            messageId: undefined as string | undefined,
+            sentAt: undefined as string | undefined,
+            error: e?.message || 'SMS/WhatsApp dispatch error'
+          }))
+        ]);
+
+        notificationResults = { email: emailRes, sms: smsRes };
+
+        try {
+          customOrder = await (prisma as any).customOrder.update({
+            where: { id: customOrder.id },
+            data: {
+              emailNotificationStatus: emailRes.status,
+              emailSentAt: emailRes.sentAt || null,
+              emailError: emailRes.error || null,
+              emailMessageId: emailRes.messageId || null,
+              smsNotificationStatus: smsRes.status,
+              smsSentAt: smsRes.sentAt || null,
+              smsError: smsRes.error || null,
+              smsProvider: smsRes.provider || null,
+              smsMessageId: smsRes.messageId || null,
+              updatedAt: new Date().toISOString()
+            }
+          });
+        } catch (notifSaveErr) {
+          console.warn('[Custom Order Notification Persist Warning]:', notifSaveErr);
+        }
+      }
+
+      const validityText = `${chosenValidityMinutes}m (1 hour) validity`;
+
+      return res.status(201).json({
+        customOrder,
+        notifications: notificationResults,
+        message: qrResult.isSimulated
+          ? `Custom order created with test preview QR (Cashfree keys not configured, ${validityText}).`
+          : `Custom order created and Cashfree QR / Payment Link activated (${validityText}).`
+      });
     });
   } catch (err: any) {
     console.error('Error creating custom order:', err);
@@ -9155,24 +10636,37 @@ app.get('/api/custom-orders/:id/checkout-session', async (req: Request, res: Res
     let paidAt = order.paidAt || null;
 
     if (currentStatus !== 'PAID' && isRealCashfreeCustomOrder(order)) {
-      const check = await checkCashfreeCustomOrderPayment(order.razorpayQrId, order.razorpayOrderId);
-      if (check.isPaid) {
-        const updated = await (prisma as any).customOrder.update({
-          where: { id: order.id },
+      const check = await checkCashfreeCustomOrderPayment(
+        order.cashfreeLinkId || order.razorpayQrId,
+        order.cashfreeOrderId || order.razorpayOrderId
+      );
+      const expectedAmount = Number(order.finalPayableAmount ?? order.amount ?? 0);
+      if (check.isPaid && isCashfreeAmountMatching(check.amount, expectedAmount, false)) {
+        await (prisma as any).customOrder.updateMany({
+          where: { id: order.id, paymentStatus: { not: 'PAID' } },
           data: {
             paymentStatus: 'PAID',
             paidAt: order.paidAt || new Date().toISOString(),
+            cashfreePaymentId: check.paymentId || order.cashfreePaymentId || null,
             updatedAt: new Date().toISOString()
           }
         });
         currentStatus = 'PAID';
-        paidAt = updated.paidAt;
+        paidAt = order.paidAt || new Date().toISOString();
       }
+    }
+
+    if (currentStatus === 'AWAITING_PAYMENT' && order.expiresAt && new Date(order.expiresAt).getTime() <= Date.now()) {
+      currentStatus = 'EXPIRED';
+      await (prisma as any).customOrder.update({
+        where: { id: order.id },
+        data: { paymentStatus: 'EXPIRED', updatedAt: new Date().toISOString() }
+      }).catch(() => {});
     }
 
     const cfg = getCashfreeConfig();
     let paymentSessionId: string | undefined;
-    const cfOrderCandidate = String(order.razorpayOrderId || order.razorpayQrId || '').trim();
+    const cfOrderCandidate = String(order.cashfreeOrderId || order.razorpayOrderId || order.razorpayQrId || '').trim();
     if (
       currentStatus === 'AWAITING_PAYMENT' &&
       cfOrderCandidate.startsWith('cf_') &&
@@ -9190,8 +10684,25 @@ app.get('/api/custom-orders/:id/checkout-session', async (req: Request, res: Res
       customerFirstName: firstName,
       customOrderName: order.customOrderName || order.description || `Custom Order ${order.id}`,
       description: order.description || null,
-      amount: Number(order.amount || 0),
+      quantity: Number(order.quantity ?? 1),
+      unitPrice: Number(order.unitPrice ?? order.amount ?? 0),
+      productSubtotal: Number(order.productSubtotal ?? order.amount ?? 0),
+      discountAmount: Number(order.discountAmount ?? 0),
+      deliveryCharges: Number(order.deliveryCharges ?? 0),
+      taxableAmount: Number(order.taxableAmount ?? order.amount ?? 0),
+      gstMode: order.gstMode || 'EXCLUSIVE',
+      gstRate: Number(order.gstRate ?? 0),
+      supplierState: order.supplierState || getSupplierState(),
+      placeOfSupplyState: order.placeOfSupplyState || order.deliveryState || getSupplierState(),
+      cgstAmount: Number(order.cgstAmount ?? 0),
+      sgstAmount: Number(order.sgstAmount ?? 0),
+      igstAmount: Number(order.igstAmount ?? 0),
+      totalGstAmount: Number(order.totalGstAmount ?? 0),
+      deliveryGstAmount: Number(order.deliveryGstAmount ?? 0),
+      finalPayableAmount: Number(order.finalPayableAmount ?? order.amount ?? 0),
+      amount: Number(order.finalPayableAmount ?? order.amount ?? 0),
       deliveryType: order.deliveryType,
+      delhiveryEstimatedText: order.delhiveryEstimatedText || null,
       paymentStatus: currentStatus,
       expiresAt: order.expiresAt || null,
       paidAt,
@@ -9210,38 +10721,53 @@ app.get('/api/custom-orders/:id/checkout-session', async (req: Request, res: Res
 app.post('/api/custom-orders/:id/verify-payment', async (req: Request, res: Response) => {
   try {
     const cleanId = String(req.params.id || '').trim();
-    const order = await (prisma as any).customOrder.findUnique({ where: { id: cleanId } });
-    if (!order) {
-      return res.status(404).json({ error: 'Custom order not found' });
-    }
-
-    if (order.paymentStatus === 'PAID') {
-      return res.json({ isPaid: true, paymentStatus: 'PAID', paidAt: order.paidAt });
-    }
-
-    if (isRealCashfreeCustomOrder(order)) {
-      const check = await checkCashfreeCustomOrderPayment(order.razorpayQrId, order.razorpayOrderId);
-      if (check.isPaid) {
-        const updated = await (prisma as any).customOrder.update({
-          where: { id: order.id },
-          data: {
-            paymentStatus: 'PAID',
-            paidAt: order.paidAt || new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          }
-        });
-        return res.json({
-          isPaid: true,
-          paymentStatus: 'PAID',
-          paidAt: updated.paidAt,
-          paymentId: check.paymentId || null
-        });
+    return await withKeyLock(`custom_pay_${cleanId}`, async () => {
+      const order = await (prisma as any).customOrder.findUnique({ where: { id: cleanId } });
+      if (!order) {
+        return res.status(404).json({ error: 'Custom order not found' });
       }
-    }
 
-    return res.json({
-      isPaid: false,
-      paymentStatus: order.paymentStatus
+      if (order.paymentStatus === 'PAID') {
+        return res.json({ isPaid: true, paymentStatus: 'PAID', paidAt: order.paidAt, paymentId: order.cashfreePaymentId || null });
+      }
+
+      if (isRealCashfreeCustomOrder(order)) {
+        const check = await checkCashfreeCustomOrderPayment(
+          order.cashfreeLinkId || order.razorpayQrId,
+          order.cashfreeOrderId || order.razorpayOrderId
+        );
+        const expectedAmount = Number(order.finalPayableAmount ?? order.amount ?? 0);
+        if (check.isPaid) {
+          if (!isCashfreeAmountMatching(check.amount, expectedAmount, false)) {
+            return res.status(400).json({
+              isPaid: false,
+              error: `Cashfree returned a paid amount (₹${check.amount}) that does not match order total (₹${expectedAmount}).`
+            });
+          }
+
+          await (prisma as any).customOrder.updateMany({
+            where: { id: order.id, paymentStatus: { not: 'PAID' } },
+            data: {
+              paymentStatus: 'PAID',
+              paidAt: order.paidAt || new Date().toISOString(),
+              cashfreePaymentId: check.paymentId || order.cashfreePaymentId || null,
+              updatedAt: new Date().toISOString()
+            }
+          });
+          const updated = await (prisma as any).customOrder.findUnique({ where: { id: order.id } });
+          return res.json({
+            isPaid: true,
+            paymentStatus: 'PAID',
+            paidAt: updated?.paidAt || new Date().toISOString(),
+            paymentId: check.paymentId || null
+          });
+        }
+      }
+
+      return res.json({
+        isPaid: false,
+        paymentStatus: order.paymentStatus
+      });
     });
   } catch (err: any) {
     console.error('Error verifying public custom order payment:', err);
@@ -9250,8 +10776,264 @@ app.post('/api/custom-orders/:id/verify-payment', async (req: Request, res: Resp
 });
 
 // 4. Verify status of custom order with Cashfree (Admin)
-// Supports verification even after expiry or past 1 hour
+// Supports verification even after 1-hour expiry
 app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    return await withKeyLock(`custom_pay_${id}`, async () => {
+      const order = await (prisma as any).customOrder.findUnique({ where: { id } });
+      if (!order) {
+        return res.status(404).json({ error: 'Custom order not found' });
+      }
+
+      if (order.paymentStatus === 'PAID') {
+        return res.json({ customOrder: order, message: 'Custom order is already marked as Paid.' });
+      }
+
+      let isPaid = false;
+      let paymentDetails: any = null;
+
+      if (isRealCashfreeCustomOrder(order)) {
+        const check = await checkCashfreeCustomOrderPayment(
+          order.cashfreeLinkId || order.razorpayQrId,
+          order.cashfreeOrderId || order.razorpayOrderId
+        );
+        if (check.isPaid) {
+          const expectedAmount = Number(order.finalPayableAmount ?? order.amount ?? 0);
+          if (!isCashfreeAmountMatching(check.amount, expectedAmount, false)) {
+            return res.status(400).json({
+              error: `Cashfree returned a paid amount (₹${check.amount}) that does not match order total (₹${expectedAmount}).`
+            });
+          }
+          isPaid = true;
+          paymentDetails = check;
+        }
+      }
+
+      if (isPaid) {
+        await (prisma as any).customOrder.updateMany({
+          where: { id, paymentStatus: { not: 'PAID' } },
+          data: {
+            paymentStatus: 'PAID',
+            paidAt: order.paidAt || new Date().toISOString(),
+            cashfreePaymentId: paymentDetails?.paymentId || order.cashfreePaymentId || null,
+            updatedAt: new Date().toISOString()
+          }
+        });
+        const updated = await (prisma as any).customOrder.findUnique({ where: { id } });
+        return res.json({
+          customOrder: updated,
+          message: paymentDetails?.paymentId
+            ? `Payment confirmed & verified via Cashfree! (Ref: ${paymentDetails.paymentId}) ✅`
+            : 'Payment confirmed & verified via Cashfree! ✅'
+        });
+      }
+
+      return res.json({
+        customOrder: order,
+        message: !isRealCashfreeCustomOrder(order)
+          ? 'Simulated/test QR cannot be auto-verified with Cashfree. Use Mark as Paid for manual offline settlement.'
+          : order.paymentStatus === 'EXPIRED'
+          ? 'Payment has not been detected on Cashfree for this QR / Payment Link.'
+          : 'Payment has not been credited yet. Status remains Awaiting Payment.'
+      });
+    });
+  } catch (err: any) {
+    console.error('Error verifying custom order status:', err);
+    return res.status(500).json({ error: err.message || 'Failed to verify custom order payment status' });
+  }
+});
+
+// 4B. Regenerate Expired QR Code on the SAME CustomOrder record (Admin)
+app.post('/api/admin/custom-orders/:id/regenerate-qr', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    return await withKeyLock(`custom_regen_${id}`, async () => {
+      const existingCheck = await (prisma as any).customOrder.findUnique({ where: { id } });
+      if (!existingCheck) {
+        return res.status(404).json({ error: 'Custom order not found' });
+      }
+      if (existingCheck.paymentStatus === 'PAID') {
+        return res.status(400).json({ error: 'This custom order is already Paid. Cannot regenerate QR.' });
+      }
+      if (existingCheck.paymentStatus === 'CANCELLED') {
+        return res.status(400).json({ error: 'Cancelled custom orders cannot regenerate a QR code.' });
+      }
+
+      // Multi-instance DB-level lease: claim qrLockUntil atomically in PostgreSQL before touching Cashfree
+      const nowDate = new Date();
+      const lockUntil = new Date(Date.now() + 30_000);
+      const lockClaim = await (prisma as any).customOrder.updateMany({
+        where: {
+          id,
+          paymentStatus: { notIn: ['PAID', 'CANCELLED'] },
+          OR: [{ qrLockUntil: null }, { qrLockUntil: { lte: nowDate } }]
+        },
+        data: {
+          qrLockUntil: lockUntil,
+          updatedAt: nowDate.toISOString()
+        }
+      });
+      if (!lockClaim || lockClaim.count === 0) {
+        return res.status(409).json({
+          error: 'QR regeneration is already in progress or this order was already settled. Refresh and try again.'
+        });
+      }
+
+      try {
+        const order = await (prisma as any).customOrder.findUnique({ where: { id } });
+        if (!order) {
+          return res.status(404).json({ error: 'Custom order not found' });
+        }
+        if (order.paymentStatus === 'PAID') {
+          return res.status(400).json({ error: 'This custom order is already Paid. Cannot regenerate QR.' });
+        }
+        if (order.paymentStatus === 'CANCELLED') {
+          return res.status(400).json({ error: 'Cancelled custom orders cannot regenerate a QR code.' });
+        }
+
+        // Re-verify against Cashfree before regenerating so settled payments are never overwritten
+        if (isRealCashfreeCustomOrder(order)) {
+          const preCheck = await checkCashfreeCustomOrderPayment(
+            order.cashfreeLinkId || order.razorpayQrId,
+            order.cashfreeOrderId || order.razorpayOrderId
+          ).catch(() => ({ isPaid: false, paymentId: undefined }));
+
+          if (preCheck.isPaid) {
+            const updatedPaid = await (prisma as any).customOrder.update({
+              where: { id: order.id },
+              data: {
+                paymentStatus: 'PAID',
+                paidAt: order.paidAt || new Date().toISOString(),
+                cashfreePaymentId: (preCheck as any).paymentId || order.cashfreePaymentId || null,
+                qrLockUntil: null,
+                updatedAt: new Date().toISOString()
+              }
+            });
+            return res.json({
+              customOrder: updatedPaid,
+              alreadyPaid: true,
+              message: 'Payment was already completed on Cashfree! Order updated to PAID.'
+            });
+          }
+        }
+
+        const isStillActive =
+          order.paymentStatus === 'AWAITING_PAYMENT' &&
+          order.expiresAt &&
+          new Date(order.expiresAt).getTime() > Date.now();
+
+        if (isStillActive && req.body?.force !== true) {
+          return res.status(400).json({
+            error: 'An active non-expired QR code already exists for this order. Wait for the 1-hour timer to expire or cancel it first.'
+          });
+        }
+
+        // Abort if existing live Cashfree payment link/order could not be deactivated so two payable links never coexist
+        if (order.razorpayQrId || order.razorpayOrderId || order.cashfreeLinkId || order.cashfreeOrderId) {
+          const deactivated = await deactivateCashfreeCustomOrder(
+            order.cashfreeLinkId || order.razorpayQrId,
+            order.cashfreeOrderId || order.razorpayOrderId
+          );
+          if (!deactivated) {
+            return res.status(502).json({
+              error:
+                'Could not deactivate the previous Cashfree payment link/order. Aborted QR regeneration to prevent multiple payable links for the same order.'
+            });
+          }
+        }
+
+        const publicOrigin = resolvePublicOrigin(req);
+        const payableAmount = Number(order.finalPayableAmount ?? order.amount ?? 0);
+
+        const qrResult = await generateCashfreeCustomOrderQr({
+          orderDbId: order.id,
+          customerName: order.customerName,
+          phone: order.phone,
+          email: order.email,
+          description: order.description || order.customOrderName || null,
+          amount: payableAmount,
+          deliveryType: order.deliveryType,
+          validityMinutes: CUSTOM_ORDER_QR_VALIDITY_MINUTES,
+          publicOrigin
+        });
+
+        let updated = await (prisma as any).customOrder.update({
+          where: { id: order.id },
+          data: {
+            paymentStatus: 'AWAITING_PAYMENT',
+            razorpayOrderId: qrResult.orderId,
+            razorpayQrId: qrResult.qrOrLinkId,
+            cashfreeOrderId: qrResult.orderId,
+            cashfreeLinkId: qrResult.qrOrLinkId,
+            qrImageUrl: qrResult.qrImageUrl,
+            paymentLink: qrResult.paymentLink,
+            isSimulated: qrResult.isSimulated,
+            expiresAt: safeToISOString(qrResult.expiresAt),
+            qrRegeneratedCount: Number(order.qrRegeneratedCount || 0) + 1,
+            qrLockUntil: null,
+            updatedAt: new Date().toISOString()
+          }
+        });
+
+        let notifications: { email: any; sms: any } = { email: null, sms: null };
+        if (req.body?.notifyCustomer !== false) {
+          const [emailRes, smsRes] = await Promise.all([
+            sendCustomOrderConfirmationEmail(updated, publicOrigin).catch((e: any) => ({
+              success: false,
+              status: 'FAILED' as const,
+              provider: 'Resend',
+              messageId: undefined as string | undefined,
+              sentAt: undefined as string | undefined,
+              error: e?.message || 'Email send failed'
+            })),
+            sendCustomOrderSmsOrWhatsapp(updated, publicOrigin).catch((e: any) => ({
+              success: false,
+              status: 'FAILED' as const,
+              provider: 'SMS/WhatsApp',
+              messageId: undefined as string | undefined,
+              sentAt: undefined as string | undefined,
+              error: e?.message || 'SMS/WhatsApp send failed'
+            }))
+          ]);
+          notifications = { email: emailRes, sms: smsRes };
+          updated = await (prisma as any).customOrder.update({
+            where: { id: updated.id },
+            data: {
+              emailNotificationStatus: emailRes.status,
+              emailSentAt: emailRes.sentAt || updated.emailSentAt,
+              emailError: emailRes.error || null,
+              emailMessageId: emailRes.messageId || updated.emailMessageId,
+              smsNotificationStatus: smsRes.status,
+              smsSentAt: smsRes.sentAt || updated.smsSentAt,
+              smsError: smsRes.error || null,
+              smsProvider: smsRes.provider || updated.smsProvider,
+              smsMessageId: smsRes.messageId || updated.smsMessageId,
+              updatedAt: new Date().toISOString()
+            }
+          });
+        }
+
+        return res.json({
+          customOrder: updated,
+          notifications,
+          message: 'New 1-hour Cashfree QR code generated on the existing custom order.'
+        });
+      } finally {
+        await (prisma as any).customOrder.updateMany({
+          where: { id, qrLockUntil: lockUntil },
+          data: { qrLockUntil: null }
+        }).catch(() => {});
+      }
+    });
+  } catch (err: any) {
+    console.error('Error regenerating custom order QR:', err);
+    return res.status(500).json({ error: err?.message || 'Failed to regenerate Cashfree QR code' });
+  }
+});
+
+// 4C. Resend Email Notification ONLY (never creates new Cashfree payment request)
+app.post('/api/admin/custom-orders/:id/resend-email', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const order = await (prisma as any).customOrder.findUnique({ where: { id } });
@@ -9259,49 +11041,75 @@ app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, a
       return res.status(404).json({ error: 'Custom order not found' });
     }
 
-    if (order.paymentStatus === 'PAID') {
-      return res.json({ customOrder: order, message: 'Custom order is already marked as Paid.' });
-    }
-
-    let isPaid = false;
-    let paymentDetails: any = null;
-
-    if (isRealCashfreeCustomOrder(order)) {
-      const check = await checkCashfreeCustomOrderPayment(order.razorpayQrId, order.razorpayOrderId);
-      if (check.isPaid) {
-        isPaid = true;
-        paymentDetails = check;
+    const emailRes = await sendCustomOrderConfirmationEmail(order, resolvePublicOrigin(req));
+    const updated = await (prisma as any).customOrder.update({
+      where: { id: order.id },
+      data: {
+        emailNotificationStatus: emailRes.status,
+        emailSentAt: emailRes.sentAt || order.emailSentAt || null,
+        emailError: emailRes.error || null,
+        emailMessageId: emailRes.messageId || order.emailMessageId || null,
+        updatedAt: new Date().toISOString()
       }
-    }
+    });
 
-    if (isPaid) {
-      const updated = await (prisma as any).customOrder.update({
-        where: { id },
-        data: {
-          paymentStatus: 'PAID',
-          paidAt: order.paidAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString()
-        }
-      });
-      return res.json({
+    if (!emailRes.success) {
+      return res.status(400).json({
         customOrder: updated,
-        message: paymentDetails?.paymentId
-          ? `Payment confirmed & verified via Cashfree! (Ref: ${paymentDetails.paymentId}) ✅`
-          : 'Payment confirmed & verified via Cashfree! ✅'
+        result: emailRes,
+        error: emailRes.error || 'Failed to send confirmation email.'
       });
     }
 
     return res.json({
-      customOrder: order,
-      message: !isRealCashfreeCustomOrder(order)
-        ? 'Simulated/test QR cannot be auto-verified with Cashfree. Use Mark as Paid for manual offline settlement.'
-        : order.paymentStatus === 'EXPIRED'
-        ? 'Payment has not been detected on Cashfree for this QR / Payment Link.'
-        : 'Payment has not been credited yet. Status remains Awaiting Payment.'
+      customOrder: updated,
+      result: emailRes,
+      message: `Confirmation email sent to ${order.email}.`
     });
   } catch (err: any) {
-    console.error('Error verifying custom order status:', err);
-    return res.status(500).json({ error: err.message || 'Failed to verify custom order payment status' });
+    console.error('Error resending custom order email:', err);
+    return res.status(500).json({ error: err?.message || 'Failed to resend email' });
+  }
+});
+
+// 4D. Resend SMS / WhatsApp Notification ONLY (never creates new Cashfree payment request)
+app.post('/api/admin/custom-orders/:id/resend-message', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const order = await (prisma as any).customOrder.findUnique({ where: { id } });
+    if (!order) {
+      return res.status(404).json({ error: 'Custom order not found' });
+    }
+
+    const smsRes = await sendCustomOrderSmsOrWhatsapp(order, resolvePublicOrigin(req));
+    const updated = await (prisma as any).customOrder.update({
+      where: { id: order.id },
+      data: {
+        smsNotificationStatus: smsRes.status,
+        smsSentAt: smsRes.sentAt || order.smsSentAt || null,
+        smsError: smsRes.error || null,
+        smsProvider: smsRes.provider || order.smsProvider || null,
+        smsMessageId: smsRes.messageId || order.smsMessageId || null,
+        updatedAt: new Date().toISOString()
+      }
+    });
+
+    if (!smsRes.success) {
+      return res.status(400).json({
+        customOrder: updated,
+        result: smsRes,
+        error: smsRes.error || 'Failed to send SMS / WhatsApp message.'
+      });
+    }
+
+    return res.json({
+      customOrder: updated,
+      result: smsRes,
+      message: `Payment message sent via ${smsRes.provider || 'SMS/WhatsApp'} to ${order.phone}.`
+    });
+  } catch (err: any) {
+    console.error('Error resending custom order SMS/WhatsApp:', err);
+    return res.status(500).json({ error: err?.message || 'Failed to resend message' });
   }
 });
 
@@ -9314,8 +11122,11 @@ app.post('/api/admin/custom-orders/:id/cancel', requireAdminMiddleware, async (r
       return res.status(404).json({ error: 'Custom order not found' });
     }
 
-    if (order.razorpayQrId || order.razorpayOrderId) {
-      await deactivateCashfreeCustomOrder(order.razorpayQrId, order.razorpayOrderId);
+    if (order.razorpayQrId || order.razorpayOrderId || order.cashfreeLinkId || order.cashfreeOrderId) {
+      await deactivateCashfreeCustomOrder(
+        order.cashfreeLinkId || order.razorpayQrId,
+        order.cashfreeOrderId || order.razorpayOrderId
+      );
     }
 
     const updated = await (prisma as any).customOrder.update({
@@ -9383,8 +11194,11 @@ app.delete('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: R
     }
 
     // Deactivate in Cashfree if still active
-    if (order.razorpayQrId || order.razorpayOrderId) {
-      await deactivateCashfreeCustomOrder(order.razorpayQrId, order.razorpayOrderId).catch(() => {});
+    if (order.razorpayQrId || order.razorpayOrderId || order.cashfreeLinkId || order.cashfreeOrderId) {
+      await deactivateCashfreeCustomOrder(
+        order.cashfreeLinkId || order.razorpayQrId,
+        order.cashfreeOrderId || order.razorpayOrderId
+      ).catch(() => {});
     }
 
     await (prisma as any).customOrder.delete({
@@ -9477,7 +11291,7 @@ app.patch('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: Re
       } else if (statusUpper === 'AWAITING_PAYMENT') {
         // Protect from autoExpirePendingCustomOrders immediately flipping it back to EXPIRED
         if (!existing?.expiresAt || new Date(existing.expiresAt).getTime() <= Date.now()) {
-          updateData.expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+          updateData.expiresAt = new Date(Date.now() + CUSTOM_ORDER_QR_VALIDITY_MINUTES * 60 * 1000).toISOString();
         }
       }
     }
@@ -9491,7 +11305,7 @@ app.patch('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: Re
       });
     } else {
       const initialStatus = paymentStatus ? String(paymentStatus).toUpperCase() : 'PAID';
-      const futureExpiry = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const futureExpiry = new Date(Date.now() + CUSTOM_ORDER_QR_VALIDITY_MINUTES * 60 * 1000).toISOString();
       updated = await (prisma as any).customOrder.upsert({
         where: { id: cleanId },
         create: {

@@ -404,14 +404,16 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({ order: i
               })}
             </div>
 
-            <div className="bg-slate-50 p-3 rounded-xl text-xs space-y-1 pt-2">
+            <div className="bg-slate-50 p-3.5 rounded-xl text-xs space-y-1.5 pt-2.5 border border-slate-200/70">
               <div className="flex justify-between text-slate-600">
-                <span>Subtotal</span>
-                <span>₹{Number(order.subtotal || 0).toLocaleString('en-IN')}</span>
+                <span>Delivery Method</span>
+                <span className="font-bold text-slate-800">
+                  {order.deliveryMethod === 'STORE_PICKUP' ? 'Store Pickup (Hyderabad)' : 'Home Delivery'}
+                </span>
               </div>
               <div className="flex justify-between text-slate-600">
-                <span>Tax (GST)</span>
-                <span>₹{Number(order.tax ?? (order as any).taxAmount ?? 0).toLocaleString('en-IN')}</span>
+                <span>Product Subtotal</span>
+                <span>₹{Number(order.subtotal || 0).toLocaleString('en-IN')}</span>
               </div>
               {Number(order.discountAmount || 0) > 0 && (
                 <div className="flex justify-between text-emerald-600 font-semibold">
@@ -419,8 +421,37 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({ order: i
                   <span>-₹{Number(order.discountAmount || 0).toLocaleString('en-IN')}</span>
                 </div>
               )}
-              <div className="flex justify-between font-black text-sm text-slate-900 pt-1 border-t border-slate-200">
-                <span>Total Paid</span>
+              <div className="flex justify-between text-slate-600">
+                <span>Delivery Charges</span>
+                <span>₹{Number(order.shippingFee ?? (order as any).shippingCharge ?? 0).toLocaleString('en-IN')}</span>
+              </div>
+              <div className="flex justify-between text-slate-600">
+                <span>Taxable Amount</span>
+                <span>₹{Number(order.taxableAmount ?? order.subtotal ?? 0).toLocaleString('en-IN')}</span>
+              </div>
+              {Number(order.igstAmount || 0) > 0 ? (
+                <div className="flex justify-between text-slate-600">
+                  <span>IGST ({order.placeOfSupplyState || 'Inter-State'})</span>
+                  <span>₹{Number(order.igstAmount).toLocaleString('en-IN')}</span>
+                </div>
+              ) : (
+                <>
+                  <div className="flex justify-between text-slate-600">
+                    <span>CGST</span>
+                    <span>₹{Number(order.cgstAmount ?? Number(order.tax ?? (order as any).taxAmount ?? 0) / 2).toLocaleString('en-IN')}</span>
+                  </div>
+                  <div className="flex justify-between text-slate-600">
+                    <span>SGST</span>
+                    <span>₹{Number(order.sgstAmount ?? Number(order.tax ?? (order as any).taxAmount ?? 0) / 2).toLocaleString('en-IN')}</span>
+                  </div>
+                </>
+              )}
+              <div className="flex justify-between text-slate-700 font-semibold">
+                <span>Total GST</span>
+                <span>₹{Number(order.tax ?? (order as any).taxAmount ?? 0).toLocaleString('en-IN')}</span>
+              </div>
+              <div className="flex justify-between font-black text-sm text-slate-900 pt-1.5 border-t border-slate-200">
+                <span>Total Payable / Paid</span>
                 <span className="text-indigo-600">₹{Number(order.totalAmount ?? (order as any).total ?? 0).toLocaleString('en-IN')}</span>
               </div>
             </div>

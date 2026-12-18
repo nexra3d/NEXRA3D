@@ -1,18 +1,30 @@
 import { Resend } from 'resend';
 import { cleanNormalizeEmail } from './validation.js';
 
-const resendApiKey = process.env.RESEND_API_KEY;
+function getCleanResendKey(): string {
+  return String(process.env.RESEND_API_KEY || '').trim();
+}
 
-export const isResendConfigured = Boolean(
-  resendApiKey && 
-  resendApiKey !== 're_sample_resend_api_key' && 
-  resendApiKey.startsWith('re_')
-);
+export function checkResendConfigured(): boolean {
+  const key = getCleanResendKey();
+  return Boolean(key && key !== 're_sample_resend_api_key' && key.startsWith('re_'));
+}
 
+export const isResendConfigured = checkResendConfigured();
+
+let cachedKey = '';
 let resendInstance: Resend | null = null;
 
-if (isResendConfigured) {
-  resendInstance = new Resend(resendApiKey);
+function getResendClient(): Resend | null {
+  if (!checkResendConfigured()) {
+    return null;
+  }
+  const key = getCleanResendKey();
+  if (!resendInstance || cachedKey !== key) {
+    cachedKey = key;
+    resendInstance = new Resend(key);
+  }
+  return resendInstance;
 }
 
 export interface SendEmailOptions {
@@ -29,9 +41,11 @@ export async function sendEmail(options: SendEmailOptions) {
     : cleanNormalizeEmail(options.to);
 
   const targetTo = Array.isArray(cleanTo) ? cleanTo.join(', ') : cleanTo;
+  const client = getResendClient();
+  const strictProd = process.env.NODE_ENV === 'production' && !process.env.VITEST;
 
   // Use Resend API if configured
-  if (isResendConfigured && resendInstance) {
+  if (client) {
     // Candidates for "from" email in order of preference
     const fromCandidates: string[] = [];
     if (options.from) fromCandidates.push(options.from);
@@ -39,7 +53,9 @@ export async function sendEmail(options: SendEmailOptions) {
     fromCandidates.push('NEXRA 3D <orders@nexra3d.in>');
     fromCandidates.push('orders@nexra3d.in');
     fromCandidates.push('NEXRA 3D <orders@orders.nexra3d.in>');
-    fromCandidates.push('NEXRA 3D <onboarding@resend.dev>');
+    if (!strictProd) {
+      fromCandidates.push('NEXRA 3D <onboarding@resend.dev>');
+    }
 
     // Deduplicate candidates
     const uniqueCandidates = Array.from(new Set(fromCandidates));
@@ -48,7 +64,7 @@ export async function sendEmail(options: SendEmailOptions) {
 
     for (const fromCandidate of uniqueCandidates) {
       try {
-        const data = await resendInstance.emails.send({
+        const data = await client.emails.send({
           from: fromCandidate,
           to: cleanTo,
           subject: options.subject,
@@ -62,9 +78,9 @@ export async function sendEmail(options: SendEmailOptions) {
           lastError = errMsg;
           // If error is domain verification related, try next candidate
           if (
-            errMsg.toLowerCase().includes('domain') || 
-            errMsg.toLowerCase().includes('verify') || 
-            errMsg.toLowerCase().includes('not verified') || 
+            errMsg.toLowerCase().includes('domain') ||
+            errMsg.toLowerCase().includes('verify') ||
+            errMsg.toLowerCase().includes('not verified') ||
             errMsg.toLowerCase().includes('not found')
           ) {
             continue;
@@ -85,19 +101,18 @@ export async function sendEmail(options: SendEmailOptions) {
     }
 
     console.error(`[Resend Error] All sender candidates failed for ${targetTo}. Last error: ${lastError}`);
-    return { 
-      success: false, 
+    return {
+      success: false,
       error: lastError || 'Failed to dispatch email via Resend',
-      provider: 'Resend' 
+      provider: 'Resend'
     };
   }
 
   // Fallback log if no email credentials configured in environment variables
   console.warn(`[Email Simulated Mode] RESEND_API_KEY is not set in environment variables. Simulated dispatch to ${targetTo}: "${options.subject}"`);
-  return { 
-    success: false, 
-    simulated: true, 
-    error: 'RESEND_API_KEY environment variable is missing on the server. Please add RESEND_API_KEY in app Settings.' 
+  return {
+    success: false,
+    simulated: true,
+    error: 'RESEND_API_KEY environment variable is missing on the server. Please add RESEND_API_KEY in app Settings.'
   };
 }
-

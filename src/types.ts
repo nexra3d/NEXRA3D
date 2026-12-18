@@ -292,6 +292,15 @@ export interface Order {
   tax: number;
   shippingFee: number;
   discountAmount: number;
+  deliveryMethod?: 'STORE_PICKUP' | 'HOME_DELIVERY';
+  gstMode?: 'EXCLUSIVE' | 'INCLUSIVE';
+  supplierState?: string;
+  placeOfSupplyState?: string | null;
+  taxableAmount?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  igstAmount?: number;
+  deliveryGstAmount?: number;
   couponCode?: string;
   totalAmount: number;
   orderStatus: OrderStatus;
@@ -364,6 +373,18 @@ export interface SalesReport {
   totalCustomOrders?: number;
   customOrdersAwaitingCount?: number;
   customOrdersCancelledCount?: number;
+  customOrdersBreakdown?: {
+    productRevenue: number;
+    shippingCollected: number;
+    gstCollected: number;
+    cgstCollected: number;
+    sgstCollected: number;
+    igstCollected: number;
+    totalCollected: number;
+    pendingPaymentsAmount: number;
+    pendingPaymentsCount: number;
+    successfulPaymentsCount: number;
+  };
 }
 
 export interface Service {
@@ -471,6 +492,7 @@ export interface SiteSetting {
 
 export type CustomOrderDeliveryType = 'STORE_PICKUP' | 'HOME_DELIVERY' | 'COURIER_DELIVERY';
 export type CustomOrderPaymentStatus = 'AWAITING_PAYMENT' | 'PAID' | 'CANCELLED' | 'EXPIRED';
+export type CustomOrderNotificationStatus = 'PENDING' | 'SENT' | 'DELIVERED' | 'FAILED';
 
 export interface CustomOrder {
   id: string;
@@ -481,15 +503,64 @@ export interface CustomOrder {
   customOrderName?: string | null;
   imageUrl?: string | null;
   isPublic?: boolean;
+  quantity?: number;
+  unitPrice?: number;
+  productSubtotal?: number;
+  discountAmount?: number;
+  taxableAmount?: number;
+  gstMode?: 'EXCLUSIVE' | 'INCLUSIVE';
+  gstRate?: number;
+  supplierState?: string;
+  placeOfSupplyState?: string | null;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  igstAmount?: number;
+  totalGstAmount?: number;
+  deliveryCharges?: number;
+  deliveryGstRate?: number;
+  deliveryGstAmount?: number;
+  finalPayableAmount?: number;
   amount: number;
   deliveryType: CustomOrderDeliveryType;
+  deliveryAddressLine1?: string | null;
+  deliveryAddressLine2?: string | null;
+  deliveryLandmark?: string | null;
+  deliveryCity?: string | null;
+  deliveryState?: string | null;
+  deliveryPincode?: string | null;
+  packageLengthCm?: number | null;
+  packageWidthCm?: number | null;
+  packageHeightCm?: number | null;
+  actualWeightKg?: number | null;
+  volumetricWeightKg?: number | null;
+  chargeableWeightKg?: number | null;
+  volumetricDivisor?: number | null;
+  delhiveryServiceable?: boolean | null;
+  delhiveryServiceType?: string | null;
+  delhiveryEstimatedDays?: number | null;
+  delhiveryEstimatedText?: string | null;
+  previewApprovedAt?: string | null;
+  previewApprovalHash?: string | null;
   notes?: string | null;
   paymentStatus: CustomOrderPaymentStatus;
   razorpayOrderId?: string | null;
   razorpayQrId?: string | null;
+  cashfreeOrderId?: string | null;
+  cashfreePaymentId?: string | null;
+  cashfreeLinkId?: string | null;
   qrImageUrl?: string | null;
   paymentLink?: string | null;
   isSimulated?: boolean;
+  qrRegeneratedCount?: number;
+  emailNotificationStatus?: CustomOrderNotificationStatus;
+  emailSentAt?: string | null;
+  emailError?: string | null;
+  emailMessageId?: string | null;
+  smsNotificationStatus?: CustomOrderNotificationStatus;
+  smsSentAt?: string | null;
+  smsError?: string | null;
+  smsMessageId?: string | null;
+  smsProvider?: string | null;
   expiresAt?: string | null;
   paidAt?: string | null;
   createdAt: string;

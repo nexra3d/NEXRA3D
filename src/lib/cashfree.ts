@@ -252,7 +252,20 @@ export async function terminateCashfreeOrder(orderId: string): Promise<boolean> 
       body: JSON.stringify({ order_status: 'TERMINATED' }),
       signal: AbortSignal.timeout(8000)
     });
-    return res.ok;
+    if (res.ok) return true;
+
+    // Inspect current order status; already-expired/terminated/cancelled orders are safely non-payable
+    const getRes = await fetch(`${cfg.baseUrl}/orders/${encodeURIComponent(orderId)}`, {
+      method: 'GET',
+      headers: getCashfreeHeaders(cfg),
+      signal: AbortSignal.timeout(6000)
+    }).catch(() => null);
+    if (getRes?.ok) {
+      const data: any = await getRes.json().catch(() => ({}));
+      const status = String(data?.order_status || '').toUpperCase();
+      return status === 'TERMINATED' || status === 'EXPIRED' || status === 'CANCELLED';
+    }
+    return res.status === 404;
   } catch {
     return false;
   }
@@ -422,6 +435,19 @@ async function generateQrDataUrlFromString(content: string): Promise<string> {
  *   Strict Error: If ALL Cashfree creation calls fail while credentials are configured, throw a
  *           clear error instead of silently falling back to an unmonitored static QR.
  */
+export async function generateCustomOrderQrPngBuffer(content: string): Promise<Buffer | null> {
+  try {
+    return await QRCode.toBuffer(content, {
+      errorCorrectionLevel: 'H',
+      margin: 2,
+      width: 380,
+      color: { dark: '#0f172a', light: '#ffffff' }
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function generateCashfreeCustomOrderQr(params: {
   orderDbId: string;
   customerName: string;
@@ -441,12 +467,13 @@ export async function generateCashfreeCustomOrderQr(params: {
     description,
     amount,
     deliveryType,
-    validityMinutes = 10080,
+    validityMinutes = 60,
     publicOrigin
   } = params;
 
   const cfg = getCashfreeConfig();
-  const expiresAt = new Date(Date.now() + validityMinutes * 60 * 1000);
+  const safeValidityMins = Number.isFinite(Number(validityMinutes)) && Number(validityMinutes) > 0 ? Number(validityMinutes) : 60;
+  const expiresAt = new Date(Date.now() + safeValidityMins * 60 * 1000);
   const cleanAmount = Number(Number(amount).toFixed(2));
   const cleanPhone = sanitizeCustomerPhone(phone);
   const cleanEmail = isValidEmail(email) ? String(email).trim() : undefined;
@@ -840,9 +867,24 @@ export async function deactivateCashfreeCustomOrder(
       if (res.ok) {
         console.log(`[Cashfree Link] Cancelled payment link ${cleanQrOrLink}`);
       } else {
-        const errText = await res.text().catch(() => '');
-        console.warn(`[Cashfree Link] Could not cancel link ${cleanQrOrLink}:`, errText);
-        success = false;
+        const statusCheck = await fetch(`${cfg.baseUrl}/links/${encodeURIComponent(cleanQrOrLink)}`, {
+          method: 'GET',
+          headers: getCashfreeHeaders(cfg),
+          signal: AbortSignal.timeout(6000)
+        }).catch(() => null);
+        let alreadyInactive = res.status === 404;
+        if (statusCheck?.ok) {
+          const linkData: any = await statusCheck.json().catch(() => ({}));
+          const linkStatus = String(linkData?.link_status || '').toUpperCase();
+          if (linkStatus === 'EXPIRED' || linkStatus === 'CANCELLED' || linkStatus === 'INACTIVE' || linkStatus === 'TERMINATED') {
+            alreadyInactive = true;
+          }
+        }
+        if (!alreadyInactive) {
+          const errText = await res.text().catch(() => '');
+          console.warn(`[Cashfree Link] Could not cancel active link ${cleanQrOrLink}:`, errText);
+          success = false;
+        }
       }
     } catch (err) {
       console.error(`[Cashfree Link] Error cancelling link ${cleanQrOrLink}:`, err);
@@ -865,6 +907,9 @@ export async function deactivateCashfreeCustomOrder(
     const terminated = await terminateCashfreeOrder(pgOrderCandidate);
     if (terminated) {
       console.log(`[Cashfree Order] Terminated PG order ${pgOrderCandidate}`);
+    } else {
+      console.warn(`[Cashfree Order] Failed to terminate active PG order ${pgOrderCandidate}`);
+      success = false;
     }
   }
 

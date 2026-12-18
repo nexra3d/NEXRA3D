@@ -83,6 +83,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [analytics, setAnalytics] = useState<SalesReport | null>(null);
   const [customersList, setCustomersList] = useState<User[]>([]);
   const [integrationsStatus, setIntegrationsStatus] = useState<any[]>([]);
+  const [gstSettingsState, setGstSettingsState] = useState<{
+    defaultPricingMode: 'EXCLUSIVE' | 'INCLUSIVE';
+    supplierState: string;
+    loading: boolean;
+    saving: boolean;
+    message: string | null;
+    error: string | null;
+  }>({
+    defaultPricingMode: 'EXCLUSIVE',
+    supplierState: 'Telangana',
+    loading: false,
+    saving: false,
+    message: null,
+    error: null
+  });
 
   // Shipping & Logistics State
   const [shipmentsList, setShipmentsList] = useState<Shipment[]>([]);
@@ -568,6 +583,58 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
       })
       .catch((err) => console.error(err));
+
+    setGstSettingsState((prev) => ({ ...prev, loading: true }));
+    fetch('/api/admin/gst-settings', { headers: getAuthHeaders(), credentials: 'include' })
+      .then((res) => res.json())
+      .then((data) => {
+        if (data && !data.error) {
+          setGstSettingsState((prev) => ({
+            ...prev,
+            defaultPricingMode: data.defaultPricingMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE',
+            supplierState: data.supplierState || 'Telangana',
+            loading: false
+          }));
+        } else {
+          setGstSettingsState((prev) => ({ ...prev, loading: false }));
+        }
+      })
+      .catch(() => setGstSettingsState((prev) => ({ ...prev, loading: false })));
+  };
+
+  const handleSaveGstSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGstSettingsState((prev) => ({ ...prev, saving: true, message: null, error: null }));
+    try {
+      const res = await fetch('/api/admin/gst-settings', {
+        method: 'PUT',
+        headers: getAuthHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({
+          defaultPricingMode: gstSettingsState.defaultPricingMode,
+          supplierState: gstSettingsState.supplierState
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to update GST settings');
+      }
+      setGstSettingsState((prev) => ({
+        ...prev,
+        defaultPricingMode: data.defaultPricingMode === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE',
+        supplierState: data.supplierState || 'Telangana',
+        saving: false,
+        message: 'GST settings saved across storefront and custom orders.',
+        error: null
+      }));
+    } catch (err: any) {
+      setGstSettingsState((prev) => ({
+        ...prev,
+        saving: false,
+        message: null,
+        error: err.message || 'Unable to save GST settings.'
+      }));
+    }
   };
 
   const handleForceSync = () => {
@@ -2325,35 +2392,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
                   <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl space-y-1">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase">Custom Order Revenue</span>
+                    <span className="text-[10px] font-bold text-slate-500 uppercase">Total Collected</span>
                     <div className="text-xl font-black text-emerald-600">
-                      ₹{Number(analytics?.customOrdersRevenue ?? 0).toLocaleString('en-IN')}
+                      ₹{Number(analytics?.customOrdersBreakdown?.totalCollected ?? analytics?.customOrdersRevenue ?? 0).toLocaleString('en-IN')}
                     </div>
-                    <span className="text-[10px] text-emerald-600">Paid & settled orders only</span>
+                    <span className="text-[10px] text-emerald-600">
+                      {analytics?.customOrdersBreakdown?.successfulPaymentsCount ?? analytics?.customOrdersPaidCount ?? 0} successful payments
+                    </span>
                   </div>
 
                   <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl space-y-1">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase">Custom Orders</span>
+                    <span className="text-[10px] font-bold text-slate-500 uppercase">Product Revenue</span>
                     <div className="text-xl font-black text-indigo-600">
-                      {analytics?.customOrdersPaidCount ?? 0}
+                      ₹{Number(analytics?.customOrdersBreakdown?.productRevenue ?? 0).toLocaleString('en-IN')}
                     </div>
-                    <span className="text-[10px] text-indigo-600">Paid & settled orders</span>
+                    <span className="text-[10px] text-slate-500">Taxable product value (paid)</span>
                   </div>
 
                   <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl space-y-1">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase">Awaiting Payment</span>
-                    <div className="text-xl font-black text-amber-600">
-                      {analytics?.customOrdersAwaitingCount ?? 0}
+                    <span className="text-[10px] font-bold text-slate-500 uppercase">GST Collected</span>
+                    <div className="text-xl font-black text-purple-600">
+                      ₹{Number(analytics?.customOrdersBreakdown?.gstCollected ?? 0).toLocaleString('en-IN')}
                     </div>
-                    <span className="text-[10px] text-amber-600">Active UPI QR</span>
+                    <span className="text-[10px] text-slate-500">
+                      CGST ₹{Number(analytics?.customOrdersBreakdown?.cgstCollected ?? 0).toLocaleString('en-IN')} • SGST ₹{Number(analytics?.customOrdersBreakdown?.sgstCollected ?? 0).toLocaleString('en-IN')} • IGST ₹{Number(analytics?.customOrdersBreakdown?.igstCollected ?? 0).toLocaleString('en-IN')}
+                    </span>
                   </div>
 
                   <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl space-y-1">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase">Cancelled / Expired</span>
-                    <div className="text-xl font-black text-rose-600">
-                      {analytics?.customOrdersCancelledCount ?? 0}
+                    <span className="text-[10px] font-bold text-slate-500 uppercase">Shipping Collected</span>
+                    <div className="text-xl font-black text-cyan-700">
+                      ₹{Number(analytics?.customOrdersBreakdown?.shippingCollected ?? 0).toLocaleString('en-IN')}
                     </div>
-                    <span className="text-[10px] text-slate-400">Deactivated or timed out</span>
+                    <span className="text-[10px] text-amber-600 font-semibold">
+                      Pending: ₹{Number(analytics?.customOrdersBreakdown?.pendingPaymentsAmount ?? 0).toLocaleString('en-IN')} ({analytics?.customOrdersBreakdown?.pendingPaymentsCount ?? analytics?.customOrdersAwaitingCount ?? 0})
+                    </span>
                   </div>
                 </div>
               </div>
@@ -4373,6 +4446,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </div>
                         )}
 
+                        {/* GST & Pricing Breakdown Summary */}
+                        <div className="bg-slate-50/90 border border-slate-200 rounded-xl px-3 py-2 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span>Subtotal: <strong className="text-slate-800">₹{Number(ord.subtotal || 0).toLocaleString('en-IN')}</strong></span>
+                            {Number(ord.discountAmount || 0) > 0 && (
+                              <span className="text-emerald-600 font-semibold">Discount: -₹{Number(ord.discountAmount).toLocaleString('en-IN')}</span>
+                            )}
+                            <span>Delivery: <strong className="text-slate-800">₹{Number(ord.shippingFee ?? (ord as any).shippingCharge ?? 0).toLocaleString('en-IN')}</strong></span>
+                            <span>Taxable: <strong className="text-slate-800">₹{Number(ord.taxableAmount ?? ord.subtotal ?? 0).toLocaleString('en-IN')}</strong></span>
+                          </div>
+                          <div className="font-semibold text-slate-700">
+                            {Number(ord.igstAmount || 0) > 0
+                              ? `IGST: ₹${Number(ord.igstAmount).toLocaleString('en-IN')}`
+                              : `CGST: ₹${Number(ord.cgstAmount ?? Number(ord.tax ?? (ord as any).taxAmount ?? 0) / 2).toLocaleString('en-IN')} • SGST: ₹${Number(ord.sgstAmount ?? Number(ord.tax ?? (ord as any).taxAmount ?? 0) / 2).toLocaleString('en-IN')}`}
+                            {' '}• Total GST: <strong className="text-slate-900">₹{Number(ord.tax ?? (ord as any).taxAmount ?? 0).toLocaleString('en-IN')}</strong>
+                          </div>
+                        </div>
+
                         <div className="flex flex-wrap items-center justify-between text-[11px] text-slate-500 gap-2 pt-1 border-t border-slate-200">
                           <span>
                             Payment: <strong className="text-slate-700">{ord.paymentMethod}</strong> • Payment ID: <span className="font-mono text-emerald-700 font-bold">{(ord as any).cashfreePaymentId || (ord as any).razorpayPaymentId || (ord as any).paymentId || 'N/A'}</span>
@@ -5315,6 +5406,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {/* TAB 9: OPTIONAL INTEGRATIONS & SETUP STATUS */}
           {activeTab === 'integrations' && (
             <div className="space-y-6 text-xs">
+              {/* GST Store Configuration Card */}
+              <form onSubmit={handleSaveGstSettings} className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                  <div>
+                    <h4 className="font-extrabold text-sm text-slate-900">Centralized GST & Place-of-Supply Settings</h4>
+                    <p className="text-[11px] text-slate-500">Controls intra-state (CGST + SGST) vs inter-state (IGST) and default pricing mode across all website & custom orders.</p>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={gstSettingsState.saving}
+                    className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-4 py-2 rounded-xl cursor-pointer disabled:opacity-50"
+                  >
+                    {gstSettingsState.saving ? 'Saving...' : 'Save GST Settings'}
+                  </button>
+                </div>
+
+                {gstSettingsState.message && (
+                  <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-3 py-2 rounded-xl font-semibold">
+                    {gstSettingsState.message}
+                  </div>
+                )}
+                {gstSettingsState.error && (
+                  <div className="bg-rose-50 border border-rose-200 text-rose-700 px-3 py-2 rounded-xl font-semibold">
+                    {gstSettingsState.error}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Supplier Registered State</label>
+                    <input
+                      type="text"
+                      value={gstSettingsState.supplierState}
+                      onChange={(e) => setGstSettingsState((prev) => ({ ...prev, supplierState: e.target.value }))}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 text-xs font-semibold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Default Store Pricing Mode</label>
+                    <select
+                      value={gstSettingsState.defaultPricingMode}
+                      onChange={(e) => setGstSettingsState((prev) => ({ ...prev, defaultPricingMode: e.target.value as 'EXCLUSIVE' | 'INCLUSIVE' }))}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 text-xs font-semibold"
+                    >
+                      <option value="EXCLUSIVE">Exclusive of GST (GST added on top)</option>
+                      <option value="INCLUSIVE">Inclusive of GST (GST extracted from MRP/price)</option>
+                    </select>
+                  </div>
+                </div>
+              </form>
+
               <div className="bg-amber-50 border border-amber-200 p-5 rounded-2xl space-y-3 shadow-xs">
                 <div className="flex items-center space-x-2 text-amber-800 font-bold text-sm">
                   <Settings className="w-5 h-5 text-amber-600" />
