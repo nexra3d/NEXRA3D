@@ -155,6 +155,10 @@ model Product {
   mrp                   Decimal
   discountPercentage    Decimal             @default(0)
   taxPercentage         Decimal             @default(0)
+  hsnSacId              String?
+  hsnSacCode            String?
+  gstMode               String?
+  hsnSac                HsnSacMaster?       @relation(fields: [hsnSacId], references: [id], onDelete: SetNull)
   stockQuantity         Int                 @default(0)
   lowStockThreshold     Int                 @default(5)
   weight                Float?
@@ -340,9 +344,17 @@ model Order {
   coupon            Coupon?       @relation(fields: [couponId], references: [id], onDelete: SetNull)
   shippingAddress   Json
   billingAddress    Json?
+  customerBillingType String      @default("B2C")
+  customerLegalName String?
+  customerGstin     String?
+  billingState      String?
+  billingPincode    String?
+  placeOfSupplyRule String?
+  shippingTaxTreatment String?
   items             OrderItem[]
   shipment          Shipment?
   payment           Payment?
+  invoice           Invoice?
 
   // Delhivery Shipping Fields
   shippingProvider   String?
@@ -393,6 +405,13 @@ model OrderItem {
   quantity            Int                            @default(1)
   subtotal            Decimal?
   total               Decimal
+  hsnSacCode          String?
+  gstRate             Decimal?                       @db.Decimal(5, 2)
+  taxableAmount       Decimal?                       @db.Decimal(10, 2)
+  gstAmount           Decimal?                       @db.Decimal(10, 2)
+  cgstAmount          Decimal?                       @db.Decimal(10, 2)
+  sgstAmount          Decimal?                       @db.Decimal(10, 2)
+  igstAmount          Decimal?                       @db.Decimal(10, 2)
   imageUrl            String?
   createdAt           DateTime                       @default(now())
 
@@ -824,6 +843,18 @@ model CustomOrder {
   taxableAmount          Decimal?            @db.Decimal(10, 2)
   gstMode                String              @default("EXCLUSIVE")
   gstRate                Decimal             @default(0) @db.Decimal(5, 2)
+  hsnSacId               String?
+  hsnSacCode             String?
+  hsnSac                 HsnSacMaster?       @relation(fields: [hsnSacId], references: [id], onDelete: SetNull)
+  customerBillingType    String              @default("B2C")
+  customerLegalName      String?
+  customerGstin          String?
+  billingAddressLine1    String?
+  billingAddressLine2    String?
+  billingCity            String?
+  billingState           String?
+  billingPincode         String?
+  itemsJson              Json?
   supplierState          String              @default("Telangana")
   placeOfSupplyState     String?
   cgstAmount             Decimal             @default(0) @db.Decimal(10, 2)
@@ -879,9 +910,21 @@ model CustomOrder {
   smsProvider            String?
   expiresAt              DateTime?
   paidAt                 DateTime?
+  paymentVerificationSource String           @default("PENDING")
+  manualPaymentMethod    String?
+  manualPaymentReference String?
+  manualPaymentAmount    Decimal?            @db.Decimal(10, 2)
+  manualPaymentDate      DateTime?
+  manualPaymentReason    String?
+  manualPaymentEvidence  String?
+  manualConfirmedBy      String?
+  manualConfirmedAt      DateTime?
+  placeOfSupplyRule      String?
+  shippingTaxTreatment   String?
   createdAt              DateTime            @default(now())
   updatedAt              DateTime            @updatedAt
   reviews                CustomOrderReview[]
+  invoice                Invoice?
 
   @@index([phone])
   @@index([paymentStatus])
@@ -911,4 +954,327 @@ model CustomOrderReview {
   @@map("custom_order_reviews")
 }
 
+model CompanyGstSettings {
+  id                      String   @id @default("default")
+  key                     String   @unique @default("default")
+  legalName               String   @default("NEXRA 3D")
+  tradeName               String?  @default("NEXRA 3D")
+  gstin                   String?
+  pan                     String?
+  state                   String   @default("Telangana")
+  stateCode               String?  @default("36")
+  addressLine1            String   @default("Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar")
+  addressLine2            String?
+  city                    String   @default("Hyderabad")
+  pincode                 String   @default("500090")
+  country                 String   @default("India")
+  phone                   String?
+  email                   String?
+  website                 String?  @default("https://nexra3d.in")
+  bankName                String?
+  bankAccountNumber       String?
+  bankIfsc                String?
+  bankBranch              String?
+  upiId                   String?
+  invoicePrefix           String   @default("N3D")
+  creditNotePrefix        String   @default("CN")
+  invoiceStartSequence    Int      @default(1)
+  creditNoteStartSequence Int      @default(1)
+  invoiceIssuanceTiming   String   @default("ON_PAYMENT")
+  defaultDeliverySacCode  String?
+  defaultDeliveryGstRate  Decimal? @db.Decimal(5, 2)
+  defaultDeliveryPricingMode String @default("EXCLUSIVE")
+  shippingTaxTreatment    String   @default("COMPOSITE_PRINCIPAL")
+  registrationType        String   @default("UNREGISTERED")
+  strictHsnEnforcement    Boolean  @default(false)
+  aggregateAnnualTurnoverInr Decimal? @db.Decimal(15, 2)
+  eInvoiceApplicable      Boolean  @default(false)
+  eInvoiceThresholdInr    Decimal  @default(50000000) @db.Decimal(15, 2)
+  eWayBillThresholdInr    Decimal  @default(50000) @db.Decimal(12, 2)
+  eInvoiceProviderStatus  String   @default("NOT_CONFIGURED")
+  defaultGstMode          String   @default("EXCLUSIVE")
+  termsAndConditions      String?
+  declarationText         String?
+  authorizedSignatoryName String?
+  signatoryDesignation    String?
+  logoUrl                 String?
+  updatedBy               String?
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
 
+  @@map("company_gst_settings")
+}
+
+model HsnSacMaster {
+  id              String        @id @default(uuid())
+  code            String        @unique
+  codeType        String        @default("HSN")
+  description     String
+  gstRate         Decimal       @db.Decimal(5, 2)
+  cessRate        Decimal       @default(0) @db.Decimal(5, 2)
+  defaultUnit     String        @default("NOS")
+  sourceReference String?
+  effectiveFrom   DateTime?
+  effectiveTo     DateTime?
+  approvalStatus  String        @default("APPROVED")
+  approvedBy      String?
+  approvedAt      DateTime?
+  rateHistoryJson Json?
+  isActive        Boolean       @default(true)
+  notes           String?
+  products        Product[]
+  customOrders    CustomOrder[]
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([codeType])
+  @@index([isActive])
+  @@index([approvalStatus])
+  @@map("hsn_sac_master")
+}
+
+model InvoiceSequence {
+  id            String   @id @default(uuid())
+  docType       String
+  financialYear String
+  prefix        String
+  lastNumber    Int      @default(0)
+  updatedAt     DateTime @updatedAt
+
+  @@unique([docType, financialYear])
+  @@map("invoice_sequences")
+}
+
+model Invoice {
+  id                         String        @id @default(uuid())
+  invoiceNumber              String        @unique
+  sequenceNumber             Int
+  financialYear              String
+  sourceType                 String
+  orderId                    String?       @unique
+  order                      Order?        @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  customOrderId              String?       @unique
+  customOrder                CustomOrder?  @relation(fields: [customOrderId], references: [id], onDelete: SetNull)
+  userId                     String?
+  status                     String        @default("ISSUED")
+  invoiceType                String        @default("TAX_INVOICE")
+  supplyType                 String        @default("B2C")
+  reverseCharge              Boolean       @default(false)
+  issueDate                  DateTime      @default(now())
+  paymentDate                DateTime?
+  paymentReference           String?
+  paymentMethod              String?
+  supplierSnapshot           Json
+  customerSnapshot           Json
+  placeOfSupplyState         String
+  placeOfSupplyCode          String?
+  isIntraState               Boolean       @default(true)
+  gstMode                    String        @default("EXCLUSIVE")
+  subtotalAmount             Decimal       @db.Decimal(12, 2)
+  discountAmount             Decimal       @default(0) @db.Decimal(12, 2)
+  deliveryCharges            Decimal       @default(0) @db.Decimal(12, 2)
+  deliverySacCode            String?
+  deliveryGstRate            Decimal       @default(0) @db.Decimal(5, 2)
+  deliveryGstAmount          Decimal       @default(0) @db.Decimal(12, 2)
+  taxableAmount              Decimal       @db.Decimal(12, 2)
+  cgstAmount                 Decimal       @default(0) @db.Decimal(12, 2)
+  sgstAmount                 Decimal       @default(0) @db.Decimal(12, 2)
+  igstAmount                 Decimal       @default(0) @db.Decimal(12, 2)
+  cessAmount                 Decimal       @default(0) @db.Decimal(12, 2)
+  totalGstAmount             Decimal       @default(0) @db.Decimal(12, 2)
+  roundOffAmount             Decimal       @default(0) @db.Decimal(10, 2)
+  totalAmount                Decimal       @db.Decimal(12, 2)
+  amountInWords              String?
+  hsnSummary                 Json
+  pdfStorageProvider         String?
+  pdfStorageBucket           String?
+  pdfStoragePath             String?
+  pdfBase64                  String?
+  pdfSha256                  String?
+  pdfSizeBytes               Int?
+  paymentVerificationSource  String?
+  placeOfSupplyRule          String?
+  shippingTaxTreatment       String?
+  eInvoiceStatus             String        @default("NOT_APPLICABLE")
+  emailNotificationStatus    String        @default("PENDING")
+  emailAttempts              Int           @default(0)
+  emailIdempotencyKey        String?
+  emailSentAt                DateTime?
+  emailMessageId             String?
+  emailError                 String?
+  whatsappNotificationStatus String        @default("PENDING")
+  whatsappAttempts           Int           @default(0)
+  whatsappIdempotencyKey     String?
+  whatsappSentAt             DateTime?
+  whatsappMessageId          String?
+  whatsappProvider           String?
+  whatsappError              String?
+  voidReason                 String?
+  voidedAt                   DateTime?
+  voidedBy                   String?
+  notes                      String?
+  createdAt                  DateTime      @default(now())
+  updatedAt                  DateTime      @updatedAt
+  items                      InvoiceItem[]
+  creditNotes                CreditNote[]
+  accessTokens               InvoiceAccessToken[]
+
+  @@index([financialYear])
+  @@index([supplyType])
+  @@index([sourceType])
+  @@index([status])
+  @@index([userId])
+  @@index([issueDate(sort: Desc)])
+  @@map("invoices")
+}
+
+model InvoiceItem {
+  id             String  @id @default(uuid())
+  invoiceId      String
+  invoice        Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  productId      String?
+  name           String
+  description    String?
+  hsnSacCode     String?
+  quantity       Int     @default(1)
+  unit           String  @default("NOS")
+  unitPrice      Decimal @db.Decimal(12, 2)
+  grossAmount    Decimal @db.Decimal(12, 2)
+  discountAmount Decimal @default(0) @db.Decimal(12, 2)
+  taxableAmount  Decimal @db.Decimal(12, 2)
+  gstRate        Decimal @default(0) @db.Decimal(5, 2)
+  cgstRate       Decimal @default(0) @db.Decimal(5, 2)
+  cgstAmount     Decimal @default(0) @db.Decimal(12, 2)
+  sgstRate       Decimal @default(0) @db.Decimal(5, 2)
+  sgstAmount     Decimal @default(0) @db.Decimal(12, 2)
+  igstRate       Decimal @default(0) @db.Decimal(5, 2)
+  igstAmount     Decimal @default(0) @db.Decimal(12, 2)
+  cessRate       Decimal @default(0) @db.Decimal(5, 2)
+  cessAmount     Decimal @default(0) @db.Decimal(12, 2)
+  totalGstAmount   Decimal @default(0) @db.Decimal(12, 2)
+  lineTotal        Decimal @db.Decimal(12, 2)
+  creditedQuantity Int     @default(0)
+  creditedAmount   Decimal @default(0) @db.Decimal(12, 2)
+  isShipping       Boolean @default(false)
+  sortOrder        Int     @default(0)
+
+  @@index([invoiceId])
+  @@index([hsnSacCode])
+  @@map("invoice_items")
+}
+
+model CreditNote {
+  id                      String   @id @default(uuid())
+  creditNoteNumber        String   @unique
+  sequenceNumber          Int
+  financialYear           String
+  creditNoteType          String   @default("GST_CREDIT_NOTE")
+  reversesGst             Boolean  @default(true)
+  invoiceId               String
+  invoice                 Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  orderId                 String?
+  customOrderId           String?
+  userId                  String?
+  reason                  String
+  reasonDetails           String?
+  issueDate               DateTime @default(now())
+  refundReference         String?
+  isFullReversal          Boolean  @default(false)
+  supplierSnapshot        Json
+  customerSnapshot        Json
+  placeOfSupplyState      String
+  isIntraState            Boolean  @default(true)
+  taxableAmount           Decimal  @db.Decimal(12, 2)
+  cgstAmount              Decimal  @default(0) @db.Decimal(12, 2)
+  sgstAmount              Decimal  @default(0) @db.Decimal(12, 2)
+  igstAmount              Decimal  @default(0) @db.Decimal(12, 2)
+  cessAmount              Decimal  @default(0) @db.Decimal(12, 2)
+  totalGstAmount          Decimal  @default(0) @db.Decimal(12, 2)
+  totalAmount             Decimal  @db.Decimal(12, 2)
+  amountInWords           String?
+  hsnSummary              Json
+  itemsJson               Json
+  pdfStorageProvider      String?
+  pdfStorageBucket        String?
+  pdfStoragePath          String?
+  pdfBase64               String?
+  pdfSha256               String?
+  pdfSizeBytes            Int?
+  emailNotificationStatus String   @default("PENDING")
+  emailSentAt             DateTime?
+  emailMessageId          String?
+  emailError              String?
+  createdBy               String?
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  @@index([invoiceId])
+  @@index([financialYear])
+  @@index([creditNoteType])
+  @@index([orderId])
+  @@index([customOrderId])
+  @@index([userId])
+  @@index([issueDate(sort: Desc)])
+  @@map("credit_notes")
+}
+
+model InvoiceGenerationJob {
+  id               String    @id @default(uuid())
+  jobType          String
+  orderId          String?   @unique
+  customOrderId    String?   @unique
+  trigger          String    @default("PAYMENT_VERIFIED")
+  paymentReference String?
+  publicOrigin     String?
+  status           String    @default("PENDING")
+  attempts         Int       @default(0)
+  maxAttempts      Int       @default(5)
+  nextRetryAt      DateTime?
+  leaseExpiresAt   DateTime?
+  claimedBy        String?
+  lastError        String?
+  invoiceId        String?
+  completedAt      DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([status, nextRetryAt])
+  @@index([leaseExpiresAt])
+  @@index([createdAt(sort: Desc)])
+  @@map("invoice_generation_jobs")
+}
+
+model InvoiceAccessToken {
+  id             String    @id @default(uuid())
+  invoiceId      String
+  invoice        Invoice   @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  tokenHash      String    @unique
+  label          String?
+  expiresAt      DateTime
+  revokedAt      DateTime?
+  revokedBy      String?
+  accessCount    Int       @default(0)
+  lastAccessedAt DateTime?
+  createdBy      String?
+  createdAt      DateTime  @default(now())
+
+  @@index([invoiceId])
+  @@index([expiresAt])
+  @@map("invoice_access_tokens")
+}
+
+model InvoiceAuditLog {
+  id         String   @id @default(uuid())
+  entityType String
+  entityId   String
+  action     String
+  actorId    String?
+  actorEmail String?
+  reason     String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([createdAt(sort: Desc)])
+  @@map("invoice_audit_logs")
+}

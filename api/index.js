@@ -1,10 +1,10 @@
 // app.ts
 import express from "express";
-import path3 from "path";
+import path5 from "path";
 import cookieParser from "cookie-parser";
 import bcrypt3 from "bcryptjs";
 import jwt2 from "jsonwebtoken";
-import crypto3 from "crypto";
+import crypto6 from "crypto";
 import multer from "multer";
 
 // src/lib/prisma.ts
@@ -747,7 +747,16 @@ var MemoryStore = class {
       securityEvent: [],
       customOrder: [],
       customOrderReview: [],
-      cashfreeWebhookEvent: []
+      cashfreeWebhookEvent: [],
+      companyGstSettings: [],
+      hsnSacMaster: [],
+      invoiceSequence: [],
+      invoice: [],
+      invoiceItem: [],
+      creditNote: [],
+      invoiceGenerationJob: [],
+      invoiceAccessToken: [],
+      invoiceAuditLog: []
     };
     this.snapshotFilePath = path.resolve(".data_store/memory_db_snapshot.json");
     this.seed();
@@ -1362,6 +1371,10 @@ var MemoryStore = class {
         if (!matchesAnd) return false;
         continue;
       }
+      if (key === "docType_financialYear" && val && typeof val === "object") {
+        if (!this.matchWhere(item, val)) return false;
+        continue;
+      }
       let itemVal = item[key];
       if (itemVal === void 0) {
         const snakeKey = key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
@@ -1526,6 +1539,30 @@ var MemoryStore = class {
     if (include.statusHistory && modelLower === "shipment") {
       cloned.statusHistory = this.getStore("shipmentStatusHistory").filter((sh) => sh.shipmentId === item.id);
     }
+    if (include.items && modelLower === "invoice") {
+      cloned.items = this.getStore("invoiceItem").filter((ii) => ii.invoiceId === item.id).sort((a, b) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0));
+    }
+    if (include.creditNotes && modelLower === "invoice") {
+      cloned.creditNotes = this.getStore("creditNote").filter((cn) => cn.invoiceId === item.id);
+    }
+    if (include.accessTokens && modelLower === "invoice") {
+      cloned.accessTokens = this.getStore("invoiceAccessToken").filter((t) => t.invoiceId === item.id);
+    }
+    if (include.invoice && (modelLower === "order" || modelLower === "customorder" || modelLower === "creditnote" || modelLower === "invoiceaccesstoken" || modelLower === "invoicegenerationjob")) {
+      if (modelLower === "order") {
+        const inv = this.getStore("invoice").find((i) => i.orderId === item.id) || null;
+        cloned.invoice = inv ? this.attachIncludes(inv, "invoice", typeof include.invoice === "object" ? include.invoice.include || include.invoice.select : null) : null;
+      } else if (modelLower === "customorder") {
+        const inv = this.getStore("invoice").find((i) => i.customOrderId === item.id) || null;
+        cloned.invoice = inv ? this.attachIncludes(inv, "invoice", typeof include.invoice === "object" ? include.invoice.include || include.invoice.select : null) : null;
+      } else if (item.invoiceId) {
+        const inv = this.getStore("invoice").find((i) => i.id === item.invoiceId) || null;
+        cloned.invoice = inv ? this.attachIncludes(inv, "invoice", typeof include.invoice === "object" ? include.invoice.include || include.invoice.select : null) : null;
+      }
+    }
+    if (include.hsnSac && item.hsnSacId) {
+      cloned.hsnSac = this.getStore("hsnSacMaster").find((h) => h.id === item.hsnSacId) || null;
+    }
     if (include.user && item.userId) {
       cloned.user = this.getStore("user").find((u) => u.id === item.userId) || null;
     }
@@ -1607,7 +1644,14 @@ var MemoryStore = class {
         }
         const uniqueFieldsByModel = {
           customorder: ["id", "idempotencyKey", "cashfreeOrderId", "cashfreeLinkId", "cashfreePaymentId"],
-          cashfreewebhookevent: ["id", "eventKey"]
+          cashfreewebhookevent: ["id", "eventKey"],
+          companygstsettings: ["id", "key"],
+          hsnsacmaster: ["id", "code"],
+          invoice: ["id", "invoiceNumber", "orderId", "customOrderId"],
+          creditnote: ["id", "creditNoteNumber"],
+          invoicegenerationjob: ["id", "orderId", "customOrderId"],
+          invoiceaccesstoken: ["id", "tokenHash"],
+          invoiceauditlog: ["id"]
         };
         const uniqueFields = uniqueFieldsByModel[modelName.toLowerCase()] || ["id"];
         const candidateCheck = { id, ...data };
@@ -1621,6 +1665,17 @@ var MemoryStore = class {
               p2002.meta = { target: [field] };
               throw p2002;
             }
+          }
+        }
+        if (modelName.toLowerCase() === "invoicesequence") {
+          const conflict = store.find(
+            (existing) => existing.docType === candidateCheck.docType && existing.financialYear === candidateCheck.financialYear
+          );
+          if (conflict) {
+            const p2002 = new Error("Unique constraint failed on the fields: (`docType`, `financialYear`)");
+            p2002.code = "P2002";
+            p2002.meta = { target: ["docType", "financialYear"] };
+            throw p2002;
           }
         }
         const newItem = {
@@ -1667,6 +1722,16 @@ var MemoryStore = class {
             shpHistoryStore.push(shItem);
           }
         }
+        if (nestedItemsToCreate.length > 0 && modelName.toLowerCase() === "invoice") {
+          const invoiceItemStore = this.getStore("invoiceItem");
+          for (const itemData of nestedItemsToCreate) {
+            invoiceItemStore.push({
+              id: itemData.id || generateId("invitem"),
+              invoiceId: id,
+              ...itemData
+            });
+          }
+        }
         this.persistToSnapshot();
         return this.attachIncludes(newItem, modelName, args.include);
       },
@@ -1694,6 +1759,11 @@ var MemoryStore = class {
           itemIndex = store.findIndex((i) => String(i.id || "").trim().toLowerCase() === targetId);
         }
         if (itemIndex === -1) {
+          if (modelName === "invoiceSequence") {
+            const p2025 = new Error(`Record to update not found for ${modelName}`);
+            p2025.code = "P2025";
+            throw p2025;
+          }
           console.warn(`[MemoryDB ${modelName}] Record not found for update, creating resilient upsert for:`, args.where);
           const updateData2 = this.processDataRelations(args.data || {});
           const newItem = {
@@ -2351,6 +2421,17 @@ function normalizeCustomOrder(row) {
     taxableAmount,
     gstMode,
     gstRate,
+    hsnSacId: row.hsnSacId ?? row.hsn_sac_id ?? null,
+    hsnSacCode: row.hsnSacCode ?? row.hsn_sac_code ?? null,
+    customerBillingType: row.customerBillingType ?? row.customer_billing_type ?? "B2C",
+    customerLegalName: row.customerLegalName ?? row.customer_legal_name ?? null,
+    customerGstin: row.customerGstin ?? row.customer_gstin ?? null,
+    billingAddressLine1: row.billingAddressLine1 ?? null,
+    billingAddressLine2: row.billingAddressLine2 ?? null,
+    billingCity: row.billingCity ?? null,
+    billingState: row.billingState ?? null,
+    billingPincode: row.billingPincode ?? null,
+    itemsJson: row.itemsJson ?? null,
     supplierState,
     placeOfSupplyState,
     cgstAmount,
@@ -2404,6 +2485,15 @@ function normalizeCustomOrder(row) {
     smsError: row.smsError ?? null,
     smsMessageId: row.smsMessageId ?? null,
     smsProvider: row.smsProvider ?? null,
+    paymentVerificationSource: row.paymentVerificationSource ?? row.payment_verification_source ?? null,
+    manualPaymentMethod: row.manualPaymentMethod ?? row.manual_payment_method ?? null,
+    manualPaymentReference: row.manualPaymentReference ?? row.manual_payment_reference ?? null,
+    manualPaymentAmount: row.manualPaymentAmount !== void 0 && row.manualPaymentAmount !== null ? Number(row.manualPaymentAmount) : null,
+    manualPaymentDate: row.manualPaymentDate ?? row.manual_payment_date ?? null,
+    manualPaymentReason: row.manualPaymentReason ?? row.manual_payment_reason ?? null,
+    manualPaymentEvidence: row.manualPaymentEvidence ?? row.manual_payment_evidence ?? null,
+    manualConfirmedBy: row.manualConfirmedBy ?? row.manual_confirmed_by ?? null,
+    manualConfirmedAt: row.manualConfirmedAt ?? row.manual_confirmed_at ?? null,
     expiresAt,
     paidAt,
     createdAt,
@@ -2475,6 +2565,17 @@ var VALID_PRISMA_CUSTOM_ORDER_KEYS = /* @__PURE__ */ new Set([
   "taxableAmount",
   "gstMode",
   "gstRate",
+  "hsnSacId",
+  "hsnSacCode",
+  "customerBillingType",
+  "customerLegalName",
+  "customerGstin",
+  "billingAddressLine1",
+  "billingAddressLine2",
+  "billingCity",
+  "billingState",
+  "billingPincode",
+  "itemsJson",
   "supplierState",
   "placeOfSupplyState",
   "cgstAmount",
@@ -2528,6 +2629,15 @@ var VALID_PRISMA_CUSTOM_ORDER_KEYS = /* @__PURE__ */ new Set([
   "smsError",
   "smsMessageId",
   "smsProvider",
+  "paymentVerificationSource",
+  "manualPaymentMethod",
+  "manualPaymentReference",
+  "manualPaymentAmount",
+  "manualPaymentDate",
+  "manualPaymentReason",
+  "manualPaymentEvidence",
+  "manualConfirmedBy",
+  "manualConfirmedAt",
   "expiresAt",
   "paidAt",
   "createdAt",
@@ -2541,7 +2651,9 @@ var DATE_KEYS = /* @__PURE__ */ new Set([
   "previewApprovedAt",
   "qrLockUntil",
   "emailSentAt",
-  "smsSentAt"
+  "smsSentAt",
+  "manualPaymentDate",
+  "manualConfirmedAt"
 ]);
 function cleanPrismaCustomOrderData(data) {
   if (!data || typeof data !== "object") return data;
@@ -3591,6 +3703,9 @@ var productCreateSchema = z.object({
   mrp: z.coerce.number().min(0, "MRP must be 0 or greater").optional().nullable(),
   discountPercentage: z.coerce.number().min(0).max(100).default(0),
   taxPercentage: z.coerce.number().min(0).max(100).default(0),
+  hsnSacId: z.string().trim().optional().nullable(),
+  hsnSacCode: z.string().trim().optional().nullable(),
+  gstMode: z.enum(["EXCLUSIVE", "INCLUSIVE"]).optional().nullable(),
   stockQuantity: z.coerce.number().int().min(0, "Stock quantity cannot be negative").default(0),
   lowStockThreshold: z.coerce.number().int().min(0).default(5),
   weight: z.coerce.number().min(0, "Weight must be non-negative").optional().nullable(),
@@ -3628,6 +3743,9 @@ var productUpdateSchema = z.object({
   mrp: z.coerce.number().min(0, "MRP must be 0 or greater").optional(),
   discountPercentage: z.coerce.number().min(0).max(100).optional(),
   taxPercentage: z.coerce.number().min(0).max(100).optional(),
+  hsnSacId: z.string().trim().optional().nullable(),
+  hsnSacCode: z.string().trim().optional().nullable(),
+  gstMode: z.enum(["EXCLUSIVE", "INCLUSIVE"]).optional().nullable(),
   stockQuantity: z.coerce.number().int().min(0, "Stock quantity cannot be negative").optional(),
   lowStockThreshold: z.coerce.number().int().min(0).optional(),
   weight: z.coerce.number().min(0, "Weight must be non-negative").optional().nullable(),
@@ -3775,7 +3893,8 @@ async function sendEmail(options) {
           to: cleanTo,
           subject: options.subject,
           html: options.html,
-          ...options.text ? { text: options.text } : {}
+          ...options.text ? { text: options.text } : {},
+          ...options.attachments && options.attachments.length > 0 ? { attachments: options.attachments } : {}
         });
         if (data.error) {
           const errMsg = data.error.message || JSON.stringify(data.error);
@@ -6451,24 +6570,37 @@ function calculateGstBreakdown(input) {
       lineDiscountsPaise[maxIdx] += remainder;
     }
   }
+  const supplierRegistered = input.supplierRegistered !== false;
+  const warnings = [];
+  if (!supplierRegistered) {
+    warnings.push("Supplier is unregistered (or composition dealer): outward GST is forced to 0%.");
+  }
   let productGrossPaise = 0;
   let productTaxablePaise = 0;
   let productGstPaise = 0;
   let dominantTaxablePaise = -1;
   let dominantGstRate = 0;
+  let highestItemGstRate = 0;
+  const distinctRates = /* @__PURE__ */ new Set();
   const itemBreakdowns = safeItems.map((it, idx) => {
     const qty = Math.max(0, Math.floor(Number(it.quantity) || 0));
     const unitPricePaise = Math.max(0, rupeesToPaise(it.unitPrice));
     const grossPaise = rawGrossPerLine[idx];
     const discountPaise = lineDiscountsPaise[idx] || 0;
     const netLinePaise = Math.max(0, grossPaise - discountPaise);
-    const rate = clampGstRate(it.gstRate);
+    const rate = supplierRegistered ? clampGstRate(it.gstRate) : 0;
     const rateBasisPoints = Math.round(rate * 100);
     const mode = it.pricingMode === "INCLUSIVE" ? "INCLUSIVE" : it.pricingMode === "EXCLUSIVE" ? "EXCLUSIVE" : defaultPricingMode;
+    if (rate > highestItemGstRate) highestItemGstRate = rate;
+    distinctRates.add(rate);
     let taxablePaise = 0;
     let gstPaise = 0;
     let lineTotalPaise = 0;
-    if (mode === "INCLUSIVE") {
+    if (!supplierRegistered) {
+      taxablePaise = netLinePaise;
+      gstPaise = 0;
+      lineTotalPaise = netLinePaise;
+    } else if (mode === "INCLUSIVE") {
       taxablePaise = rateBasisPoints > 0 ? Math.round(netLinePaise * 1e4 / (1e4 + rateBasisPoints)) : netLinePaise;
       gstPaise = netLinePaise - taxablePaise;
       lineTotalPaise = netLinePaise;
@@ -6508,15 +6640,38 @@ function calculateGstBreakdown(input) {
       lineTotalPaise
     };
   });
-  const rawDeliveryPaise = deliveryMethod === "STORE_PICKUP" ? 0 : Math.max(0, rupeesToPaise(input.deliveryCharges));
-  const deliveryGstRate = rawDeliveryPaise === 0 ? 0 : input.deliveryGstRate !== void 0 && input.deliveryGstRate !== null ? clampGstRate(input.deliveryGstRate) : dominantGstRate;
-  const deliveryMode = input.deliveryChargesPricingMode === "INCLUSIVE" ? "INCLUSIVE" : input.deliveryChargesPricingMode === "EXCLUSIVE" ? "EXCLUSIVE" : "EXCLUSIVE";
+  const rawGrossDeliveryPaise = deliveryMethod === "STORE_PICKUP" ? 0 : Math.max(0, rupeesToPaise(input.deliveryCharges));
+  const deliveryDiscountPaise = rawGrossDeliveryPaise === 0 ? 0 : Math.min(rawGrossDeliveryPaise, Math.max(0, rupeesToPaise(input.deliveryDiscountAmount)));
+  const rawDeliveryPaise = Math.max(0, rawGrossDeliveryPaise - deliveryDiscountPaise);
+  const requestedTreatment = input.shippingTaxTreatment || "COMPOSITE_PRINCIPAL";
+  if (distinctRates.size > 1 && requestedTreatment === "COMPOSITE_PRINCIPAL" && input.deliveryGstRate === void 0 && rawDeliveryPaise > 0) {
+    warnings.push(
+      "Mixed-rate cart detected with COMPOSITE_PRINCIPAL shipping treatment. Review whether supplies are naturally bundled (Sec. 8(a)) or mixed/independent (Sec. 8(b) / SAC)."
+    );
+  }
+  let deliveryGstRate = 0;
+  if (!supplierRegistered || rawDeliveryPaise === 0) {
+    deliveryGstRate = 0;
+  } else if (requestedTreatment === "EXEMPT") {
+    deliveryGstRate = 0;
+  } else if (requestedTreatment === "INDEPENDENT_SAC") {
+    deliveryGstRate = input.deliveryGstRate !== void 0 && input.deliveryGstRate !== null ? clampGstRate(input.deliveryGstRate) : 18;
+  } else if (requestedTreatment === "MIXED_HIGHEST") {
+    deliveryGstRate = input.deliveryGstRate !== void 0 && input.deliveryGstRate !== null ? clampGstRate(input.deliveryGstRate) : highestItemGstRate;
+  } else {
+    deliveryGstRate = input.deliveryGstRate !== void 0 && input.deliveryGstRate !== null ? clampGstRate(input.deliveryGstRate) : dominantGstRate;
+  }
+  const deliveryMode = input.deliveryChargesPricingMode === "INCLUSIVE" ? "INCLUSIVE" : "EXCLUSIVE";
   const deliveryRateBp = Math.round(deliveryGstRate * 100);
   let deliveryTaxablePaise = 0;
   let deliveryGstPaise = 0;
   let deliveryTotalPaise = 0;
   if (rawDeliveryPaise > 0) {
-    if (deliveryMode === "INCLUSIVE") {
+    if (!supplierRegistered) {
+      deliveryTaxablePaise = rawDeliveryPaise;
+      deliveryGstPaise = 0;
+      deliveryTotalPaise = rawDeliveryPaise;
+    } else if (deliveryMode === "INCLUSIVE") {
       deliveryTaxablePaise = deliveryRateBp > 0 ? Math.round(rawDeliveryPaise * 1e4 / (1e4 + deliveryRateBp)) : rawDeliveryPaise;
       deliveryGstPaise = rawDeliveryPaise - deliveryTaxablePaise;
       deliveryTotalPaise = rawDeliveryPaise;
@@ -6536,16 +6691,21 @@ function calculateGstBreakdown(input) {
   return {
     deliveryMethod,
     supplierState,
+    supplierRegistered,
     placeOfSupplyState,
     isIntraState,
     taxType,
     gstMode: defaultPricingMode,
-    effectiveGstRate: safeItems.length === 1 ? clampGstRate(safeItems[0].gstRate) : dominantGstRate,
+    shippingTaxTreatment: requestedTreatment,
+    effectiveGstRate: !supplierRegistered ? 0 : safeItems.length === 1 ? clampGstRate(safeItems[0].gstRate) : dominantGstRate,
+    highestItemGstRate: supplierRegistered ? highestItemGstRate : 0,
     deliveryGstRate,
     productSubtotal: paiseToRupees(productGrossPaise),
     productTaxableAmount: paiseToRupees(productTaxablePaise),
     productGstAmount: paiseToRupees(productGstPaise),
     discountAmount: paiseToRupees(totalDiscountPaise),
+    deliveryGrossCharges: paiseToRupees(rawGrossDeliveryPaise),
+    deliveryDiscountAmount: paiseToRupees(deliveryDiscountPaise),
     deliveryCharges: paiseToRupees(deliveryTaxablePaise),
     deliveryTaxableAmount: paiseToRupees(deliveryTaxablePaise),
     deliveryGstAmount: paiseToRupees(deliveryGstPaise),
@@ -6556,6 +6716,7 @@ function calculateGstBreakdown(input) {
     igstAmount: paiseToRupees(igstPaise),
     totalGstAmount: paiseToRupees(totalGstPaise),
     finalPayableAmount: paiseToRupees(finalPayablePaise),
+    warnings,
     paise: {
       productSubtotal: productGrossPaise,
       productTaxable: productTaxablePaise,
@@ -7045,84 +7206,4186 @@ async function sendCustomOrderSmsOrWhatsapp(order, publicOrigin) {
     error: "SMS/WhatsApp provider is not configured (set WHATSAPP_CLOUD_ACCESS_TOKEN + WHATSAPP_CLOUD_PHONE_NUMBER_ID, TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN, or MSG91_AUTH_KEY)."
   };
 }
+function getInvoiceDocDisplayTitle(invoiceType) {
+  switch (String(invoiceType || "").toUpperCase()) {
+    case "BILL_OF_SUPPLY":
+      return "Bill of Supply";
+    case "COMMERCIAL_INVOICE":
+      return "Commercial Invoice / Sales Receipt";
+    case "INVOICE_CUM_BILL_OF_SUPPLY":
+      return "Invoice-cum-Bill of Supply";
+    case "TAX_INVOICE":
+    default:
+      return "GST Tax Invoice";
+  }
+}
+async function sendInvoiceEmail(params) {
+  const customerSnap = params.invoice?.customerSnapshot || {};
+  const email = cleanNormalizeEmail(String(params.recipientEmail || customerSnap?.email || ""));
+  const idempotencyKey = params.idempotencyKey || void 0;
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return {
+      success: false,
+      status: "FAILED",
+      provider: "Resend",
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      idempotencyKey,
+      error: "Customer email address is missing or invalid."
+    };
+  }
+  const cleanOrigin = (params.publicOrigin || process.env.APP_URL || process.env.FRONTEND_URL || "https://nexra3d.in").trim().replace(/\/$/, "");
+  const invNo = String(params.invoice?.invoiceNumber || "INVOICE");
+  const safeFilename = `${invNo.replace(/[^a-zA-Z0-9_-]/g, "_")}.pdf`;
+  const totalAmount = Number(params.invoice?.totalAmount || 0);
+  const taxableAmount = Number(params.invoice?.taxableAmount || 0);
+  const totalGst = Number(params.invoice?.totalGstAmount || 0);
+  const customerName = String(customerSnap?.legalName || customerSnap?.name || "Customer").trim();
+  const docTitle = getInvoiceDocDisplayTitle(params.invoice?.invoiceType);
+  const isNonGst = params.invoice?.invoiceType === "COMMERCIAL_INVOICE" || params.invoice?.invoiceType === "BILL_OF_SUPPLY" && totalGst === 0;
+  const downloadUrl = params.guestDownloadUrl || `${cleanOrigin}/account`;
+  const downloadLabel = params.guestDownloadUrl ? "Download Invoice PDF (Secure Link)" : "View in NEXRA 3D Account";
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 620px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden;">
+      <div style="background: #0f172a; padding: 20px 24px; border-bottom: 4px solid #4f46e5;">
+        <h1 style="margin: 0; color: #fff; font-size: 18px;">NEXRA 3D \u2014 ${escapeHtml(docTitle)}</h1>
+        <p style="margin: 4px 0 0 0; color: #cbd5e1; font-size: 13px;">Document No: <strong>${escapeHtml(invNo)}</strong> \u2022 FY ${escapeHtml(params.invoice?.financialYear || "")}</p>
+      </div>
+      <div style="padding: 22px 24px; color: #1e293b; font-size: 14px; line-height: 1.55;">
+        <p>Hello <strong>${escapeHtml(customerName)}</strong>,</p>
+        <p>Thank you for your payment. Please find your <strong>${escapeHtml(docTitle)} (${escapeHtml(invNo)})</strong> attached as a PDF document.</p>
+        <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0;">
+          <tr><td style="padding: 8px 12px; color: #64748b;">${isNonGst ? "Subtotal Value" : "Taxable Value"}</td><td style="padding: 8px 12px; text-align: right; font-weight: 600;">${formatInr(taxableAmount)}</td></tr>
+          ${isNonGst ? "" : `<tr><td style="padding: 8px 12px; color: #64748b;">Total GST (${escapeHtml(params.invoice?.placeOfSupplyState || "Telangana")})</td><td style="padding: 8px 12px; text-align: right; font-weight: 600;">${formatInr(totalGst)}</td></tr>`}
+          <tr style="border-top: 1px solid #cbd5e1;"><td style="padding: 10px 12px; font-weight: 800;">Document Total</td><td style="padding: 10px 12px; text-align: right; font-weight: 900; color: #4f46e5;">${formatInr(totalAmount)}</td></tr>
+        </table>
+        <div style="text-align: center; margin: 18px 0;">
+          <a href="${escapeHtml(downloadUrl)}" style="display: inline-block; background: #4f46e5; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 10px 22px; border-radius: 8px;">${escapeHtml(downloadLabel)}</a>
+        </div>
+        ${params.guestDownloadUrl ? `<p style="font-size: 11px; color: #64748b;">This secure link is specific to your invoice and expires automatically for your privacy.</p>` : `<p style="font-size: 12px; color: #64748b;">You can also access your invoice anytime from your <a href="${escapeHtml(cleanOrigin)}/account" style="color: #4f46e5;">NEXRA 3D Account</a>.</p>`}
+      </div>
+    </div>
+  `;
+  const res = await sendEmail({
+    to: email,
+    subject: `NEXRA 3D ${docTitle} ${invNo} \u2014 ${formatInr(totalAmount)}`,
+    html,
+    text: `Hello ${customerName}, your NEXRA 3D ${docTitle} ${invNo} for ${formatInr(totalAmount)} is attached. Download: ${downloadUrl}`,
+    attachments: [
+      {
+        filename: safeFilename,
+        content: params.pdfBuffer,
+        contentType: "application/pdf"
+      }
+    ]
+  });
+  if (res?.success) {
+    return {
+      success: true,
+      status: "SENT",
+      messageId: res.id || void 0,
+      provider: res.provider || "Resend",
+      providerAccepted: true,
+      deliveryConfirmed: false,
+      idempotencyKey,
+      sentAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  return {
+    success: false,
+    status: "FAILED",
+    provider: res?.provider || "Resend",
+    providerAccepted: false,
+    deliveryConfirmed: false,
+    idempotencyKey,
+    error: res?.error || "Failed to dispatch invoice email."
+  };
+}
+async function sendCreditNoteEmail(params) {
+  const customerSnap = params.creditNote?.customerSnapshot || params.invoice?.customerSnapshot || {};
+  const email = cleanNormalizeEmail(String(params.recipientEmail || customerSnap?.email || ""));
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return {
+      success: false,
+      status: "FAILED",
+      provider: "Resend",
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      error: "Customer email address is missing or invalid."
+    };
+  }
+  const cnNo = String(params.creditNote?.creditNoteNumber || "CREDIT_NOTE");
+  const invNo = String(params.invoice?.invoiceNumber || "");
+  const totalAmount = Number(params.creditNote?.totalAmount || 0);
+  const isCommercialCn = params.creditNote?.creditNoteType === "COMMERCIAL_CREDIT_NOTE" || params.creditNote?.reversesGst === false;
+  const cnLabel = isCommercialCn ? "Commercial Credit Note" : "GST Credit Note";
+  const safeFilename = `${cnNo.replace(/[^a-zA-Z0-9_-]/g, "_")}.pdf`;
+  const customerName = String(customerSnap?.legalName || customerSnap?.name || "Customer").trim();
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 620px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden;">
+      <div style="background: ${isCommercialCn ? "#9a3412" : "#9f1239"}; padding: 20px 24px;">
+        <h1 style="margin: 0; color: #fff; font-size: 18px;">NEXRA 3D \u2014 ${escapeHtml(cnLabel)}</h1>
+        <p style="margin: 4px 0 0 0; color: #ffe4e6; font-size: 13px;">Credit Note: <strong>${escapeHtml(cnNo)}</strong> \u2022 Against Document: <strong>${escapeHtml(invNo)}</strong></p>
+      </div>
+      <div style="padding: 22px 24px; color: #1e293b; font-size: 14px; line-height: 1.55;">
+        <p>Hello <strong>${escapeHtml(customerName)}</strong>,</p>
+        <p>A ${escapeHtml(cnLabel)} (<strong>${escapeHtml(cnNo)}</strong>) has been issued against <strong>${escapeHtml(invNo)}</strong> for <strong>${formatInr(totalAmount)}</strong>. Reason: ${escapeHtml(params.creditNote?.reason || "Refund / Cancellation")}.</p>
+        <p style="font-size: 12px; color: #64748b;">The PDF copy of your Credit Note is attached for your accounting records.${isCommercialCn ? " This document does not reverse GST." : ""}</p>
+      </div>
+    </div>
+  `;
+  const res = await sendEmail({
+    to: email,
+    subject: `NEXRA 3D ${cnLabel} ${cnNo} (Ref ${invNo}) \u2014 ${formatInr(totalAmount)}`,
+    html,
+    text: `Hello ${customerName}, ${cnLabel} ${cnNo} against ${invNo} for ${formatInr(totalAmount)} is attached.`,
+    attachments: [
+      {
+        filename: safeFilename,
+        content: params.pdfBuffer,
+        contentType: "application/pdf"
+      }
+    ]
+  });
+  if (res?.success) {
+    return {
+      success: true,
+      status: "SENT",
+      messageId: res.id || void 0,
+      provider: res.provider || "Resend",
+      providerAccepted: true,
+      deliveryConfirmed: false,
+      sentAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  }
+  return {
+    success: false,
+    status: "FAILED",
+    provider: res?.provider || "Resend",
+    providerAccepted: false,
+    deliveryConfirmed: false,
+    error: res?.error || "Failed to dispatch credit note email."
+  };
+}
+async function sendInvoiceWhatsappOrSms(params) {
+  const customerSnap = params.invoice?.customerSnapshot || {};
+  const e164Phone = formatIndianE164Phone(customerSnap?.phone);
+  const idempotencyKey = params.idempotencyKey || void 0;
+  if (!e164Phone) {
+    return {
+      success: false,
+      status: "FAILED",
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      idempotencyKey,
+      error: "Valid customer mobile number is missing on invoice."
+    };
+  }
+  const strictProd = process.env.NODE_ENV === "production" && !process.env.VITEST;
+  const invNo = String(params.invoice?.invoiceNumber || "");
+  const docTitle = getInvoiceDocDisplayTitle(params.invoice?.invoiceType);
+  const customerName = String(customerSnap?.legalName || customerSnap?.name || "Customer").trim();
+  const totalAmountStr = Number(params.invoice?.totalAmount || 0).toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  });
+  const cleanOrigin = (params.publicOrigin || process.env.APP_URL || process.env.FRONTEND_URL || "https://nexra3d.in").trim().replace(/\/$/, "");
+  const downloadHintUrl = params.guestDownloadUrl || `${cleanOrigin}/account`;
+  const messageBody = `Hello ${customerName}, your NEXRA 3D ${docTitle} ${invNo} for Rs. ${totalAmountStr} has been generated and sent to your email. Download PDF: ${downloadHintUrl}`;
+  const waToken = (process.env.WHATSAPP_CLOUD_ACCESS_TOKEN || "").trim();
+  const waPhoneNumberId = (process.env.WHATSAPP_CLOUD_PHONE_NUMBER_ID || "").trim();
+  const waApiVersion = (process.env.WHATSAPP_CLOUD_API_VERSION || "v19.0").trim();
+  const waInvoiceTemplate = (process.env.WHATSAPP_CLOUD_INVOICE_TEMPLATE_NAME || process.env.WHATSAPP_CLOUD_TEMPLATE_NAME || "").trim();
+  const waTemplateLang = (process.env.WHATSAPP_CLOUD_TEMPLATE_LANG || "en").trim();
+  if (waToken && waPhoneNumberId) {
+    if (strictProd && !waInvoiceTemplate && process.env.WHATSAPP_CLOUD_ALLOW_FREEFORM !== "true") {
+      return {
+        success: false,
+        status: "FAILED",
+        provider: "WhatsApp Cloud API",
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: "WHATSAPP_CLOUD_INVOICE_TEMPLATE_NAME (or WHATSAPP_CLOUD_TEMPLATE_NAME) is required in production."
+      };
+    }
+    try {
+      const waPayload = waInvoiceTemplate ? {
+        messaging_product: "whatsapp",
+        to: e164Phone.replace(/^\+/, ""),
+        type: "template",
+        template: {
+          name: waInvoiceTemplate,
+          language: { code: waTemplateLang },
+          components: [
+            {
+              type: "body",
+              parameters: [
+                { type: "text", text: customerName },
+                { type: "text", text: invNo },
+                { type: "text", text: `\u20B9${totalAmountStr}` },
+                { type: "text", text: downloadHintUrl }
+              ]
+            }
+          ]
+        }
+      } : {
+        messaging_product: "whatsapp",
+        to: e164Phone.replace(/^\+/, ""),
+        type: "text",
+        text: { preview_url: false, body: messageBody }
+      };
+      const res = await fetch(
+        `https://graph.facebook.com/${encodeURIComponent(waApiVersion)}/${encodeURIComponent(waPhoneNumberId)}/messages`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${waToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify(waPayload),
+          signal: AbortSignal.timeout(8e3)
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.messages?.[0]?.id) {
+        return {
+          success: true,
+          status: "SENT",
+          provider: "WhatsApp Cloud API",
+          providerAccepted: true,
+          deliveryConfirmed: false,
+          idempotencyKey,
+          messageId: String(data.messages[0].id),
+          sentAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+      }
+      return {
+        success: false,
+        status: "FAILED",
+        provider: "WhatsApp Cloud API",
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: data?.error?.message || `WhatsApp Cloud API HTTP ${res.status}`
+      };
+    } catch (err) {
+      return {
+        success: false,
+        status: "FAILED",
+        provider: "WhatsApp Cloud API",
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: err?.message || "WhatsApp Cloud invoice notification failed."
+      };
+    }
+  }
+  const msg91Key = (process.env.MSG91_AUTH_KEY || "").trim();
+  const msg91Sender = (process.env.MSG91_SENDER_ID || "NEXRA3").trim();
+  if (msg91Key) {
+    const templateId = (process.env.MSG91_INVOICE_TEMPLATE_ID || process.env.MSG91_TEMPLATE_ID || "").trim();
+    if (strictProd && !templateId) {
+      return {
+        success: false,
+        status: "FAILED",
+        provider: "MSG91 SMS",
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: "MSG91_INVOICE_TEMPLATE_ID (DLT Flow template) is required in production."
+      };
+    }
+    try {
+      const cleanMobile = e164Phone.replace(/^\+/, "");
+      const url = templateId ? "https://control.msg91.com/api/v5/flow/" : "https://api.msg91.com/api/v2/sendsms";
+      const bodyPayload = templateId ? {
+        template_id: templateId,
+        sender: msg91Sender,
+        short_url: "0",
+        mobiles: cleanMobile,
+        var1: customerName,
+        var2: invNo,
+        var3: totalAmountStr,
+        var4: downloadHintUrl
+      } : {
+        sender: msg91Sender,
+        route: "4",
+        country: "91",
+        sms: [{ message: messageBody, to: [cleanMobile.slice(-10)] }]
+      };
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { authkey: msg91Key, "Content-Type": "application/json" },
+        body: JSON.stringify(bodyPayload),
+        signal: AbortSignal.timeout(8e3)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && (data?.type === "success" || data?.request_id)) {
+        return {
+          success: true,
+          status: "SENT",
+          provider: "MSG91 SMS",
+          providerAccepted: true,
+          deliveryConfirmed: false,
+          idempotencyKey,
+          messageId: String(data?.request_id || data?.message || "msg91_sent"),
+          sentAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+      }
+      return {
+        success: false,
+        status: "FAILED",
+        provider: "MSG91 SMS",
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: data?.message || `MSG91 HTTP ${res.status}`
+      };
+    } catch (err) {
+      return {
+        success: false,
+        status: "FAILED",
+        provider: "MSG91 SMS",
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: err?.message || "MSG91 invoice SMS failed."
+      };
+    }
+  }
+  return {
+    success: false,
+    status: "FAILED",
+    provider: "UNCONFIGURED",
+    providerAccepted: false,
+    deliveryConfirmed: false,
+    idempotencyKey,
+    error: "Invoice WhatsApp/SMS provider is not configured."
+  };
+}
 
-// src/lib/pagination.ts
-function encodeCursor(payload) {
-  const normalized = {
-    id: payload.id,
-    createdAt: payload.createdAt instanceof Date ? payload.createdAt.toISOString() : payload.createdAt
-  };
-  return Buffer.from(JSON.stringify(normalized)).toString("base64url");
+// src/lib/gstCompliance.ts
+var INDIAN_STATE_GST_CODES = {
+  "jammu and kashmir": "01",
+  "himachal pradesh": "02",
+  "punjab": "03",
+  "chandigarh": "04",
+  "uttarakhand": "05",
+  "haryana": "06",
+  "delhi": "07",
+  "rajasthan": "08",
+  "uttar pradesh": "09",
+  "bihar": "10",
+  "sikkim": "11",
+  "arunachal pradesh": "12",
+  "nagaland": "13",
+  "manipur": "14",
+  "mizoram": "15",
+  "tripura": "16",
+  "meghalaya": "17",
+  "assam": "18",
+  "west bengal": "19",
+  "jharkhand": "20",
+  "odisha": "21",
+  "chhattisgarh": "22",
+  "madhya pradesh": "23",
+  "gujarat": "24",
+  "dadra and nagar haveli and daman and diu": "26",
+  "maharashtra": "27",
+  "andhra pradesh": "37",
+  "karnataka": "29",
+  "goa": "30",
+  "lakshadweep": "31",
+  "kerala": "32",
+  "tamil nadu": "33",
+  "puducherry": "34",
+  "andaman and nicobar islands": "35",
+  "telangana": "36",
+  "ladakh": "38"
+};
+var GST_CODE_TO_STATE_NAME = {
+  "01": "Jammu and Kashmir",
+  "02": "Himachal Pradesh",
+  "03": "Punjab",
+  "04": "Chandigarh",
+  "05": "Uttarakhand",
+  "06": "Haryana",
+  "07": "Delhi",
+  "08": "Rajasthan",
+  "09": "Uttar Pradesh",
+  "10": "Bihar",
+  "11": "Sikkim",
+  "12": "Arunachal Pradesh",
+  "13": "Nagaland",
+  "14": "Manipur",
+  "15": "Mizoram",
+  "16": "Tripura",
+  "17": "Meghalaya",
+  "18": "Assam",
+  "19": "West Bengal",
+  "20": "Jharkhand",
+  "21": "Odisha",
+  "22": "Chhattisgarh",
+  "23": "Madhya Pradesh",
+  "24": "Gujarat",
+  "25": "Daman and Diu",
+  "26": "Dadra and Nagar Haveli and Daman and Diu",
+  "27": "Maharashtra",
+  "28": "Andhra Pradesh",
+  "29": "Karnataka",
+  "30": "Goa",
+  "31": "Lakshadweep",
+  "32": "Kerala",
+  "33": "Tamil Nadu",
+  "34": "Puducherry",
+  "35": "Andaman and Nicobar Islands",
+  "36": "Telangana",
+  "37": "Andhra Pradesh",
+  "38": "Ladakh",
+  "97": "Other Territory"
+};
+function getGstStateCode(state) {
+  const key = normalizeIndianStateKey(state);
+  if (!key) return null;
+  return INDIAN_STATE_GST_CODES[key] || null;
 }
-function decodeCursor(cursorStr) {
-  if (!cursorStr || typeof cursorStr !== "string") return null;
+var GSTIN_CHARSET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+var GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+function computeGstinCheckDigit(first14) {
+  const upper = first14.toUpperCase();
+  let factor = 2;
+  let sum = 0;
+  for (let i = upper.length - 1; i >= 0; i--) {
+    const codePoint = GSTIN_CHARSET.indexOf(upper[i]);
+    if (codePoint === -1) return "";
+    let digit = factor * codePoint;
+    factor = factor === 2 ? 1 : 2;
+    digit = Math.floor(digit / 36) + digit % 36;
+    sum += digit;
+  }
+  const remainder = sum % 36;
+  const checkCodePoint = (36 - remainder) % 36;
+  return GSTIN_CHARSET[checkCodePoint];
+}
+function validateGstin(rawGstin, options = {}) {
+  const normalized = String(rawGstin || "").trim().toUpperCase().replace(/\s+/g, "");
+  if (!normalized) {
+    if (options.allowEmpty) return { valid: true, normalized: "" };
+    return { valid: false, normalized: "", error: "GSTIN is required for B2B billing." };
+  }
+  if (normalized.length !== 15) {
+    return {
+      valid: false,
+      normalized,
+      error: "GSTIN must be exactly 15 characters long."
+    };
+  }
+  if (!GSTIN_REGEX.test(normalized)) {
+    return {
+      valid: false,
+      normalized,
+      error: "Invalid GSTIN format. Expected 2-digit state code, 10-char PAN, entity code, Z, and checksum character."
+    };
+  }
+  const stateCode = normalized.slice(0, 2);
+  const stateName = GST_CODE_TO_STATE_NAME[stateCode];
+  if (!stateName) {
+    return {
+      valid: false,
+      normalized,
+      error: `Invalid GST state code "${stateCode}" in GSTIN.`
+    };
+  }
+  const expectedCheck = computeGstinCheckDigit(normalized.slice(0, 14));
+  if (!expectedCheck || normalized[14] !== expectedCheck) {
+    return {
+      valid: false,
+      normalized,
+      error: "Invalid GSTIN checksum digit. Please verify the GSTIN number."
+    };
+  }
+  return {
+    valid: true,
+    normalized,
+    stateCode,
+    stateName: formatIndianStateDisplay(stateName),
+    pan: normalized.slice(2, 12)
+  };
+}
+function validateHsnSacCode(rawCode, codeType, options) {
+  const normalized = String(rawCode || "").trim().replace(/\s+/g, "");
+  if (!normalized) {
+    return { valid: false, normalized: "", error: "HSN/SAC code is required." };
+  }
+  if (!/^\d{2,8}$/.test(normalized)) {
+    return {
+      valid: false,
+      normalized,
+      error: "HSN/SAC code must contain 2 to 8 numeric digits only."
+    };
+  }
+  if (codeType === "SAC") {
+    if (!normalized.startsWith("99") || normalized.length !== 4 && normalized.length !== 6) {
+      return {
+        valid: false,
+        normalized,
+        error: "SAC service codes must start with 99 and be 4 or 6 digits long (6 digits recommended for statutory reporting)."
+      };
+    }
+    return { valid: true, normalized };
+  }
+  if (options?.strictDigits && ![4, 6, 8].includes(normalized.length)) {
+    return {
+      valid: false,
+      normalized,
+      error: "GST HSN codes must be 4, 6, or 8 digits (per CBIC Notification No. 78/2020-Central Tax)."
+    };
+  }
+  const turnover = Number(options?.turnoverInr || 0);
+  if (turnover > 5e7 && normalized.length < 6) {
+    return {
+      valid: false,
+      normalized,
+      error: "Businesses with AATO above \u20B95 Crore must report at least 6-digit HSN codes."
+    };
+  }
+  let warning;
+  if (![4, 6, 8].includes(normalized.length)) {
+    warning = "2-digit HSN is only a chapter heading. Use a verified 4-, 6-, or 8-digit HSN code before production filing.";
+  }
+  return { valid: true, normalized, warning };
+}
+function getIndianFinancialYear(dateInput = /* @__PURE__ */ new Date(), compact = false) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  const validDate = isNaN(d.getTime()) ? /* @__PURE__ */ new Date() : d;
+  const istTime = new Date(validDate.getTime() + 5.5 * 60 * 60 * 1e3);
+  const year = istTime.getUTCFullYear();
+  const month = istTime.getUTCMonth();
+  const startYear = month >= 3 ? year : year - 1;
+  const endYearShort = String((startYear + 1) % 100).padStart(2, "0");
+  if (compact) {
+    return `${String(startYear % 100).padStart(2, "0")}-${endYearShort}`;
+  }
+  return `${startYear}-${endYearShort}`;
+}
+function sanitizeDocumentPrefix(rawPrefix, fallback = "N3D", maxLen = 6) {
+  const cleaned = String(rawPrefix || fallback).trim().toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, maxLen);
+  return cleaned || fallback;
+}
+function validateInvoiceNumberFormat(docNumber) {
+  const s = String(docNumber || "").trim();
+  if (!s) return { valid: false, error: "Invoice number cannot be empty." };
+  if (s.length > 16) {
+    return { valid: false, error: `Document number "${s}" is ${s.length} characters, exceeding the 16-character statutory limit under CGST Rule 46(b).` };
+  }
+  if (!/^[A-Z0-9/-]+$/.test(s)) {
+    return { valid: false, error: "Document number may only contain uppercase letters, digits, hyphen (-), and slash (/)." };
+  }
+  return { valid: true };
+}
+function formatCompliantDocumentNumber(prefix, issueDate, sequenceNumber, fallbackPrefix = "N3D") {
+  const financialYear = getIndianFinancialYear(issueDate, false);
+  const compactFy = getIndianFinancialYear(issueDate, true);
+  const cleanPrefix = sanitizeDocumentPrefix(prefix, fallbackPrefix, 6);
+  const paddedSeq = String(Math.max(1, Math.floor(sequenceNumber))).padStart(4, "0");
+  const fullCandidate = `${cleanPrefix}/${financialYear}/${paddedSeq}`;
+  if (fullCandidate.length <= 16) {
+    return { documentNumber: fullCandidate, financialYear };
+  }
+  const compactCandidate = `${cleanPrefix}/${compactFy}/${paddedSeq}`;
+  if (compactCandidate.length <= 16) {
+    return { documentNumber: compactCandidate, financialYear };
+  }
+  const maxPrefixLen = Math.max(1, 16 - (compactFy.length + paddedSeq.length + 2));
+  const trimmedPrefix = cleanPrefix.slice(0, maxPrefixLen);
+  return { documentNumber: `${trimmedPrefix}/${compactFy}/${paddedSeq}`, financialYear };
+}
+function resolveSupplierRegistrationType(settings) {
+  const explicit = String(settings?.registrationType || "").trim().toUpperCase();
+  const hasGstin = Boolean(String(settings?.gstin || "").trim());
+  if (!hasGstin) return "UNREGISTERED";
+  if (explicit === "COMPOSITION" || explicit === "SEZ" || explicit === "REGULAR" || explicit === "UNREGISTERED") {
+    return explicit;
+  }
+  return "REGULAR";
+}
+function classifyInvoiceDocument(params) {
+  if (!params.hasGstin || params.registrationType === "UNREGISTERED") {
+    return {
+      documentType: "COMMERCIAL_INVOICE",
+      canCollectGst: false,
+      sequenceSeries: "COMMERCIAL_INVOICE",
+      statutoryBasis: "Unregistered supplier cannot charge GST or issue a GST Tax Invoice / GST Bill of Supply."
+    };
+  }
+  if (params.registrationType === "COMPOSITION") {
+    return {
+      documentType: "BILL_OF_SUPPLY",
+      canCollectGst: false,
+      sequenceSeries: "BILL_OF_SUPPLY",
+      statutoryBasis: "Composition taxable person issues Bill of Supply under Sec. 31(3)(c) CGST Act and cannot collect GST."
+    };
+  }
+  const productLines = params.items.filter((i) => !i.isShipping && Number(i.taxableAmount) >= 0);
+  const hasTaxableLines = productLines.some((i) => Number(i.gstRate || 0) > 0);
+  const hasExemptLines = productLines.some((i) => Number(i.gstRate || 0) === 0);
+  if (hasTaxableLines && hasExemptLines) {
+    return {
+      documentType: "INVOICE_CUM_BILL_OF_SUPPLY",
+      canCollectGst: true,
+      sequenceSeries: "INVOICE",
+      statutoryBasis: "Rule 46A CGST Rules: single document for registered supplier making taxable and exempt supplies."
+    };
+  }
+  if (!hasTaxableLines && hasExemptLines && Number(params.totalGstAmount || 0) === 0) {
+    return {
+      documentType: "BILL_OF_SUPPLY",
+      canCollectGst: true,
+      sequenceSeries: "BILL_OF_SUPPLY",
+      statutoryBasis: "Sec. 31(3)(c) CGST Act: Bill of Supply issued for exclusively exempt/nil-rated supplies."
+    };
+  }
+  return {
+    documentType: "TAX_INVOICE",
+    canCollectGst: true,
+    sequenceSeries: "INVOICE",
+    statutoryBasis: "Sec. 31(1) / Rule 46 CGST Rules: Tax Invoice for taxable outward supply by registered supplier."
+  };
+}
+function resolvePlaceOfSupplyRule(params) {
+  const sup = formatIndianStateDisplay(params.supplierState, "Telangana");
+  if (params.deliveryMethod === "STORE_PICKUP") {
+    return { state: sup, stateCode: getGstStateCode(sup), rule: "STORE_PICKUP_ORIGIN" };
+  }
+  if (params.isServiceOnly) {
+    const recipient = formatIndianStateDisplay(params.billingState || params.shippingState || sup, sup);
+    return {
+      state: recipient,
+      stateCode: getGstStateCode(recipient),
+      rule: params.isB2B ? "SERVICES_RECIPIENT_LOCATION" : "SERVICES_PERFORMANCE_LOCATION"
+    };
+  }
+  const shipNorm = String(params.shippingState || "").trim().toLowerCase();
+  const billNorm = String(params.billingState || "").trim().toLowerCase();
+  if (params.isB2B && billNorm && shipNorm && billNorm !== shipNorm) {
+    const billState = formatIndianStateDisplay(params.billingState, sup);
+    return { state: billState, stateCode: getGstStateCode(billState), rule: "BILL_TO_SHIP_TO_RECIPIENT" };
+  }
+  const dest = formatIndianStateDisplay(params.shippingState || params.billingState || sup, sup);
+  return { state: dest, stateCode: getGstStateCode(dest), rule: "GOODS_DELIVERY_LOCATION" };
+}
+function evaluateEInvoiceApplicability(settings, doc) {
+  const threshold = Number(settings.eInvoiceThresholdInr ?? 5e7) || 5e7;
+  const eWayThreshold = Number(settings.eWayBillThresholdInr ?? 5e4) || 5e4;
+  const turnover = Number(settings.aggregateAnnualTurnoverInr ?? 0) || 0;
+  const regType = resolveSupplierRegistrationType(settings);
+  const isB2b = String(doc.supplyType || "").toUpperCase() === "B2B";
+  const eWayBillCheckRequired = regType !== "UNREGISTERED" && !doc.isServiceOnly && Number(doc.totalAmount || 0) >= eWayThreshold;
+  if (regType === "UNREGISTERED" || regType === "COMPOSITION") {
+    return {
+      eInvoiceRequired: false,
+      eWayBillCheckRequired: false,
+      status: "NOT_APPLICABLE",
+      reason: `Supplier registration type (${regType}) is outside e-invoicing mandate.`
+    };
+  }
+  const exceedsThreshold = Boolean(settings.eInvoiceApplicable) || turnover > threshold;
+  if (exceedsThreshold && isB2b && doc.invoiceType !== "COMMERCIAL_INVOICE") {
+    return {
+      eInvoiceRequired: true,
+      eWayBillCheckRequired,
+      status: "REQUIRED_PENDING_IRP",
+      reason: "E-invoicing (IRN & signed QR from authorized IRP/GSP) is marked applicable for this B2B document. Do not represent as IRP-validated until submitted through an authorized IRP."
+    };
+  }
+  return {
+    eInvoiceRequired: false,
+    eWayBillCheckRequired,
+    status: "NOT_APPLICABLE",
+    reason: exceedsThreshold ? "B2C supplies are outside current mandatory e-invoicing scope (IRN applies to B2B/exports)." : `Annual aggregate turnover does not exceed configured \u20B9${(threshold / 1e7).toFixed(2)} Cr threshold.`
+  };
+}
+var ONES = [
+  "",
+  "One",
+  "Two",
+  "Three",
+  "Four",
+  "Five",
+  "Six",
+  "Seven",
+  "Eight",
+  "Nine",
+  "Ten",
+  "Eleven",
+  "Twelve",
+  "Thirteen",
+  "Fourteen",
+  "Fifteen",
+  "Sixteen",
+  "Seventeen",
+  "Eighteen",
+  "Nineteen"
+];
+var TENS = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"];
+function twoDigitsToWords(n) {
+  if (n < 20) return ONES[n];
+  const t = Math.floor(n / 10);
+  const o = n % 10;
+  return o ? `${TENS[t]} ${ONES[o]}` : TENS[t];
+}
+function threeDigitsToWords(n) {
+  const h = Math.floor(n / 100);
+  const rem = n % 100;
+  const parts = [];
+  if (h > 0) parts.push(`${ONES[h]} Hundred`);
+  if (rem > 0) parts.push(twoDigitsToWords(rem));
+  return parts.join(" ");
+}
+function integerToIndianWords(num) {
+  const n = Math.floor(Math.abs(num));
+  if (n === 0) return "Zero";
+  const parts = [];
+  let rem = n;
+  const crore = Math.floor(rem / 1e7);
+  rem %= 1e7;
+  if (crore > 0) parts.push(`${integerToIndianWords(crore)} Crore`);
+  const lakh = Math.floor(rem / 1e5);
+  rem %= 1e5;
+  if (lakh > 0) parts.push(`${twoDigitsToWords(lakh)} Lakh`);
+  const thousand = Math.floor(rem / 1e3);
+  rem %= 1e3;
+  if (thousand > 0) parts.push(`${twoDigitsToWords(thousand)} Thousand`);
+  if (rem > 0) parts.push(threeDigitsToWords(rem));
+  return parts.join(" ").trim();
+}
+function numberToIndianCurrencyWords(amount) {
+  const safe = Number.isFinite(amount) ? Math.abs(amount) : 0;
+  const totalPaise = Math.round(safe * 100);
+  const rupees = Math.floor(totalPaise / 100);
+  const paise = totalPaise % 100;
+  const rupeePart = `Rupees ${integerToIndianWords(rupees)}`;
+  if (paise > 0) {
+    return `${rupeePart} and ${twoDigitsToWords(paise)} Paise Only`;
+  }
+  return `${rupeePart} Only`;
+}
+function csvEscapeCell(value) {
+  let str = value === null || value === void 0 ? "" : String(value);
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+// src/lib/invoices.ts
+import crypto4 from "crypto";
+
+// src/lib/invoicePdf.ts
+import PDFDocument from "pdfkit";
+import crypto2 from "crypto";
+import fs3 from "fs";
+import path3 from "path";
+function fmtNum(n) {
+  const v = Number(n || 0);
+  const safe = Number.isFinite(v) ? v : 0;
+  return safe.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function fmtDate(d) {
+  if (!d) return "\u2014";
+  const dt = d instanceof Date ? d : new Date(d);
+  if (isNaN(dt.getTime())) return "\u2014";
+  return dt.toLocaleDateString("en-IN", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    timeZone: "Asia/Kolkata"
+  });
+}
+function resolveLogoBuffer() {
   try {
-    const raw = Buffer.from(cursorStr.trim(), "base64url").toString("utf8");
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && parsed.id) {
-      return parsed;
+    const candidates = [
+      path3.resolve(process.cwd(), "public/assets/aistudio/Nexra_3D_logo_68e61069.jpeg"),
+      path3.resolve(process.cwd(), "dist/assets/aistudio/Nexra_3D_logo_68e61069.jpeg")
+    ];
+    for (const p of candidates) {
+      if (fs3.existsSync(p)) return fs3.readFileSync(p);
     }
-    return null;
   } catch {
-    if (cursorStr.trim().length > 0 && !cursorStr.includes("{")) {
-      return { id: cursorStr.trim() };
+  }
+  return null;
+}
+function resolveUnicodeFonts() {
+  const candidatesRegular = [
+    path3.resolve(process.cwd(), "src/assets/fonts/NotoSans-Regular.ttf"),
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
+  ];
+  const candidatesBold = [
+    path3.resolve(process.cwd(), "src/assets/fonts/NotoSans-Bold.ttf"),
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
+  ];
+  const regularPath = candidatesRegular.find((p) => fs3.existsSync(p)) || null;
+  const boldPath = candidatesBold.find((p) => fs3.existsSync(p)) || null;
+  return { regularPath, boldPath };
+}
+function getDocumentMeta(kind) {
+  switch (kind) {
+    case "CREDIT_NOTE":
+      return {
+        titleLabel: "GST CREDIT NOTE",
+        subtitleLabel: "ORIGINAL FOR RECIPIENT",
+        primaryColor: "#9f1239",
+        accentColor: "#be123c",
+        isCreditNote: true,
+        isNonGst: false
+      };
+    case "COMMERCIAL_CREDIT_NOTE":
+      return {
+        titleLabel: "COMMERCIAL CREDIT NOTE",
+        subtitleLabel: "NO GST TAX REVERSAL",
+        primaryColor: "#9a3412",
+        accentColor: "#c2410c",
+        isCreditNote: true,
+        isNonGst: true
+      };
+    case "BILL_OF_SUPPLY":
+      return {
+        titleLabel: "BILL OF SUPPLY",
+        subtitleLabel: "UNDER SEC. 31(3)(c) CGST ACT",
+        primaryColor: "#0f172a",
+        accentColor: "#0284c7",
+        isCreditNote: false,
+        isNonGst: true
+      };
+    case "COMMERCIAL_INVOICE":
+      return {
+        titleLabel: "COMMERCIAL INVOICE",
+        subtitleLabel: "SALES RECEIPT / NOT A TAX INVOICE",
+        primaryColor: "#1e293b",
+        accentColor: "#64748b",
+        isCreditNote: false,
+        isNonGst: true
+      };
+    case "INVOICE_CUM_BILL_OF_SUPPLY":
+      return {
+        titleLabel: "INVOICE-CUM-BILL OF SUPPLY",
+        subtitleLabel: "UNDER RULE 46A CGST RULES",
+        primaryColor: "#0f172a",
+        accentColor: "#4f46e5",
+        isCreditNote: false,
+        isNonGst: false
+      };
+    case "TAX_INVOICE":
+    default:
+      return {
+        titleLabel: "TAX INVOICE",
+        subtitleLabel: "ORIGINAL FOR RECIPIENT",
+        primaryColor: "#0f172a",
+        accentColor: "#4f46e5",
+        isCreditNote: false,
+        isNonGst: false
+      };
+  }
+}
+async function generateGstDocumentPdf(data) {
+  const meta = getDocumentMeta(data.documentKind);
+  const { regularPath, boldPath } = resolveUnicodeFonts();
+  const hasUnicodeFont = Boolean(regularPath && boldPath);
+  const FONT_REGULAR = hasUnicodeFont ? "NotoSans" : "Helvetica";
+  const FONT_BOLD = hasUnicodeFont ? "NotoSans-Bold" : "Helvetica-Bold";
+  const CURRENCY = hasUnicodeFont ? "\u20B9" : "Rs. ";
+  const fmtMoney = (n) => `${CURRENCY}${fmtNum(n)}`;
+  const doc = new PDFDocument({
+    size: "A4",
+    margin: 34,
+    bufferPages: true,
+    info: {
+      Title: `${data.isSample ? "[SAMPLE] " : ""}${meta.titleLabel} ${data.documentNumber} - ${data.supplier.legalName}`,
+      Author: data.supplier.legalName,
+      Subject: `${meta.titleLabel} for ${data.customer.legalName || data.customer.name}`
     }
+  });
+  if (hasUnicodeFont && regularPath && boldPath) {
+    doc.registerFont("NotoSans", regularPath);
+    doc.registerFont("NotoSans-Bold", boldPath);
+  }
+  const chunks = [];
+  const pdfPromise = new Promise((resolve, reject) => {
+    doc.on("data", (chunk) => chunks.push(chunk));
+    doc.on("end", () => resolve(Buffer.concat(chunks)));
+    doc.on("error", reject);
+  });
+  const pageWidth = doc.page.width;
+  const pageHeight = doc.page.height;
+  const margin = 34;
+  const contentWidth = pageWidth - margin * 2;
+  const bottomSafeY = pageHeight - 48;
+  doc.rect(0, 0, pageWidth, 88).fill(meta.primaryColor);
+  doc.rect(0, 88, pageWidth, 4).fill(meta.accentColor);
+  const logoBuf = resolveLogoBuffer();
+  let brandTextX = margin;
+  if (logoBuf) {
+    try {
+      doc.roundedRect(margin, 16, 56, 56, 6).fill("#ffffff");
+      doc.image(logoBuf, margin + 3, 19, { fit: [50, 50], align: "center", valign: "center" });
+      brandTextX = margin + 68;
+    } catch {
+      brandTextX = margin;
+    }
+  }
+  doc.fillColor("#ffffff").font(FONT_BOLD).fontSize(16).text(data.supplier.tradeName || data.supplier.legalName || "NEXRA 3D", brandTextX, 16, {
+    width: 265,
+    lineBreak: false,
+    ellipsis: true
+  });
+  const supplierSubtitleLines = [
+    data.supplier.legalName !== data.supplier.tradeName ? data.supplier.legalName : null,
+    [data.supplier.addressLine1, data.supplier.addressLine2].filter(Boolean).join(", "),
+    `${data.supplier.city}, ${data.supplier.state} - ${data.supplier.pincode}`,
+    data.supplier.gstin ? `GSTIN: ${data.supplier.gstin}${data.supplier.pan ? `  |  PAN: ${data.supplier.pan}` : ""}` : `Registration: ${data.supplier.registrationType || "Unregistered"}${data.supplier.pan ? `  |  PAN: ${data.supplier.pan}` : ""}`
+  ].filter(Boolean);
+  doc.fillColor("#cbd5e1").font(FONT_REGULAR).fontSize(7.6).text(supplierSubtitleLines.join("\n"), brandTextX, 37, { width: 280, lineGap: 1.4 });
+  doc.fillColor("#ffffff").font(FONT_BOLD).fontSize(meta.titleLabel.length > 18 ? 11.5 : 14.5).text(meta.titleLabel, pageWidth - margin - 210, 20, { width: 210, align: "right" });
+  doc.fillColor("#e2e8f0").font(FONT_BOLD).fontSize(9.5).text(data.documentNumber, pageWidth - margin - 210, 42, { width: 210, align: "right" });
+  doc.fillColor("#cbd5e1").font(FONT_REGULAR).fontSize(6.8).text(meta.subtitleLabel, pageWidth - margin - 210, 58, { width: 210, align: "right" });
+  let y = 102;
+  if (data.isSample) {
+    doc.roundedRect(margin, y, contentWidth, 20, 4).fillAndStroke("#fef3c7", "#f59e0b");
+    doc.fillColor("#92400e").font(FONT_BOLD).fontSize(7.6).text(
+      "SAMPLE / NOT A TAX INVOICE \u2014 Generated with synthetic test data for layout & compliance verification only.",
+      margin + 8,
+      y + 5.5,
+      { width: contentWidth - 16, align: "center" }
+    );
+    y += 26;
+  }
+  const metaHeight = meta.isCreditNote ? 58 : 44;
+  doc.roundedRect(margin, y, contentWidth, metaHeight, 5).fillAndStroke("#f8fafc", "#cbd5e1");
+  const colW = contentWidth / 4;
+  const drawMeta = (colIdx, rowIdx, label, value) => {
+    const mx = margin + colIdx * colW + 8;
+    const my = y + 7 + rowIdx * 19;
+    doc.fillColor("#64748b").font(FONT_REGULAR).fontSize(6.4).text(label.toUpperCase(), mx, my, {
+      width: colW - 14,
+      lineBreak: false
+    });
+    doc.fillColor("#0f172a").font(FONT_BOLD).fontSize(7.8).text(value || "\u2014", mx, my + 8, {
+      width: colW - 14,
+      lineBreak: false,
+      ellipsis: true
+    });
+  };
+  drawMeta(0, 0, meta.isCreditNote ? "Credit Note Date" : "Document Date", fmtDate(data.issueDate));
+  drawMeta(1, 0, "Financial Year", `FY ${data.financialYear}`);
+  drawMeta(2, 0, "Place of Supply", `${data.placeOfSupplyState}${data.placeOfSupplyCode ? ` (${data.placeOfSupplyCode})` : ""}`);
+  drawMeta(3, 0, "Supply / Tax Type", `${data.supplyType} \u2022 ${data.isIntraState ? "Intra-State" : "Inter-State"}`);
+  const verificationLabel = data.paymentVerificationSource === "MANUAL_OFFLINE" ? `${data.paymentMethod || "OFFLINE"} (Manual)` : data.paymentMethod || "CASHFREE";
+  drawMeta(0, 1, "Order Reference", data.referenceOrderNumber || "\u2014");
+  drawMeta(1, 1, "Payment / Refund Ref", data.paymentReference || "\u2014");
+  drawMeta(2, 1, "Payment Mode", verificationLabel);
+  drawMeta(3, 1, "Reverse Charge", data.reverseCharge ? "YES" : "NO");
+  if (meta.isCreditNote) {
+    doc.fillColor(meta.primaryColor).font(FONT_BOLD).fontSize(7.1).text(
+      `Original Invoice: ${data.originalInvoiceNumber || "\u2014"} (${fmtDate(data.originalInvoiceDate)})   |   Reason: ${data.creditNoteReason || "\u2014"}${data.refundReference ? `   |   Refund Ref: ${data.refundReference}` : ""}`,
+      margin + 8,
+      y + 45,
+      { width: contentWidth - 16, lineBreak: false, ellipsis: true }
+    );
+  }
+  y += metaHeight + 10;
+  const partyGap = 10;
+  const partyWidth = (contentWidth - partyGap) / 2;
+  const billLines = [
+    { text: data.customer.legalName || data.customer.name, bold: true },
+    ...data.customer.legalName && data.customer.legalName !== data.customer.name ? [{ text: `Attn: ${data.customer.name}`, bold: false }] : [],
+    { text: data.customer.billingAddress || "\u2014", bold: false },
+    ...data.customer.billingState ? [{ text: `State: ${data.customer.billingState}`, bold: false }] : [],
+    { text: data.customer.gstin ? `GSTIN: ${data.customer.gstin}` : "GSTIN: Unregistered / B2C", bold: false },
+    ...[data.customer.phone, data.customer.email].filter(Boolean).length ? [{ text: [data.customer.phone, data.customer.email].filter(Boolean).join("  |  "), bold: false }] : []
+  ];
+  const shipLines = [
+    { text: data.customer.name, bold: true },
+    { text: data.customer.shippingAddress || data.customer.billingAddress || "Store Pickup \u2014 Studio Address", bold: false },
+    { text: `State: ${data.customer.shippingState || data.placeOfSupplyState}`, bold: false },
+    { text: `Contact: ${data.customer.phone || "\u2014"}`, bold: false },
+    ...data.placeOfSupplyRule ? [{ text: `PoS Basis: ${data.placeOfSupplyRule.replace(/_/g, " ")}`, bold: false }] : []
+  ];
+  const measurePartyHeight = (lines) => {
+    let h = 24;
+    for (const line of lines) {
+      doc.font(line.bold ? FONT_BOLD : FONT_REGULAR).fontSize(line.bold ? 8.3 : 7.3);
+      h += doc.heightOfString(line.text, { width: partyWidth - 16, lineGap: 1.1 }) + 2;
+    }
+    return Math.max(76, Math.ceil(h + 6));
+  };
+  const partyHeight = Math.max(measurePartyHeight(billLines), measurePartyHeight(shipLines));
+  const drawPartyBox = (x, heading, lines) => {
+    doc.roundedRect(x, y, partyWidth, partyHeight, 5).fillAndStroke("#ffffff", "#e2e8f0");
+    doc.rect(x + 0.5, y + 0.5, partyWidth - 1, 17).fill("#f1f5f9");
+    doc.fillColor("#334155").font(FONT_BOLD).fontSize(6.9).text(heading, x + 8, y + 5, {
+      width: partyWidth - 16,
+      lineBreak: false
+    });
+    let py = y + 23;
+    for (const line of lines) {
+      doc.fillColor(line.bold ? "#0f172a" : "#475569").font(line.bold ? FONT_BOLD : FONT_REGULAR).fontSize(line.bold ? 8.3 : 7.3).text(line.text, x + 8, py, { width: partyWidth - 16, lineGap: 1.1 });
+      py = doc.y + 2;
+    }
+  };
+  drawPartyBox(margin, `BILL TO (${data.customer.billingType})`, billLines);
+  drawPartyBox(margin + partyWidth + partyGap, "SHIP TO / DELIVERY DETAILS", shipLines);
+  y += partyHeight + 12;
+  const cols = data.isIntraState ? [
+    { label: "#", w: 20, align: "center" },
+    { label: "ITEM DESCRIPTION", w: 146, align: "left" },
+    { label: "HSN/SAC", w: 46, align: "center" },
+    { label: "QTY", w: 28, align: "center" },
+    { label: "RATE", w: 50, align: "right" },
+    { label: "TAXABLE", w: 56, align: "right" },
+    { label: "GST %", w: 32, align: "center" },
+    { label: "CGST", w: 44, align: "right" },
+    { label: "SGST", w: 44, align: "right" },
+    { label: "TOTAL", w: 61.28, align: "right" }
+  ] : [
+    { label: "#", w: 20, align: "center" },
+    { label: "ITEM DESCRIPTION", w: 170, align: "left" },
+    { label: "HSN/SAC", w: 50, align: "center" },
+    { label: "QTY", w: 30, align: "center" },
+    { label: "RATE", w: 54, align: "right" },
+    { label: "TAXABLE", w: 62, align: "right" },
+    { label: "GST %", w: 34, align: "center" },
+    { label: "IGST", w: 46, align: "right" },
+    { label: "TOTAL", w: 61.28, align: "right" }
+  ];
+  const drawTableHeader = (topY) => {
+    doc.rect(margin, topY, contentWidth, 21).fill(meta.primaryColor);
+    let cx = margin;
+    doc.fillColor("#ffffff").font(FONT_BOLD).fontSize(6.5);
+    for (const c of cols) {
+      doc.text(c.label, cx + 3, topY + 6.5, { width: c.w - 6, align: c.align, lineBreak: false });
+      cx += c.w;
+    }
+    return topY + 21;
+  };
+  y = drawTableHeader(y);
+  const ensureSpace = (needed) => {
+    if (y + needed > bottomSafeY) {
+      doc.addPage();
+      y = margin;
+    }
+  };
+  data.items.forEach((item, idx) => {
+    const descColW = cols[1].w - 6;
+    doc.font(FONT_BOLD).fontSize(7.1);
+    const nameHeight = doc.heightOfString(String(item.name || "Item"), { width: descColW, lineGap: 1 });
+    let descHeight = 0;
+    const descText = item.description ? String(item.description).trim() : "";
+    if (descText) {
+      doc.font(FONT_REGULAR).fontSize(6.1);
+      descHeight = doc.heightOfString(descText, { width: descColW, lineGap: 0.9 }) + 1.5;
+    }
+    const rowHeight = Math.max(22, Math.ceil(nameHeight + descHeight + 10));
+    if (y + rowHeight > bottomSafeY - 12) {
+      doc.addPage();
+      y = drawTableHeader(margin);
+    }
+    if (idx % 2 === 1) {
+      doc.rect(margin, y, contentWidth, rowHeight).fill("#f8fafc");
+    }
+    doc.moveTo(margin, y + rowHeight).lineTo(margin + contentWidth, y + rowHeight).strokeColor("#e2e8f0").lineWidth(0.5).stroke();
+    const values = data.isIntraState ? [
+      String(idx + 1),
+      String(item.name || "Item"),
+      item.hsnSacCode || "\u2014",
+      `${item.quantity}${item.unit && item.unit !== "NOS" ? ` ${item.unit}` : ""}`,
+      fmtNum(item.unitPrice),
+      fmtNum(item.taxableAmount),
+      `${Number(item.gstRate || 0)}%`,
+      fmtNum(item.cgstAmount),
+      fmtNum(item.sgstAmount),
+      fmtNum(item.lineTotal)
+    ] : [
+      String(idx + 1),
+      String(item.name || "Item"),
+      item.hsnSacCode || "\u2014",
+      `${item.quantity}${item.unit && item.unit !== "NOS" ? ` ${item.unit}` : ""}`,
+      fmtNum(item.unitPrice),
+      fmtNum(item.taxableAmount),
+      `${Number(item.gstRate || 0)}%`,
+      fmtNum(item.igstAmount),
+      fmtNum(item.lineTotal)
+    ];
+    let cx = margin;
+    values.forEach((val, ci) => {
+      const col = cols[ci];
+      if (ci === 1) {
+        doc.fillColor("#0f172a").font(FONT_BOLD).fontSize(7.1).text(val, cx + 3, y + 4.5, { width: col.w - 6, align: col.align, lineGap: 1 });
+        if (descText) {
+          doc.fillColor("#64748b").font(FONT_REGULAR).fontSize(6.1).text(descText, cx + 3, y + 4.5 + nameHeight + 1.5, {
+            width: col.w - 6,
+            align: "left",
+            lineGap: 0.9
+          });
+        }
+      } else {
+        doc.fillColor(ci === values.length - 1 ? "#0f172a" : "#334155").font(ci === values.length - 1 ? FONT_BOLD : FONT_REGULAR).fontSize(6.9).text(val, cx + 3, y + 5, { width: col.w - 6, align: col.align, lineBreak: false });
+      }
+      cx += col.w;
+    });
+    y += rowHeight;
+  });
+  y += 12;
+  const hsnBlockNeeded = Math.max(122, 34 + data.hsnSummary.length * 16);
+  ensureSpace(hsnBlockNeeded);
+  const summaryWidth = 315;
+  const totalsWidth = contentWidth - summaryWidth - 12;
+  const totalsX = margin + summaryWidth + 12;
+  const blockStartY = y;
+  doc.fillColor("#0f172a").font(FONT_BOLD).fontSize(7.8).text("HSN / SAC Tax Summary", margin, y);
+  let hy = y + 13;
+  const hsnCols = data.isIntraState ? [
+    { label: "HSN/SAC", w: 56, align: "left" },
+    { label: "TAXABLE", w: 64, align: "right" },
+    { label: "RATE", w: 36, align: "center" },
+    { label: "CGST", w: 52, align: "right" },
+    { label: "SGST", w: 52, align: "right" },
+    { label: "TAX", w: 55, align: "right" }
+  ] : [
+    { label: "HSN/SAC", w: 68, align: "left" },
+    { label: "TAXABLE", w: 80, align: "right" },
+    { label: "RATE", w: 42, align: "center" },
+    { label: "IGST", w: 62, align: "right" },
+    { label: "TAX", w: 63, align: "right" }
+  ];
+  doc.rect(margin, hy, summaryWidth, 16).fill("#e2e8f0");
+  let hx = margin;
+  doc.fillColor("#334155").font(FONT_BOLD).fontSize(6.3);
+  for (const hc of hsnCols) {
+    doc.text(hc.label, hx + 3, hy + 4.5, { width: hc.w - 6, align: hc.align, lineBreak: false });
+    hx += hc.w;
+  }
+  hy += 16;
+  for (const row of data.hsnSummary) {
+    if (hy + 16 > bottomSafeY) {
+      doc.addPage();
+      hy = margin;
+    }
+    doc.rect(margin, hy, summaryWidth, 15.5).fillAndStroke("#ffffff", "#e2e8f0");
+    const rowVals = data.isIntraState ? [
+      row.hsnSacCode || "UNASSIGNED",
+      fmtNum(row.taxableAmount),
+      `${Number(row.gstRate || 0)}%`,
+      fmtNum(row.cgstAmount),
+      fmtNum(row.sgstAmount),
+      fmtNum(row.totalTaxAmount)
+    ] : [
+      row.hsnSacCode || "UNASSIGNED",
+      fmtNum(row.taxableAmount),
+      `${Number(row.gstRate || 0)}%`,
+      fmtNum(row.igstAmount),
+      fmtNum(row.totalTaxAmount)
+    ];
+    hx = margin;
+    rowVals.forEach((v, idx) => {
+      doc.fillColor("#1e293b").font(idx === 0 || idx === rowVals.length - 1 ? FONT_BOLD : FONT_REGULAR).fontSize(6.5).text(v, hx + 3, hy + 4, { width: hsnCols[idx].w - 6, align: hsnCols[idx].align, lineBreak: false });
+      hx += hsnCols[idx].w;
+    });
+    hy += 15.5;
+  }
+  doc.roundedRect(totalsX, blockStartY, totalsWidth, 118, 5).fillAndStroke("#f8fafc", "#cbd5e1");
+  let ty = blockStartY + 8;
+  const drawTotalRow = (label, val, bold = false, highlight = false) => {
+    if (highlight) {
+      doc.rect(totalsX + 1, ty - 2, totalsWidth - 2, 24).fill(meta.primaryColor);
+      doc.fillColor("#ffffff").font(FONT_BOLD).fontSize(7.8).text(label, totalsX + 8, ty + 4.5, {
+        width: 82,
+        lineBreak: false
+      });
+      doc.fillColor("#ffffff").font(FONT_BOLD).fontSize(9).text(val, totalsX + 84, ty + 3.5, {
+        width: totalsWidth - 92,
+        align: "right",
+        lineBreak: false
+      });
+      ty += 25;
+      return;
+    }
+    doc.fillColor(bold ? "#0f172a" : "#475569").font(bold ? FONT_BOLD : FONT_REGULAR).fontSize(7.1).text(label, totalsX + 8, ty, { width: 92, lineBreak: false });
+    doc.fillColor(bold ? "#0f172a" : "#1e293b").font(bold ? FONT_BOLD : FONT_REGULAR).fontSize(7.2).text(val, totalsX + 94, ty, { width: totalsWidth - 102, align: "right", lineBreak: false });
+    ty += 12.5;
+  };
+  drawTotalRow("Subtotal:", fmtMoney(data.subtotalAmount));
+  if (data.discountAmount > 0) drawTotalRow("Discount:", `- ${fmtMoney(data.discountAmount)}`);
+  if (data.deliveryCharges > 0) drawTotalRow("Delivery / Freight:", fmtMoney(data.deliveryCharges));
+  drawTotalRow("Taxable Value:", fmtMoney(data.taxableAmount), true);
+  if (data.isIntraState) {
+    drawTotalRow("CGST Total:", fmtMoney(data.cgstAmount));
+    drawTotalRow("SGST Total:", fmtMoney(data.sgstAmount));
+  } else {
+    drawTotalRow("IGST Total:", fmtMoney(data.igstAmount));
+  }
+  if ((data.roundOffAmount || 0) !== 0) {
+    drawTotalRow("Round Off:", fmtMoney(data.roundOffAmount || 0));
+  }
+  ty = Math.max(ty + 2, blockStartY + 92);
+  drawTotalRow(meta.isCreditNote ? "Credit Total:" : "Grand Total:", fmtMoney(data.totalAmount), true, true);
+  y = Math.max(hy, blockStartY + 122) + 10;
+  ensureSpace(38);
+  doc.font(FONT_BOLD).fontSize(7.9);
+  const wordsH = Math.max(28, Math.ceil(doc.heightOfString(data.amountInWords, { width: contentWidth - 16 }) + 18));
+  doc.roundedRect(margin, y, contentWidth, wordsH, 4).fillAndStroke("#eef2ff", "#c7d2fe");
+  doc.fillColor("#4338ca").font(FONT_BOLD).fontSize(6.6).text("AMOUNT IN WORDS", margin + 8, y + 4.5);
+  doc.fillColor("#0f172a").font(FONT_BOLD).fontSize(7.9).text(data.amountInWords, margin + 8, y + 13.5, {
+    width: contentWidth - 16
+  });
+  y += wordsH + 10;
+  const eInvNotice = data.eInvoiceStatus === "REQUIRED_PENDING_IRP" ? "E-Invoice Status: Applicable for B2B supply \u2014 Pending IRN & signed QR code generation from an authorized IRP/GSP." : data.documentKind === "COMMERCIAL_INVOICE" || data.documentKind === "COMMERCIAL_CREDIT_NOTE" ? "Compliance Notice: Commercial document issued without GST collection. Not eligible for Input Tax Credit (ITC)." : data.documentKind === "BILL_OF_SUPPLY" ? "Compliance Notice: Bill of Supply issued under Section 31(3)(c) CGST Act. No GST charged on exempt/composition supply." : "E-Invoice / IRN Status: Not applicable under configured turnover threshold. No IRN or IRP QR code is embedded.";
+  ensureSpace(22);
+  doc.roundedRect(margin, y, contentWidth, 18, 3).fillAndStroke("#f8fafc", "#e2e8f0");
+  doc.fillColor("#475569").font(FONT_REGULAR).fontSize(6.5).text(eInvNotice, margin + 8, y + 5, {
+    width: contentWidth - 16
+  });
+  y += 26;
+  ensureSpace(110);
+  const footColW = (contentWidth - 12) / 2;
+  doc.roundedRect(margin, y, footColW, 88, 5).fillAndStroke("#ffffff", "#e2e8f0");
+  doc.fillColor("#0f172a").font(FONT_BOLD).fontSize(7.5).text("Bank & Payment Details", margin + 8, y + 7);
+  const bankLines = [
+    data.supplier.bankName ? `Bank: ${data.supplier.bankName}` : "Bank details not configured yet",
+    data.supplier.bankAccountNumber ? `A/C No: ${data.supplier.bankAccountNumber}` : null,
+    data.supplier.bankIfsc ? `IFSC: ${data.supplier.bankIfsc}${data.supplier.bankBranch ? ` (${data.supplier.bankBranch})` : ""}` : null,
+    data.supplier.upiId ? `UPI ID: ${data.supplier.upiId}` : null,
+    data.supplier.email ? `Email: ${data.supplier.email}` : null,
+    data.supplier.phone ? `Phone: ${data.supplier.phone}` : null
+  ].filter(Boolean);
+  doc.fillColor("#475569").font(FONT_REGULAR).fontSize(6.9).text(bankLines.join("\n"), margin + 8, y + 20, {
+    width: footColW - 16,
+    lineGap: 1.7
+  });
+  const sigX = margin + footColW + 12;
+  doc.roundedRect(sigX, y, footColW, 88, 5).fillAndStroke("#ffffff", "#e2e8f0");
+  doc.fillColor("#0f172a").font(FONT_BOLD).fontSize(7.4).text(`For ${data.supplier.legalName}`, sigX + 8, y + 7, {
+    width: footColW - 16,
+    align: "right"
+  });
+  doc.moveTo(sigX + footColW - 140, y + 58).lineTo(sigX + footColW - 10, y + 58).strokeColor("#94a3b8").lineWidth(0.7).stroke();
+  doc.fillColor("#334155").font(FONT_BOLD).fontSize(7.2).text(data.supplier.authorizedSignatoryName || "Authorized Signatory", sigX + 8, y + 62, {
+    width: footColW - 16,
+    align: "right"
+  });
+  doc.fillColor("#64748b").font(FONT_REGULAR).fontSize(6.4).text(data.supplier.signatoryDesignation || "Computer Generated Document", sigX + 8, y + 73, {
+    width: footColW - 16,
+    align: "right"
+  });
+  y += 96;
+  const terms = data.supplier.termsAndConditions || "Goods once sold will be subject to NEXRA 3D return/cancellation policy. Subject to Hyderabad jurisdiction.";
+  const declaration = data.supplier.declarationText || "We declare that this document shows the actual price of the goods/services described and that all particulars are true and correct.";
+  const declText = `Declaration: ${declaration}
+Terms: ${terms}${data.notes ? `
+Notes: ${data.notes}` : ""}`;
+  doc.font(FONT_REGULAR).fontSize(6.3);
+  const declH = doc.heightOfString(declText, { width: contentWidth, lineGap: 1.4 });
+  ensureSpace(declH + 8);
+  doc.fillColor("#64748b").font(FONT_REGULAR).fontSize(6.3).text(declText, margin, y, {
+    width: contentWidth,
+    lineGap: 1.4
+  });
+  const range = doc.bufferedPageRange();
+  for (let i = range.start; i < range.start + range.count; i++) {
+    doc.switchToPage(i);
+    if (data.isSample) {
+      doc.save();
+      doc.opacity(0.09);
+      doc.rotate(-35, { origin: [pageWidth / 2, pageHeight / 2] });
+      doc.fillColor("#dc2626").font(FONT_BOLD).fontSize(44).text("SAMPLE / NOT A TAX INVOICE", 40, pageHeight / 2 - 22, {
+        width: pageWidth - 80,
+        align: "center"
+      });
+      doc.restore();
+    }
+    doc.fillColor("#94a3b8").font(FONT_REGULAR).fontSize(6.3).text(
+      `${data.supplier.legalName} \u2022 ${meta.titleLabel} ${data.documentNumber} \u2022 ${data.supplier.website || "https://nexra3d.in"} \u2022 Page ${i + 1} of ${range.count}`,
+      margin,
+      pageHeight - 24,
+      { width: contentWidth, align: "center", lineBreak: false }
+    );
+  }
+  doc.end();
+  const buffer = await pdfPromise;
+  const sha256 = crypto2.createHash("sha256").update(buffer).digest("hex");
+  return { buffer, sha256, sizeBytes: buffer.length };
+}
+
+// src/lib/invoiceStorage.ts
+import crypto3 from "crypto";
+import fs4 from "fs";
+import path4 from "path";
+function getInvoiceStorageBucket() {
+  return String(process.env.INVOICE_STORAGE_BUCKET || "private-invoices").trim() || "private-invoices";
+}
+function getSafeLocalStorageBaseDir() {
+  return path4.resolve(process.env.INVOICE_STORAGE_DIR || ".data_store/invoices");
+}
+function sanitizeStorageKey(subdir, documentNumber) {
+  const safeBase = String(documentNumber || "document").replace(/[^a-zA-Z0-9_-]/g, "_");
+  return `${subdir}/${safeBase}.pdf`;
+}
+function isSupabaseServiceConfigured() {
+  return Boolean(
+    String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim() && String(process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim()
+  );
+}
+function shouldKeepDbBase64Fallback() {
+  return String(process.env.INVOICE_STORE_DB_PDF_FALLBACK || "").trim().toLowerCase() === "true";
+}
+function writeToLocalDisk(storageKey, buffer) {
+  try {
+    const baseDir = getSafeLocalStorageBaseDir();
+    const resolved = path4.resolve(baseDir, storageKey);
+    if (!resolved.startsWith(baseDir + path4.sep)) return null;
+    fs4.mkdirSync(path4.dirname(resolved), { recursive: true });
+    if (fs4.existsSync(resolved)) {
+      const existingHash = crypto3.createHash("sha256").update(fs4.readFileSync(resolved)).digest("hex");
+      const incomingHash = crypto3.createHash("sha256").update(buffer).digest("hex");
+      if (existingHash === incomingHash) return storageKey;
+    }
+    fs4.writeFileSync(resolved, buffer);
+    return storageKey;
+  } catch {
     return null;
   }
 }
-function parseOffsetPagination(query, defaultLimit = 20, maxLimit = 100) {
-  const rawPage = query?.page ?? query?.p;
-  const rawLimit = query?.limit ?? query?.pageSize ?? query?.perPage;
-  const page = Math.max(parseInt(String(rawPage || 1), 10) || 1, 1);
-  const limit = Math.min(Math.max(parseInt(String(rawLimit || defaultLimit), 10) || defaultLimit, 1), maxLimit);
-  const skip = (page - 1) * limit;
-  return { page, limit, skip };
-}
-function parseCursorPagination(query, defaultLimit = 20, maxLimit = 100) {
-  const rawLimit = query?.limit ?? query?.pageSize ?? query?.perPage;
-  const limit = Math.min(Math.max(parseInt(String(rawLimit || defaultLimit), 10) || defaultLimit, 1), maxLimit);
-  const cursor = query?.cursor ? String(query.cursor) : void 0;
-  const decoded = decodeCursor(cursor);
-  const page = Math.max(parseInt(String(query?.page || 1), 10) || 1, 1);
-  return {
-    limit,
-    cursor,
-    decoded,
-    page
-  };
-}
-function buildPaginationMeta({
-  total,
-  page,
-  limit,
-  hasMore,
-  nextCursor = null,
-  prevCursor = null
-}) {
-  const totalPages = Math.max(Math.ceil(total / limit), 1);
-  return {
-    total,
-    page,
-    limit,
-    totalPages,
-    hasMore,
-    nextCursor: nextCursor || null,
-    prevCursor: prevCursor || null
-  };
-}
-function setPaginationHeaders(res, meta) {
-  res.setHeader("X-Total-Count", String(meta.total));
-  res.setHeader("X-Page", String(meta.page));
-  res.setHeader("X-Limit", String(meta.limit));
-  res.setHeader("X-Total-Pages", String(meta.totalPages));
-  res.setHeader("X-Has-More", String(meta.hasMore));
-  if (meta.nextCursor) {
-    res.setHeader("X-Next-Cursor", meta.nextCursor);
+function readFromLocalDisk(storageKey) {
+  try {
+    const baseDir = getSafeLocalStorageBaseDir();
+    const resolved = path4.resolve(baseDir, storageKey);
+    if (!resolved.startsWith(baseDir + path4.sep)) return null;
+    if (!fs4.existsSync(resolved)) return null;
+    return fs4.readFileSync(resolved);
+  } catch {
+    return null;
   }
+}
+async function storePrivateInvoicePdf(params) {
+  const sha256 = params.sha256 || crypto3.createHash("sha256").update(params.buffer).digest("hex");
+  const sizeBytes = params.buffer.length;
+  const storageKey = sanitizeStorageKey(params.subdir, params.documentNumber);
+  const keepDbFallback = shouldKeepDbBase64Fallback();
+  if (isSupabaseServiceConfigured()) {
+    const bucket = getInvoiceStorageBucket();
+    try {
+      const sbAdmin = await getSupabaseAdmin();
+      if (sbAdmin) {
+        const { error } = await sbAdmin.storage.from(bucket).upload(storageKey, params.buffer, {
+          contentType: "application/pdf",
+          cacheControl: "0",
+          upsert: false
+        });
+        if (!error) {
+          return {
+            provider: "SUPABASE_PRIVATE",
+            bucket,
+            storagePath: storageKey,
+            sha256,
+            sizeBytes,
+            storeDbBase64: keepDbFallback
+          };
+        }
+        const msg = String(error.message || "").toLowerCase();
+        if (msg.includes("already exists") || msg.includes("duplicate") || error?.statusCode === "409") {
+          return {
+            provider: "SUPABASE_PRIVATE",
+            bucket,
+            storagePath: storageKey,
+            sha256,
+            sizeBytes,
+            storeDbBase64: keepDbFallback
+          };
+        }
+      }
+    } catch {
+    }
+  }
+  const localPath = writeToLocalDisk(storageKey, params.buffer);
+  if (localPath) {
+    return {
+      provider: "LOCAL_DISK",
+      bucket: null,
+      storagePath: localPath,
+      sha256,
+      sizeBytes,
+      // In single-instance dev/test, local disk works immediately; serverless read-only falls through to DB_FALLBACK
+      storeDbBase64: keepDbFallback || process.env.INVOICE_DISK_ONLY !== "true"
+    };
+  }
+  return {
+    provider: "DB_FALLBACK",
+    bucket: null,
+    storagePath: null,
+    sha256,
+    sizeBytes,
+    storeDbBase64: true
+  };
+}
+async function loadPrivateInvoicePdf(record) {
+  if (record?.pdfStorageProvider === "SUPABASE_PRIVATE" && record?.pdfStoragePath && isSupabaseServiceConfigured()) {
+    const bucket = record.pdfStorageBucket || getInvoiceStorageBucket();
+    try {
+      const sbAdmin = await getSupabaseAdmin();
+      if (sbAdmin) {
+        const { data, error } = await sbAdmin.storage.from(bucket).download(record.pdfStoragePath);
+        if (!error && data) {
+          const arr = await data.arrayBuffer();
+          return Buffer.from(arr);
+        }
+      }
+    } catch {
+    }
+  }
+  if (record?.pdfStoragePath) {
+    const diskBuf = readFromLocalDisk(record.pdfStoragePath);
+    if (diskBuf) return diskBuf;
+  }
+  if (record?.pdfBase64 && typeof record.pdfBase64 === "string") {
+    return Buffer.from(record.pdfBase64, "base64");
+  }
+  return null;
+}
+
+// src/lib/invoices.ts
+var DEFAULT_COMPANY_SETTINGS = {
+  id: "default",
+  key: "default",
+  legalName: "NEXRA 3D",
+  tradeName: "NEXRA 3D",
+  registrationType: "UNREGISTERED",
+  gstin: null,
+  pan: null,
+  state: "Telangana",
+  stateCode: "36",
+  addressLine1: "Flat No - 202, Road No 10, ALEAP Industrial Area, Pragati Nagar",
+  addressLine2: null,
+  city: "Hyderabad",
+  pincode: "500090",
+  country: "India",
+  phone: null,
+  email: null,
+  website: "https://nexra3d.in",
+  bankName: null,
+  bankAccountNumber: null,
+  bankIfsc: null,
+  bankBranch: null,
+  upiId: null,
+  invoicePrefix: "N3D",
+  creditNotePrefix: "CN",
+  invoiceStartSequence: 1,
+  creditNoteStartSequence: 1,
+  invoiceIssuanceTiming: "ON_PAYMENT",
+  defaultDeliverySacCode: null,
+  defaultDeliveryGstRate: 18,
+  defaultDeliveryPricingMode: "EXCLUSIVE",
+  shippingTaxTreatment: "COMPOSITE_PRINCIPAL",
+  defaultGstMode: "EXCLUSIVE",
+  strictHsnEnforcement: false,
+  aggregateAnnualTurnoverInr: 0,
+  eInvoiceApplicable: false,
+  eInvoiceThresholdInr: 5e7,
+  eWayBillThresholdInr: 5e4,
+  eInvoiceProviderStatus: "NOT_CONFIGURED",
+  termsAndConditions: null,
+  declarationText: null,
+  authorizedSignatoryName: null,
+  signatoryDesignation: null,
+  logoUrl: "/assets/aistudio/Nexra_3D_logo_68e61069.jpeg"
+};
+async function recordInvoiceAuditLog(params) {
+  try {
+    await prisma.invoiceAuditLog.create({
+      data: {
+        entityType: String(params.entityType).toUpperCase(),
+        entityId: String(params.entityId),
+        action: String(params.action).toUpperCase(),
+        actorId: params.actorId || null,
+        actorEmail: params.actorEmail || null,
+        actorRole: params.actorRole || null,
+        reason: params.reason || null,
+        beforeJson: params.beforeJson ?? null,
+        afterJson: params.afterJson ?? null,
+        metadata: params.metadata ?? null
+      }
+    });
+  } catch {
+  }
+}
+async function getCompanyGstSettings() {
+  const existing = await prisma.companyGstSettings.findUnique({ where: { key: "default" } }).catch(() => null);
+  if (existing) {
+    return {
+      ...DEFAULT_COMPANY_SETTINGS,
+      ...existing,
+      registrationType: resolveSupplierRegistrationType(existing),
+      defaultDeliveryGstRate: Number(existing.defaultDeliveryGstRate ?? 18),
+      aggregateAnnualTurnoverInr: Number(existing.aggregateAnnualTurnoverInr ?? 0),
+      eInvoiceThresholdInr: Number(existing.eInvoiceThresholdInr ?? 5e7),
+      eWayBillThresholdInr: Number(existing.eWayBillThresholdInr ?? 5e4)
+    };
+  }
+  return { ...DEFAULT_COMPANY_SETTINGS };
+}
+function normalizeShippingTaxTreatment(raw) {
+  const v = String(raw || "").trim().toUpperCase();
+  if (v === "MIXED_HIGHEST" || v === "INDEPENDENT_SAC" || v === "EXEMPT" || v === "COMPOSITE_PRINCIPAL") {
+    return v;
+  }
+  return "COMPOSITE_PRINCIPAL";
+}
+async function updateCompanyGstSettings(input, adminIdentifier) {
+  const existing = await getCompanyGstSettings();
+  let validatedGstin = existing.gstin ?? null;
+  if (input.gstin !== void 0) {
+    const gCheck = validateGstin(input.gstin, { allowEmpty: true });
+    if (!gCheck.valid) {
+      throw new Error(gCheck.error || "Invalid company GSTIN.");
+    }
+    validatedGstin = gCheck.normalized || null;
+  }
+  let registrationType;
+  if (input.registrationType !== void 0 && String(input.registrationType).trim()) {
+    const rawReg = String(input.registrationType).trim().toUpperCase();
+    if (!["REGULAR", "COMPOSITION", "UNREGISTERED", "SEZ"].includes(rawReg)) {
+      throw new Error("Invalid supplier registration type. Use REGULAR, COMPOSITION, SEZ, or UNREGISTERED.");
+    }
+    registrationType = validatedGstin ? rawReg : "UNREGISTERED";
+  } else if (input.gstin !== void 0) {
+    registrationType = validatedGstin ? "REGULAR" : "UNREGISTERED";
+  } else {
+    registrationType = resolveSupplierRegistrationType({
+      gstin: validatedGstin,
+      registrationType: existing.registrationType
+    });
+  }
+  if (registrationType !== "UNREGISTERED" && !validatedGstin) {
+    throw new Error(`A valid 15-character GSTIN is required for registration type "${registrationType}".`);
+  }
+  const nextState = formatIndianStateDisplay(input.state ?? existing.state ?? "Telangana");
+  const derivedStateCode = (validatedGstin ? validatedGstin.slice(0, 2) : null) || (input.stateCode ? String(input.stateCode).trim().padStart(2, "0").slice(0, 2) : null) || getGstStateCode(nextState) || "36";
+  const timingRaw = String(input.invoiceIssuanceTiming ?? existing.invoiceIssuanceTiming ?? "ON_PAYMENT").toUpperCase();
+  const invoiceIssuanceTiming = timingRaw === "ON_DISPATCH" || timingRaw === "MANUAL_ADMIN" ? timingRaw : "ON_PAYMENT";
+  const gstModeRaw = String(input.defaultGstMode ?? existing.defaultGstMode ?? "EXCLUSIVE").toUpperCase();
+  const defaultGstMode = gstModeRaw === "INCLUSIVE" ? "INCLUSIVE" : "EXCLUSIVE";
+  const delModeRaw = String(input.defaultDeliveryPricingMode ?? existing.defaultDeliveryPricingMode ?? "EXCLUSIVE").toUpperCase();
+  const defaultDeliveryPricingMode = delModeRaw === "INCLUSIVE" ? "INCLUSIVE" : "EXCLUSIVE";
+  const cleanStr = (v, fallback = null) => {
+    if (v === void 0) return fallback;
+    const t = String(v ?? "").trim();
+    return t ? t : null;
+  };
+  const payload = {
+    key: "default",
+    legalName: String(input.legalName ?? existing.legalName ?? "NEXRA 3D").trim() || "NEXRA 3D",
+    tradeName: cleanStr(input.tradeName, existing.tradeName ?? "NEXRA 3D"),
+    registrationType,
+    gstin: validatedGstin,
+    pan: input.pan !== void 0 ? cleanStr(input.pan, null)?.toUpperCase() || null : validatedGstin ? validatedGstin.slice(2, 12) : existing.pan ?? null,
+    state: nextState,
+    stateCode: derivedStateCode,
+    addressLine1: String(input.addressLine1 ?? existing.addressLine1 ?? "").trim() || DEFAULT_COMPANY_SETTINGS.addressLine1,
+    addressLine2: cleanStr(input.addressLine2, existing.addressLine2 ?? null),
+    city: String(input.city ?? existing.city ?? "Hyderabad").trim() || "Hyderabad",
+    pincode: String(input.pincode ?? existing.pincode ?? "500090").trim() || "500090",
+    country: String(input.country ?? existing.country ?? "India").trim() || "India",
+    phone: cleanStr(input.phone, existing.phone ?? null),
+    email: cleanStr(input.email, existing.email ?? null),
+    website: cleanStr(input.website, existing.website ?? "https://nexra3d.in"),
+    bankName: cleanStr(input.bankName, existing.bankName ?? null),
+    bankAccountNumber: cleanStr(input.bankAccountNumber, existing.bankAccountNumber ?? null),
+    bankIfsc: cleanStr(input.bankIfsc, existing.bankIfsc ?? null)?.toUpperCase() || null,
+    bankBranch: cleanStr(input.bankBranch, existing.bankBranch ?? null),
+    upiId: cleanStr(input.upiId, existing.upiId ?? null),
+    invoicePrefix: sanitizeDocumentPrefix(input.invoicePrefix ?? existing.invoicePrefix, "N3D", 6),
+    creditNotePrefix: sanitizeDocumentPrefix(input.creditNotePrefix ?? existing.creditNotePrefix, "CN", 6),
+    invoiceStartSequence: Math.max(1, Math.floor(Number(input.invoiceStartSequence ?? existing.invoiceStartSequence ?? 1) || 1)),
+    creditNoteStartSequence: Math.max(1, Math.floor(Number(input.creditNoteStartSequence ?? existing.creditNoteStartSequence ?? 1) || 1)),
+    invoiceIssuanceTiming,
+    defaultDeliverySacCode: cleanStr(input.defaultDeliverySacCode, existing.defaultDeliverySacCode ?? null),
+    defaultDeliveryGstRate: Math.max(0, Math.min(28, Number(input.defaultDeliveryGstRate ?? existing.defaultDeliveryGstRate ?? 18))),
+    defaultDeliveryPricingMode,
+    shippingTaxTreatment: normalizeShippingTaxTreatment(input.shippingTaxTreatment ?? existing.shippingTaxTreatment),
+    defaultGstMode,
+    strictHsnEnforcement: Boolean(input.strictHsnEnforcement ?? existing.strictHsnEnforcement ?? false),
+    aggregateAnnualTurnoverInr: Math.max(0, Number(input.aggregateAnnualTurnoverInr ?? existing.aggregateAnnualTurnoverInr ?? 0) || 0),
+    eInvoiceApplicable: Boolean(input.eInvoiceApplicable ?? existing.eInvoiceApplicable ?? false),
+    eInvoiceThresholdInr: Math.max(0, Number(input.eInvoiceThresholdInr ?? existing.eInvoiceThresholdInr ?? 5e7) || 5e7),
+    eWayBillThresholdInr: Math.max(0, Number(input.eWayBillThresholdInr ?? existing.eWayBillThresholdInr ?? 5e4) || 5e4),
+    eInvoiceProviderStatus: String(input.eInvoiceProviderStatus ?? existing.eInvoiceProviderStatus ?? "NOT_CONFIGURED").toUpperCase(),
+    termsAndConditions: cleanStr(input.termsAndConditions, existing.termsAndConditions ?? null),
+    declarationText: cleanStr(input.declarationText, existing.declarationText ?? null),
+    authorizedSignatoryName: cleanStr(input.authorizedSignatoryName, existing.authorizedSignatoryName ?? null),
+    signatoryDesignation: cleanStr(input.signatoryDesignation, existing.signatoryDesignation ?? null),
+    logoUrl: cleanStr(input.logoUrl, existing.logoUrl ?? DEFAULT_COMPANY_SETTINGS.logoUrl),
+    updatedBy: adminIdentifier || null
+  };
+  const saved = await prisma.companyGstSettings.upsert({
+    where: { key: "default" },
+    create: { id: "default", ...payload },
+    update: payload
+  });
+  await recordInvoiceAuditLog({
+    entityType: "GST_SETTINGS",
+    entityId: "default",
+    action: "UPDATED",
+    actorEmail: adminIdentifier || null,
+    beforeJson: {
+      registrationType: existing.registrationType,
+      gstin: existing.gstin,
+      shippingTaxTreatment: existing.shippingTaxTreatment,
+      strictHsnEnforcement: existing.strictHsnEnforcement
+    },
+    afterJson: {
+      registrationType: saved.registrationType,
+      gstin: saved.gstin,
+      shippingTaxTreatment: saved.shippingTaxTreatment,
+      strictHsnEnforcement: saved.strictHsnEnforcement
+    }
+  });
+  return saved;
+}
+async function allocateNextDocumentNumber(docType, prefix, startSequence = 1, issueDate = /* @__PURE__ */ new Date()) {
+  const defaultFallback = docType === "CREDIT_NOTE" ? "CN" : docType === "BILL_OF_SUPPLY" ? "BS" : docType === "COMMERCIAL_INVOICE" ? "CM" : "N3D";
+  const cleanPrefix = sanitizeDocumentPrefix(prefix, defaultFallback, 6);
+  const { financialYear } = formatCompliantDocumentNumber(cleanPrefix, issueDate, 1, defaultFallback);
+  const minStart = Math.max(1, Math.floor(Number(startSequence) || 1));
+  let seq = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      seq = await prisma.invoiceSequence.update({
+        where: {
+          docType_financialYear: { docType, financialYear }
+        },
+        data: {
+          prefix: cleanPrefix,
+          lastNumber: { increment: 1 }
+        }
+      });
+      break;
+    } catch (updateErr) {
+      const isMissing = updateErr?.code === "P2025" || /not found/i.test(String(updateErr?.message || ""));
+      if (!isMissing && attempt === 0) {
+        const existing = await prisma.invoiceSequence.findUnique({ where: { docType_financialYear: { docType, financialYear } } }).catch(() => null);
+        if (existing) throw updateErr;
+      }
+      try {
+        seq = await prisma.invoiceSequence.create({
+          data: {
+            docType,
+            financialYear,
+            prefix: cleanPrefix,
+            lastNumber: minStart
+          }
+        });
+        break;
+      } catch (createErr) {
+        if (createErr?.code === "P2002") {
+          continue;
+        }
+        throw createErr;
+      }
+    }
+  }
+  if (!seq) {
+    throw new Error(`Unable to allocate sequential number for ${docType} (${financialYear}).`);
+  }
+  const sequenceNumber = Number(seq?.lastNumber || minStart);
+  const formatted = formatCompliantDocumentNumber(cleanPrefix, issueDate, sequenceNumber, defaultFallback);
+  const check = validateInvoiceNumberFormat(formatted.documentNumber);
+  if (!check.valid) {
+    throw new Error(check.error || "Generated document number violates CGST Rule 46(b).");
+  }
+  return { documentNumber: formatted.documentNumber, sequenceNumber, financialYear: formatted.financialYear };
+}
+function buildHsnSummary(items, isIntraState) {
+  const map = /* @__PURE__ */ new Map();
+  for (const item of items) {
+    const code = String(item.hsnSacCode || "UNASSIGNED").trim() || "UNASSIGNED";
+    const rate = Number(item.gstRate || 0);
+    const key = `${code}__${rate.toFixed(2)}`;
+    const entry = map.get(key) || {
+      hsnSacCode: code,
+      gstRate: rate,
+      taxablePaise: 0,
+      cgstPaise: 0,
+      sgstPaise: 0,
+      igstPaise: 0,
+      cessPaise: 0,
+      totalTaxPaise: 0
+    };
+    entry.taxablePaise += rupeesToPaise(item.taxableAmount);
+    entry.cgstPaise += rupeesToPaise(item.cgstAmount);
+    entry.sgstPaise += rupeesToPaise(item.sgstAmount);
+    entry.igstPaise += rupeesToPaise(item.igstAmount);
+    entry.cessPaise += rupeesToPaise(item.cessAmount || 0);
+    entry.totalTaxPaise += rupeesToPaise(item.totalGstAmount);
+    map.set(key, entry);
+  }
+  return Array.from(map.values()).map((e) => ({
+    hsnSacCode: e.hsnSacCode,
+    gstRate: e.gstRate,
+    taxableAmount: paiseToRupees(e.taxablePaise),
+    cgstRate: isIntraState ? e.gstRate / 2 : 0,
+    cgstAmount: paiseToRupees(e.cgstPaise),
+    sgstRate: isIntraState ? e.gstRate / 2 : 0,
+    sgstAmount: paiseToRupees(e.sgstPaise),
+    igstRate: isIntraState ? 0 : e.gstRate,
+    igstAmount: paiseToRupees(e.igstPaise),
+    cessAmount: paiseToRupees(e.cessPaise),
+    totalTaxAmount: paiseToRupees(e.totalTaxPaise)
+  }));
+}
+function hashGuestInvoiceToken(rawToken) {
+  return crypto4.createHash("sha256").update(String(rawToken || "").trim()).digest("hex");
+}
+async function issueGuestInvoiceToken(invoiceId, options = {}) {
+  const defaultTtlDays = Math.max(1, Math.min(90, Number(process.env.INVOICE_GUEST_TOKEN_TTL_DAYS || 30) || 30));
+  const ttlDays = Math.max(1, Math.min(90, Number(options.ttlDays ?? defaultTtlDays) || defaultTtlDays));
+  const rawToken = crypto4.randomBytes(32).toString("base64url");
+  const tokenHash = hashGuestInvoiceToken(rawToken);
+  const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1e3);
+  const tokenRecord = await prisma.invoiceAccessToken.create({
+    data: {
+      invoiceId,
+      tokenHash,
+      label: options.label || "CUSTOMER_LINK",
+      expiresAt,
+      createdBy: options.createdBy || null
+    }
+  });
+  await recordInvoiceAuditLog({
+    entityType: "INVOICE",
+    entityId: invoiceId,
+    action: "GUEST_TOKEN_ISSUED",
+    actorEmail: options.createdBy || null,
+    metadata: { tokenId: tokenRecord.id, expiresAt: expiresAt.toISOString(), label: tokenRecord.label }
+  });
+  return { rawToken, expiresAt, tokenRecord };
+}
+function buildGuestInvoiceDownloadUrl(rawToken, publicOrigin) {
+  const cleanOrigin = (publicOrigin || process.env.APP_URL || process.env.FRONTEND_URL || "https://nexra3d.in").trim().replace(/\/$/, "");
+  return `${cleanOrigin}/api/guest/invoices/${encodeURIComponent(rawToken)}/pdf`;
+}
+async function verifyGuestInvoiceToken(rawToken) {
+  const clean = String(rawToken || "").trim();
+  if (!clean || clean.length < 24 || clean.length > 128) {
+    return { valid: false, reason: "Invalid invoice access link." };
+  }
+  const tokenHash = hashGuestInvoiceToken(clean);
+  const record = await prisma.invoiceAccessToken.findUnique({
+    where: { tokenHash },
+    include: {
+      invoice: {
+        include: { items: true, creditNotes: true }
+      }
+    }
+  });
+  if (!record || !record.invoice) {
+    return { valid: false, reason: "Invoice access link not found or expired." };
+  }
+  if (record.revokedAt) {
+    return { valid: false, reason: "This invoice access link has been revoked." };
+  }
+  if (new Date(record.expiresAt).getTime() <= Date.now()) {
+    return { valid: false, reason: "This invoice access link has expired." };
+  }
+  const storedBuf = Buffer.from(String(record.tokenHash), "hex");
+  const computedBuf = Buffer.from(tokenHash, "hex");
+  if (storedBuf.length !== computedBuf.length || !crypto4.timingSafeEqual(storedBuf, computedBuf)) {
+    return { valid: false, reason: "Invalid invoice access link." };
+  }
+  await prisma.invoiceAccessToken.update({
+    where: { id: record.id },
+    data: {
+      accessCount: { increment: 1 },
+      lastAccessedAt: /* @__PURE__ */ new Date()
+    }
+  }).catch(() => {
+  });
+  return { valid: true, invoice: record.invoice, tokenRecord: record };
+}
+async function revokeInvoiceGuestTokens(invoiceId, actorEmail, reason) {
+  const now = /* @__PURE__ */ new Date();
+  const res = await prisma.invoiceAccessToken.updateMany({
+    where: { invoiceId, revokedAt: null },
+    data: { revokedAt: now, revokedBy: actorEmail || "ADMIN" }
+  });
+  await recordInvoiceAuditLog({
+    entityType: "INVOICE",
+    entityId: invoiceId,
+    action: "GUEST_TOKENS_REVOKED",
+    actorEmail: actorEmail || null,
+    reason: reason || "Admin revoked guest invoice access tokens",
+    metadata: { revokedCount: res?.count ?? 0 }
+  });
+  return { revokedCount: res?.count ?? 0 };
+}
+async function getInvoicePdfBuffer(invoice) {
+  const loaded = await loadPrivateInvoicePdf(invoice);
+  if (loaded) return loaded;
+  const pdfDoc = await generateGstDocumentPdf(mapInvoiceRecordToPdfData(invoice));
+  const stored = await storePrivateInvoicePdf({
+    subdir: "invoices",
+    documentNumber: invoice.invoiceNumber,
+    buffer: pdfDoc.buffer,
+    sha256: pdfDoc.sha256
+  });
+  await prisma.invoice.update({
+    where: { id: invoice.id },
+    data: {
+      pdfStorageProvider: stored.provider,
+      pdfStorageBucket: stored.bucket,
+      pdfStoragePath: stored.storagePath,
+      pdfBase64: stored.storeDbBase64 ? pdfDoc.buffer.toString("base64") : null,
+      pdfSha256: pdfDoc.sha256,
+      pdfSizeBytes: pdfDoc.sizeBytes
+    }
+  }).catch(() => {
+  });
+  return pdfDoc.buffer;
+}
+async function getCreditNotePdfBuffer(creditNote, invoice) {
+  const loaded = await loadPrivateInvoicePdf(creditNote);
+  if (loaded) return loaded;
+  const parentInvoice = invoice || await prisma.invoice.findUnique({ where: { id: creditNote.invoiceId } });
+  const pdfDoc = await generateGstDocumentPdf(mapCreditNoteRecordToPdfData(creditNote, parentInvoice));
+  const stored = await storePrivateInvoicePdf({
+    subdir: "credit-notes",
+    documentNumber: creditNote.creditNoteNumber,
+    buffer: pdfDoc.buffer,
+    sha256: pdfDoc.sha256
+  });
+  await prisma.creditNote.update({
+    where: { id: creditNote.id },
+    data: {
+      pdfStorageProvider: stored.provider,
+      pdfStorageBucket: stored.bucket,
+      pdfStoragePath: stored.storagePath,
+      pdfBase64: stored.storeDbBase64 ? pdfDoc.buffer.toString("base64") : null,
+      pdfSha256: pdfDoc.sha256,
+      pdfSizeBytes: pdfDoc.sizeBytes
+    }
+  }).catch(() => {
+  });
+  return pdfDoc.buffer;
+}
+function buildSupplierSnapshot(settings) {
+  return {
+    legalName: settings.legalName || "NEXRA 3D",
+    tradeName: settings.tradeName || settings.legalName || "NEXRA 3D",
+    registrationType: resolveSupplierRegistrationType(settings),
+    gstin: settings.gstin || null,
+    pan: settings.pan || null,
+    state: settings.state || "Telangana",
+    stateCode: settings.stateCode || getGstStateCode(settings.state) || "36",
+    addressLine1: settings.addressLine1 || DEFAULT_COMPANY_SETTINGS.addressLine1,
+    addressLine2: settings.addressLine2 || null,
+    city: settings.city || "Hyderabad",
+    pincode: settings.pincode || "500090",
+    country: settings.country || "India",
+    phone: settings.phone || null,
+    email: settings.email || null,
+    website: settings.website || "https://nexra3d.in",
+    bankName: settings.bankName || null,
+    bankAccountNumber: settings.bankAccountNumber || null,
+    bankIfsc: settings.bankIfsc || null,
+    bankBranch: settings.bankBranch || null,
+    upiId: settings.upiId || null,
+    termsAndConditions: settings.termsAndConditions || null,
+    declarationText: settings.declarationText || null,
+    authorizedSignatoryName: settings.authorizedSignatoryName || null,
+    signatoryDesignation: settings.signatoryDesignation || null
+  };
+}
+function mapInvoiceRecordToPdfData(invoice) {
+  const items = (Array.isArray(invoice.items) ? invoice.items : []).map((it) => ({
+    name: String(it.name || "Item"),
+    description: it.description || null,
+    hsnSacCode: it.hsnSacCode || null,
+    quantity: Number(it.quantity || 1),
+    unit: it.unit || "NOS",
+    unitPrice: Number(it.unitPrice || 0),
+    grossAmount: Number(it.grossAmount || 0),
+    discountAmount: Number(it.discountAmount || 0),
+    taxableAmount: Number(it.taxableAmount || 0),
+    gstRate: Number(it.gstRate || 0),
+    cgstRate: Number(it.cgstRate || 0),
+    cgstAmount: Number(it.cgstAmount || 0),
+    sgstRate: Number(it.sgstRate || 0),
+    sgstAmount: Number(it.sgstAmount || 0),
+    igstRate: Number(it.igstRate || 0),
+    igstAmount: Number(it.igstAmount || 0),
+    cessRate: Number(it.cessRate || 0),
+    cessAmount: Number(it.cessAmount || 0),
+    totalGstAmount: Number(it.totalGstAmount || 0),
+    lineTotal: Number(it.lineTotal || 0),
+    isShipping: Boolean(it.isShipping)
+  }));
+  const validKinds = [
+    "TAX_INVOICE",
+    "BILL_OF_SUPPLY",
+    "COMMERCIAL_INVOICE",
+    "INVOICE_CUM_BILL_OF_SUPPLY"
+  ];
+  const documentKind = validKinds.includes(invoice.invoiceType) ? invoice.invoiceType : "TAX_INVOICE";
+  return {
+    documentKind,
+    documentNumber: invoice.invoiceNumber,
+    financialYear: invoice.financialYear,
+    issueDate: invoice.issueDate,
+    referenceOrderNumber: invoice.orderId || invoice.customOrderId || null,
+    paymentReference: invoice.paymentReference || null,
+    paymentMethod: invoice.paymentMethod || "CASHFREE",
+    paymentVerificationSource: invoice.paymentVerificationSource || "CASHFREE_VERIFIED",
+    paymentDate: invoice.paymentDate || null,
+    supplyType: invoice.supplyType === "B2B" ? "B2B" : "B2C",
+    reverseCharge: Boolean(invoice.reverseCharge),
+    placeOfSupplyState: invoice.placeOfSupplyState || "Telangana",
+    placeOfSupplyCode: invoice.placeOfSupplyCode || getGstStateCode(invoice.placeOfSupplyState),
+    placeOfSupplyRule: invoice.placeOfSupplyRule || null,
+    shippingTaxTreatment: invoice.shippingTaxTreatment || null,
+    eInvoiceStatus: invoice.eInvoiceStatus || "NOT_APPLICABLE",
+    isIntraState: Boolean(invoice.isIntraState),
+    gstMode: invoice.gstMode || "EXCLUSIVE",
+    supplier: invoice.supplierSnapshot || buildSupplierSnapshot(DEFAULT_COMPANY_SETTINGS),
+    customer: invoice.customerSnapshot || { name: "Customer", billingType: "B2C" },
+    items,
+    hsnSummary: Array.isArray(invoice.hsnSummary) ? invoice.hsnSummary : [],
+    subtotalAmount: Number(invoice.subtotalAmount || 0),
+    discountAmount: Number(invoice.discountAmount || 0),
+    deliveryCharges: Number(invoice.deliveryCharges || 0),
+    deliverySacCode: invoice.deliverySacCode || null,
+    deliveryGstRate: Number(invoice.deliveryGstRate || 0),
+    deliveryGstAmount: Number(invoice.deliveryGstAmount || 0),
+    taxableAmount: Number(invoice.taxableAmount || 0),
+    cgstAmount: Number(invoice.cgstAmount || 0),
+    sgstAmount: Number(invoice.sgstAmount || 0),
+    igstAmount: Number(invoice.igstAmount || 0),
+    cessAmount: Number(invoice.cessAmount || 0),
+    totalGstAmount: Number(invoice.totalGstAmount || 0),
+    roundOffAmount: Number(invoice.roundOffAmount || 0),
+    totalAmount: Number(invoice.totalAmount || 0),
+    amountInWords: invoice.amountInWords || numberToIndianCurrencyWords(Number(invoice.totalAmount || 0)),
+    notes: invoice.notes || null
+  };
+}
+function mapCreditNoteRecordToPdfData(creditNote, invoice) {
+  const items = Array.isArray(creditNote.itemsJson) ? creditNote.itemsJson : [];
+  const isCommercial = creditNote.creditNoteType === "COMMERCIAL_CREDIT_NOTE" || creditNote.reversesGst === false;
+  return {
+    documentKind: isCommercial ? "COMMERCIAL_CREDIT_NOTE" : "CREDIT_NOTE",
+    documentNumber: creditNote.creditNoteNumber,
+    financialYear: creditNote.financialYear,
+    issueDate: creditNote.issueDate,
+    originalInvoiceNumber: invoice?.invoiceNumber || null,
+    originalInvoiceDate: invoice?.issueDate || null,
+    creditNoteReason: creditNote.reason,
+    creditNoteReasonDetails: creditNote.reasonDetails || null,
+    refundReference: creditNote.refundReference || null,
+    referenceOrderNumber: creditNote.orderId || creditNote.customOrderId || null,
+    paymentReference: creditNote.refundReference || invoice?.paymentReference || null,
+    paymentMethod: invoice?.paymentMethod || "CASHFREE",
+    paymentVerificationSource: invoice?.paymentVerificationSource || null,
+    supplyType: invoice?.supplyType === "B2B" ? "B2B" : "B2C",
+    reverseCharge: false,
+    placeOfSupplyState: creditNote.placeOfSupplyState || invoice?.placeOfSupplyState || "Telangana",
+    placeOfSupplyCode: invoice?.placeOfSupplyCode || getGstStateCode(creditNote.placeOfSupplyState),
+    isIntraState: Boolean(creditNote.isIntraState),
+    gstMode: invoice?.gstMode || "EXCLUSIVE",
+    supplier: creditNote.supplierSnapshot || invoice?.supplierSnapshot || buildSupplierSnapshot(DEFAULT_COMPANY_SETTINGS),
+    customer: creditNote.customerSnapshot || invoice?.customerSnapshot || { name: "Customer", billingType: "B2C" },
+    items,
+    hsnSummary: Array.isArray(creditNote.hsnSummary) ? creditNote.hsnSummary : [],
+    subtotalAmount: Number(creditNote.taxableAmount || 0),
+    discountAmount: 0,
+    deliveryCharges: 0,
+    taxableAmount: Number(creditNote.taxableAmount || 0),
+    cgstAmount: Number(creditNote.cgstAmount || 0),
+    sgstAmount: Number(creditNote.sgstAmount || 0),
+    igstAmount: Number(creditNote.igstAmount || 0),
+    cessAmount: Number(creditNote.cessAmount || 0),
+    totalGstAmount: Number(creditNote.totalGstAmount || 0),
+    roundOffAmount: 0,
+    totalAmount: Number(creditNote.totalAmount || 0),
+    amountInWords: creditNote.amountInWords || numberToIndianCurrencyWords(Number(creditNote.totalAmount || 0))
+  };
+}
+function sanitizeInvoiceForClient(invoice) {
+  if (!invoice) return null;
+  const { pdfBase64, pdfStoragePath, pdfStorageBucket, ...rest } = invoice;
+  return {
+    ...rest,
+    hasPdf: Boolean(pdfBase64 || pdfStoragePath),
+    subtotalAmount: Number(invoice.subtotalAmount || 0),
+    discountAmount: Number(invoice.discountAmount || 0),
+    deliveryCharges: Number(invoice.deliveryCharges || 0),
+    deliveryGstRate: Number(invoice.deliveryGstRate || 0),
+    deliveryGstAmount: Number(invoice.deliveryGstAmount || 0),
+    taxableAmount: Number(invoice.taxableAmount || 0),
+    cgstAmount: Number(invoice.cgstAmount || 0),
+    sgstAmount: Number(invoice.sgstAmount || 0),
+    igstAmount: Number(invoice.igstAmount || 0),
+    cessAmount: Number(invoice.cessAmount || 0),
+    totalGstAmount: Number(invoice.totalGstAmount || 0),
+    roundOffAmount: Number(invoice.roundOffAmount || 0),
+    totalAmount: Number(invoice.totalAmount || 0),
+    items: Array.isArray(invoice.items) ? invoice.items.map((it) => ({
+      ...it,
+      unitPrice: Number(it.unitPrice || 0),
+      grossAmount: Number(it.grossAmount || 0),
+      discountAmount: Number(it.discountAmount || 0),
+      taxableAmount: Number(it.taxableAmount || 0),
+      gstRate: Number(it.gstRate || 0),
+      cgstRate: Number(it.cgstRate || 0),
+      cgstAmount: Number(it.cgstAmount || 0),
+      sgstRate: Number(it.sgstRate || 0),
+      sgstAmount: Number(it.sgstAmount || 0),
+      igstRate: Number(it.igstRate || 0),
+      igstAmount: Number(it.igstAmount || 0),
+      totalGstAmount: Number(it.totalGstAmount || 0),
+      lineTotal: Number(it.lineTotal || 0),
+      creditedQuantity: Number(it.creditedQuantity || 0),
+      creditedAmount: Number(it.creditedAmount || 0),
+      isShipping: Boolean(it.isShipping)
+    })) : void 0,
+    creditNotes: Array.isArray(invoice.creditNotes) ? invoice.creditNotes.map(sanitizeCreditNoteForClient) : void 0
+  };
+}
+function sanitizeCreditNoteForClient(cn) {
+  if (!cn) return null;
+  const { pdfBase64, pdfStoragePath, pdfStorageBucket, ...rest } = cn;
+  return {
+    ...rest,
+    hasPdf: Boolean(pdfBase64 || pdfStoragePath),
+    reversesGst: cn.reversesGst !== false,
+    creditNoteType: cn.creditNoteType || (cn.reversesGst === false ? "COMMERCIAL_CREDIT_NOTE" : "GST_CREDIT_NOTE"),
+    taxableAmount: Number(cn.taxableAmount || 0),
+    cgstAmount: Number(cn.cgstAmount || 0),
+    sgstAmount: Number(cn.sgstAmount || 0),
+    igstAmount: Number(cn.igstAmount || 0),
+    cessAmount: Number(cn.cessAmount || 0),
+    totalGstAmount: Number(cn.totalGstAmount || 0),
+    totalAmount: Number(cn.totalAmount || 0)
+  };
+}
+function formatAddressString(addr) {
+  if (!addr || typeof addr !== "object") return "";
+  return [
+    addr.addressLine1 || addr.streetAddress,
+    addr.addressLine2 || addr.apartment,
+    addr.landmark ? `Landmark: ${addr.landmark}` : null,
+    [addr.city, addr.state, addr.postalCode || addr.pincode].filter(Boolean).join(", ")
+  ].filter(Boolean).join(", ");
+}
+function enforceStrictHsnIfConfigured(settings, documentType, items) {
+  if (!settings.strictHsnEnforcement) return;
+  if (documentType !== "TAX_INVOICE" && documentType !== "INVOICE_CUM_BILL_OF_SUPPLY") return;
+  const missing = items.filter((it) => !it.isShipping && !String(it.hsnSacCode || "").trim());
+  if (missing.length > 0) {
+    throw new Error(
+      `Strict HSN enforcement is enabled: missing HSN/SAC code on ${missing.map((m) => m.name).slice(0, 3).join(", ")}. Assign HSN/SAC codes before issuing a GST Tax Invoice.`
+    );
+  }
+}
+async function generateInvoiceForOrder(orderId, options = {}) {
+  const existing = await prisma.invoice.findUnique({
+    where: { orderId },
+    include: { items: true, creditNotes: true }
+  }).catch(() => null);
+  if (existing) {
+    if (options.resumeNotifications && options.sendNotifications !== false) {
+      const pdfBuf = await getInvoicePdfBuffer(existing);
+      const updated = await dispatchInvoiceNotifications(existing, pdfBuf, options.publicOrigin);
+      return { invoice: updated, created: false };
+    }
+    return { invoice: existing, created: false };
+  }
+  const settings = await getCompanyGstSettings();
+  const timing = settings.invoiceIssuanceTiming || "ON_PAYMENT";
+  if (!options.forceBypassTiming) {
+    if (options.trigger === "PAYMENT_VERIFIED" && timing !== "ON_PAYMENT") {
+      return { invoice: null, created: false, skippedReason: `Invoice issuance timing is configured as ${timing}.` };
+    }
+    if (options.trigger === "ORDER_DISPATCHED" && timing !== "ON_DISPATCH") {
+      return { invoice: null, created: false, skippedReason: `Invoice issuance timing is configured as ${timing}.` };
+    }
+  }
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: { items: { include: { product: true } }, user: true }
+  });
+  if (!order) {
+    throw new Error(`Order '${orderId}' not found.`);
+  }
+  if (order.paymentStatus !== "PAID" && options.trigger !== "ADMIN_MANUAL" && options.trigger !== "ORDER_DISPATCHED") {
+    return { invoice: null, created: false, skippedReason: "Invoice requires verified payment before issuance." };
+  }
+  const regType = resolveSupplierRegistrationType(settings);
+  const canCollectGst = regType === "REGULAR" || regType === "SEZ";
+  const shipAddr = order.shippingAddress || {};
+  const billAddr = order.billingAddress || shipAddr;
+  const rawGstin = String(order.customerGstin || billAddr?.gstin || order.user?.gst || "").trim();
+  const gstinCheck = validateGstin(rawGstin, { allowEmpty: true });
+  const isB2B = String(order.customerBillingType || "").toUpperCase() === "B2B" || Boolean(rawGstin && gstinCheck.valid);
+  const deliveryMethod = order.deliveryMethod === "STORE_PICKUP" ? "STORE_PICKUP" : "HOME_DELIVERY";
+  const supplierState = formatIndianStateDisplay(settings.state || order.supplierState || "Telangana");
+  const posResolved = resolvePlaceOfSupplyRule({
+    deliveryMethod,
+    supplierState,
+    shippingState: shipAddr?.state || null,
+    billingState: order.billingState || billAddr?.state || null,
+    isB2B
+  });
+  const placeOfSupplyState = formatIndianStateDisplay(order.placeOfSupplyState || posResolved.state, supplierState);
+  const placeOfSupplyRule = order.placeOfSupplyRule || posResolved.rule;
+  const shippingTaxTreatment = normalizeShippingTaxTreatment(
+    order.shippingTaxTreatment || settings.shippingTaxTreatment
+  );
+  const gstMode = String(order.gstMode || settings.defaultGstMode || "EXCLUSIVE").toUpperCase() === "INCLUSIVE" ? "INCLUSIVE" : "EXCLUSIVE";
+  const orderItems = Array.isArray(order.items) ? order.items : [];
+  const gstCalc = calculateGstBreakdown({
+    items: orderItems.map((it) => ({
+      id: it.id,
+      name: it.productTitle || it.product?.name || "Item",
+      quantity: Number(it.quantity || 1),
+      unitPrice: Number(it.price || 0),
+      gstRate: Number(it.gstRate ?? it.product?.taxPercentage ?? 0),
+      pricingMode: it.product?.gstMode === "INCLUSIVE" || it.product?.gstMode === "EXCLUSIVE" ? it.product.gstMode : gstMode
+    })),
+    discountAmount: Number(order.discountAmount || 0),
+    deliveryMethod,
+    deliveryCharges: Number(order.shippingFee || 0),
+    deliveryChargesPricingMode: settings.defaultDeliveryPricingMode || "EXCLUSIVE",
+    deliveryGstRate: shippingTaxTreatment === "INDEPENDENT_SAC" ? Number(settings.defaultDeliveryGstRate ?? 18) : void 0,
+    shippingTaxTreatment,
+    supplierState,
+    destinationState: placeOfSupplyState,
+    defaultPricingMode: gstMode,
+    supplierRegistered: canCollectGst
+  });
+  const pdfItems = orderItems.map((it, idx) => {
+    const calc = gstCalc.items[idx];
+    const hsnCode = String(it.hsnSacCode || it.product?.hsnSacCode || "").trim() || null;
+    const isIntra = gstCalc.isIntraState;
+    const rate = calc?.gstRate ?? 0;
+    return {
+      name: String(it.productTitle || it.product?.name || "Item"),
+      description: [it.selectedColour, it.selectedWattage].filter(Boolean).join(" \u2022 ") || null,
+      hsnSacCode: hsnCode,
+      quantity: calc?.quantity ?? Number(it.quantity || 1),
+      unit: "NOS",
+      unitPrice: calc?.unitPrice ?? Number(it.price || 0),
+      grossAmount: calc?.lineGrossAmount ?? 0,
+      discountAmount: calc?.discountAllocated ?? 0,
+      taxableAmount: calc?.taxableAmount ?? 0,
+      gstRate: rate,
+      cgstRate: isIntra ? rate / 2 : 0,
+      cgstAmount: calc?.cgstAmount ?? 0,
+      sgstRate: isIntra ? rate / 2 : 0,
+      sgstAmount: calc?.sgstAmount ?? 0,
+      igstRate: isIntra ? 0 : rate,
+      igstAmount: calc?.igstAmount ?? 0,
+      cessRate: 0,
+      cessAmount: 0,
+      totalGstAmount: calc?.gstAmount ?? 0,
+      lineTotal: calc?.lineTotal ?? 0,
+      isShipping: false
+    };
+  });
+  if (gstCalc.deliveryCharges > 0) {
+    const isIntra = gstCalc.isIntraState;
+    const delGstPaise = gstCalc.paise.deliveryGst;
+    const delCgst = isIntra ? paiseToRupees(Math.floor(delGstPaise / 2)) : 0;
+    const delSgst = isIntra ? paiseToRupees(delGstPaise - Math.floor(delGstPaise / 2)) : 0;
+    const delIgst = !isIntra ? paiseToRupees(delGstPaise) : 0;
+    pdfItems.push({
+      name: "Delivery / Shipping Charges",
+      description: deliveryMethod === "HOME_DELIVERY" ? "Courier delivery charges" : "Handling charges",
+      hsnSacCode: settings.defaultDeliverySacCode || null,
+      quantity: 1,
+      unit: "SER",
+      unitPrice: gstCalc.deliveryTaxableAmount,
+      grossAmount: gstCalc.deliveryTaxableAmount,
+      discountAmount: 0,
+      taxableAmount: gstCalc.deliveryTaxableAmount,
+      gstRate: gstCalc.deliveryGstRate,
+      cgstRate: isIntra ? gstCalc.deliveryGstRate / 2 : 0,
+      cgstAmount: delCgst,
+      sgstRate: isIntra ? gstCalc.deliveryGstRate / 2 : 0,
+      sgstAmount: delSgst,
+      igstRate: isIntra ? 0 : gstCalc.deliveryGstRate,
+      igstAmount: delIgst,
+      cessRate: 0,
+      cessAmount: 0,
+      totalGstAmount: gstCalc.deliveryGstAmount,
+      lineTotal: gstCalc.deliveryTotalWithGst,
+      isShipping: true
+    });
+  }
+  const classification = classifyInvoiceDocument({
+    registrationType: regType,
+    hasGstin: Boolean(settings.gstin),
+    items: pdfItems.map((it) => ({
+      gstRate: it.gstRate,
+      taxableAmount: it.taxableAmount,
+      isShipping: Boolean(it.isShipping)
+    })),
+    totalGstAmount: gstCalc.totalGstAmount
+  });
+  enforceStrictHsnIfConfigured(settings, classification.documentType, pdfItems);
+  const hsnSummary = buildHsnSummary(pdfItems, gstCalc.isIntraState);
+  const issueDate = /* @__PURE__ */ new Date();
+  const seriesPrefix = classification.sequenceSeries === "BILL_OF_SUPPLY" ? `${settings.invoicePrefix || "N3D"}B` : classification.sequenceSeries === "COMMERCIAL_INVOICE" ? `${settings.invoicePrefix || "N3D"}C` : settings.invoicePrefix || "N3D";
+  const { documentNumber, sequenceNumber, financialYear } = await allocateNextDocumentNumber(
+    classification.sequenceSeries,
+    seriesPrefix,
+    settings.invoiceStartSequence || 1,
+    issueDate
+  );
+  const exactOrderTotal = Number(order.totalAmount || gstCalc.finalPayableAmount);
+  const roundOffPaise = rupeesToPaise(exactOrderTotal) - gstCalc.paise.finalPayable;
+  const roundOffAmount = Math.abs(roundOffPaise) <= 100 ? paiseToRupees(roundOffPaise) : 0;
+  const finalTotal = roundOffAmount !== 0 ? exactOrderTotal : gstCalc.finalPayableAmount;
+  const amountInWords = numberToIndianCurrencyWords(finalTotal);
+  const eInvEval = evaluateEInvoiceApplicability(settings, {
+    supplyType: isB2B ? "B2B" : "B2C",
+    totalAmount: finalTotal,
+    invoiceType: classification.documentType
+  });
+  const supplierSnapshot = buildSupplierSnapshot(settings);
+  const customerSnapshot = {
+    name: String(shipAddr?.fullName || shipAddr?.name || order.user?.name || "Customer"),
+    legalName: order.customerLegalName || billAddr?.company || (isB2B ? order.user?.company : null) || null,
+    billingType: isB2B ? "B2B" : "B2C",
+    gstin: gstinCheck.valid && gstinCheck.normalized ? gstinCheck.normalized : null,
+    email: String(shipAddr?.email || billAddr?.email || order.user?.email || "").trim() || null,
+    phone: String(shipAddr?.phone || billAddr?.phone || order.user?.phone || "").trim() || null,
+    billingAddress: formatAddressString(billAddr),
+    shippingAddress: deliveryMethod === "STORE_PICKUP" ? `Store Pickup \u2014 ${supplierSnapshot.addressLine1}, ${supplierSnapshot.city} - ${supplierSnapshot.pincode}` : formatAddressString(shipAddr),
+    billingState: order.billingState || billAddr?.state || placeOfSupplyState,
+    shippingState: deliveryMethod === "STORE_PICKUP" ? supplierState : shipAddr?.state || placeOfSupplyState
+  };
+  const pdfData = {
+    documentKind: classification.documentType,
+    documentNumber,
+    financialYear,
+    issueDate,
+    referenceOrderNumber: order.orderNumber || order.id,
+    paymentReference: options.paymentReference || order.razorpayPaymentId || order.razorpayOrderId || null,
+    paymentMethod: order.paymentMethod || "CASHFREE",
+    paymentVerificationSource: "CASHFREE_VERIFIED",
+    paymentDate: order.paymentStatus === "PAID" ? /* @__PURE__ */ new Date() : null,
+    supplyType: isB2B ? "B2B" : "B2C",
+    reverseCharge: false,
+    placeOfSupplyState,
+    placeOfSupplyCode: getGstStateCode(placeOfSupplyState),
+    placeOfSupplyRule,
+    shippingTaxTreatment,
+    eInvoiceStatus: eInvEval.status,
+    isIntraState: gstCalc.isIntraState,
+    gstMode,
+    supplier: supplierSnapshot,
+    customer: customerSnapshot,
+    items: pdfItems,
+    hsnSummary,
+    subtotalAmount: gstCalc.productSubtotal,
+    discountAmount: gstCalc.discountAmount,
+    deliveryCharges: gstCalc.deliveryTaxableAmount,
+    deliverySacCode: settings.defaultDeliverySacCode || null,
+    deliveryGstRate: gstCalc.deliveryGstRate,
+    deliveryGstAmount: gstCalc.deliveryGstAmount,
+    taxableAmount: gstCalc.taxableAmount,
+    cgstAmount: gstCalc.cgstAmount,
+    sgstAmount: gstCalc.sgstAmount,
+    igstAmount: gstCalc.igstAmount,
+    cessAmount: 0,
+    totalGstAmount: gstCalc.totalGstAmount,
+    roundOffAmount,
+    totalAmount: finalTotal,
+    amountInWords
+  };
+  const pdfResult = await generateGstDocumentPdf(pdfData);
+  const stored = await storePrivateInvoicePdf({
+    subdir: "invoices",
+    documentNumber,
+    buffer: pdfResult.buffer,
+    sha256: pdfResult.sha256
+  });
+  let createdInvoice;
+  try {
+    createdInvoice = await prisma.invoice.create({
+      data: {
+        invoiceNumber: documentNumber,
+        sequenceNumber,
+        financialYear,
+        sourceType: "ORDER",
+        orderId: order.id,
+        userId: order.userId,
+        status: "ISSUED",
+        invoiceType: classification.documentType,
+        supplyType: isB2B ? "B2B" : "B2C",
+        reverseCharge: false,
+        issueDate,
+        paymentDate: order.paymentStatus === "PAID" ? /* @__PURE__ */ new Date() : null,
+        paymentReference: pdfData.paymentReference,
+        paymentMethod: order.paymentMethod || "CASHFREE",
+        paymentVerificationSource: "CASHFREE_VERIFIED",
+        supplierSnapshot,
+        customerSnapshot,
+        placeOfSupplyState,
+        placeOfSupplyCode: pdfData.placeOfSupplyCode,
+        placeOfSupplyRule,
+        shippingTaxTreatment,
+        eInvoiceStatus: eInvEval.status,
+        isIntraState: gstCalc.isIntraState,
+        gstMode,
+        subtotalAmount: gstCalc.productSubtotal,
+        discountAmount: gstCalc.discountAmount,
+        deliveryCharges: gstCalc.deliveryTaxableAmount,
+        deliverySacCode: settings.defaultDeliverySacCode || null,
+        deliveryGstRate: gstCalc.deliveryGstRate,
+        deliveryGstAmount: gstCalc.deliveryGstAmount,
+        taxableAmount: gstCalc.taxableAmount,
+        cgstAmount: gstCalc.cgstAmount,
+        sgstAmount: gstCalc.sgstAmount,
+        igstAmount: gstCalc.igstAmount,
+        cessAmount: 0,
+        totalGstAmount: gstCalc.totalGstAmount,
+        roundOffAmount,
+        totalAmount: finalTotal,
+        amountInWords,
+        hsnSummary,
+        pdfStorageProvider: stored.provider,
+        pdfStorageBucket: stored.bucket,
+        pdfStoragePath: stored.storagePath,
+        pdfBase64: stored.storeDbBase64 ? pdfResult.buffer.toString("base64") : null,
+        pdfSha256: pdfResult.sha256,
+        pdfSizeBytes: pdfResult.sizeBytes,
+        emailNotificationStatus: "PENDING",
+        whatsappNotificationStatus: "PENDING",
+        emailIdempotencyKey: `inv-email-${documentNumber}`,
+        whatsappIdempotencyKey: `inv-wa-${documentNumber}`,
+        items: {
+          create: pdfItems.map((it, idx) => ({
+            productId: orderItems[idx]?.productId || null,
+            name: it.name,
+            description: it.description || null,
+            hsnSacCode: it.hsnSacCode || null,
+            quantity: it.quantity,
+            unit: it.unit || "NOS",
+            unitPrice: it.unitPrice,
+            grossAmount: it.grossAmount,
+            discountAmount: it.discountAmount,
+            taxableAmount: it.taxableAmount,
+            gstRate: it.gstRate,
+            cgstRate: it.cgstRate,
+            cgstAmount: it.cgstAmount,
+            sgstRate: it.sgstRate,
+            sgstAmount: it.sgstAmount,
+            igstRate: it.igstRate,
+            igstAmount: it.igstAmount,
+            cessRate: 0,
+            cessAmount: 0,
+            totalGstAmount: it.totalGstAmount,
+            lineTotal: it.lineTotal,
+            isShipping: Boolean(it.isShipping),
+            sortOrder: idx
+          }))
+        }
+      },
+      include: { items: true, creditNotes: true }
+    });
+  } catch (err) {
+    if (err?.code === "P2002") {
+      const raceWinner = await prisma.invoice.findUnique({
+        where: { orderId },
+        include: { items: true, creditNotes: true }
+      });
+      if (raceWinner) return { invoice: raceWinner, created: false };
+    }
+    throw err;
+  }
+  await recordInvoiceAuditLog({
+    entityType: "INVOICE",
+    entityId: createdInvoice.id,
+    action: "ISSUED",
+    metadata: {
+      invoiceNumber: documentNumber,
+      invoiceType: classification.documentType,
+      statutoryBasis: classification.statutoryBasis,
+      sourceType: "ORDER",
+      orderId
+    }
+  });
+  if (options.sendNotifications !== false) {
+    createdInvoice = await dispatchInvoiceNotifications(createdInvoice, pdfResult.buffer, options.publicOrigin);
+  }
+  return { invoice: createdInvoice, created: true };
+}
+async function generateInvoiceForCustomOrder(customOrderId, options = {}) {
+  const existing = await prisma.invoice.findUnique({
+    where: { customOrderId },
+    include: { items: true, creditNotes: true }
+  }).catch(() => null);
+  if (existing) {
+    if (options.resumeNotifications && options.sendNotifications !== false) {
+      const pdfBuf = await getInvoicePdfBuffer(existing);
+      const updated = await dispatchInvoiceNotifications(existing, pdfBuf, options.publicOrigin);
+      return { invoice: updated, created: false };
+    }
+    return { invoice: existing, created: false };
+  }
+  const settings = await getCompanyGstSettings();
+  const timing = settings.invoiceIssuanceTiming || "ON_PAYMENT";
+  if (!options.forceBypassTiming && options.trigger === "PAYMENT_VERIFIED" && timing !== "ON_PAYMENT") {
+    return { invoice: null, created: false, skippedReason: `Invoice issuance timing is configured as ${timing}.` };
+  }
+  const co = await prisma.customOrder.findUnique({ where: { id: customOrderId } });
+  if (!co) {
+    throw new Error(`Custom order '${customOrderId}' not found.`);
+  }
+  if (co.paymentStatus !== "PAID" && options.trigger !== "ADMIN_MANUAL") {
+    return { invoice: null, created: false, skippedReason: "Invoice requires verified payment before issuance." };
+  }
+  const regType = resolveSupplierRegistrationType(settings);
+  const canCollectGst = regType === "REGULAR" || regType === "SEZ";
+  const isHomeDelivery = co.deliveryType === "HOME_DELIVERY" || co.deliveryType === "COURIER_DELIVERY";
+  const rawGstin = String(co.customerGstin || "").trim();
+  const gstinCheck = validateGstin(rawGstin, { allowEmpty: true });
+  const isB2B = String(co.customerBillingType || "").toUpperCase() === "B2B" || Boolean(rawGstin && gstinCheck.valid);
+  const supplierState = formatIndianStateDisplay(settings.state || co.supplierState || "Telangana");
+  const posResolved = resolvePlaceOfSupplyRule({
+    deliveryMethod: isHomeDelivery ? "HOME_DELIVERY" : "STORE_PICKUP",
+    supplierState,
+    shippingState: co.deliveryState || null,
+    billingState: co.billingState || null,
+    isB2B
+  });
+  const placeOfSupplyState = formatIndianStateDisplay(co.placeOfSupplyState || posResolved.state, supplierState);
+  const placeOfSupplyRule = co.placeOfSupplyRule || posResolved.rule;
+  const shippingTaxTreatment = normalizeShippingTaxTreatment(co.shippingTaxTreatment || settings.shippingTaxTreatment);
+  const gstMode = String(co.gstMode || "EXCLUSIVE").toUpperCase() === "INCLUSIVE" ? "INCLUSIVE" : "EXCLUSIVE";
+  const customLineItemsRaw = Array.isArray(co.itemsJson) && co.itemsJson.length > 0 ? co.itemsJson : [
+    {
+      name: co.customOrderName || "Custom 3D Print Order",
+      description: co.description || null,
+      hsnSacCode: co.hsnSacCode || null,
+      quantity: Math.max(1, Number(co.quantity || 1)),
+      unitPrice: Number(
+        co.unitPrice ?? Number(co.productSubtotal ?? co.amount ?? 0) / Math.max(1, Number(co.quantity || 1))
+      ),
+      gstRate: Number(co.gstRate || 0),
+      pricingMode: gstMode
+    }
+  ];
+  const gstCalc = calculateGstBreakdown({
+    items: customLineItemsRaw.map((li) => ({
+      name: String(li.name || "Custom Item"),
+      quantity: Math.max(1, Number(li.quantity || 1)),
+      unitPrice: Number(li.unitPrice || 0),
+      gstRate: Number(li.gstRate ?? co.gstRate ?? 0),
+      pricingMode: li.pricingMode === "INCLUSIVE" || li.pricingMode === "EXCLUSIVE" ? li.pricingMode : gstMode
+    })),
+    discountAmount: Number(co.discountAmount || 0),
+    deliveryMethod: isHomeDelivery ? "HOME_DELIVERY" : "STORE_PICKUP",
+    deliveryCharges: isHomeDelivery ? Number(co.deliveryCharges || 0) : 0,
+    deliveryChargesPricingMode: settings.defaultDeliveryPricingMode || "EXCLUSIVE",
+    deliveryGstRate: isHomeDelivery && co.deliveryGstRate !== void 0 ? Number(co.deliveryGstRate) : shippingTaxTreatment === "INDEPENDENT_SAC" ? Number(settings.defaultDeliveryGstRate ?? 18) : void 0,
+    shippingTaxTreatment,
+    supplierState,
+    destinationState: placeOfSupplyState,
+    defaultPricingMode: gstMode,
+    supplierRegistered: canCollectGst
+  });
+  const pdfItems = customLineItemsRaw.map((li, idx) => {
+    const calc = gstCalc.items[idx];
+    const isIntra = gstCalc.isIntraState;
+    const rate = calc?.gstRate ?? 0;
+    return {
+      name: String(li.name || "Custom 3D Print Order"),
+      description: li.description || null,
+      hsnSacCode: String(li.hsnSacCode || co.hsnSacCode || "").trim() || null,
+      quantity: calc?.quantity ?? 1,
+      unit: li.unit || "NOS",
+      unitPrice: calc?.unitPrice ?? 0,
+      grossAmount: calc?.lineGrossAmount ?? 0,
+      discountAmount: calc?.discountAllocated ?? 0,
+      taxableAmount: calc?.taxableAmount ?? 0,
+      gstRate: rate,
+      cgstRate: isIntra ? rate / 2 : 0,
+      cgstAmount: calc?.cgstAmount ?? 0,
+      sgstRate: isIntra ? rate / 2 : 0,
+      sgstAmount: calc?.sgstAmount ?? 0,
+      igstRate: isIntra ? 0 : rate,
+      igstAmount: calc?.igstAmount ?? 0,
+      cessRate: 0,
+      cessAmount: 0,
+      totalGstAmount: calc?.gstAmount ?? 0,
+      lineTotal: calc?.lineTotal ?? 0,
+      isShipping: false
+    };
+  });
+  if (gstCalc.deliveryCharges > 0) {
+    const isIntra = gstCalc.isIntraState;
+    const delGstPaise = gstCalc.paise.deliveryGst;
+    pdfItems.push({
+      name: "Delivery / Shipping Charges",
+      description: "Delhivery courier charges",
+      hsnSacCode: settings.defaultDeliverySacCode || null,
+      quantity: 1,
+      unit: "SER",
+      unitPrice: gstCalc.deliveryTaxableAmount,
+      grossAmount: gstCalc.deliveryTaxableAmount,
+      discountAmount: 0,
+      taxableAmount: gstCalc.deliveryTaxableAmount,
+      gstRate: gstCalc.deliveryGstRate,
+      cgstRate: isIntra ? gstCalc.deliveryGstRate / 2 : 0,
+      cgstAmount: isIntra ? paiseToRupees(Math.floor(delGstPaise / 2)) : 0,
+      sgstRate: isIntra ? gstCalc.deliveryGstRate / 2 : 0,
+      sgstAmount: isIntra ? paiseToRupees(delGstPaise - Math.floor(delGstPaise / 2)) : 0,
+      igstRate: isIntra ? 0 : gstCalc.deliveryGstRate,
+      igstAmount: !isIntra ? paiseToRupees(delGstPaise) : 0,
+      cessRate: 0,
+      cessAmount: 0,
+      totalGstAmount: gstCalc.deliveryGstAmount,
+      lineTotal: gstCalc.deliveryTotalWithGst,
+      isShipping: true
+    });
+  }
+  const classification = classifyInvoiceDocument({
+    registrationType: regType,
+    hasGstin: Boolean(settings.gstin),
+    items: pdfItems.map((it) => ({
+      gstRate: it.gstRate,
+      taxableAmount: it.taxableAmount,
+      isShipping: Boolean(it.isShipping)
+    })),
+    totalGstAmount: gstCalc.totalGstAmount
+  });
+  enforceStrictHsnIfConfigured(settings, classification.documentType, pdfItems);
+  const hsnSummary = buildHsnSummary(pdfItems, gstCalc.isIntraState);
+  const issueDate = /* @__PURE__ */ new Date();
+  const seriesPrefix = classification.sequenceSeries === "BILL_OF_SUPPLY" ? `${settings.invoicePrefix || "N3D"}B` : classification.sequenceSeries === "COMMERCIAL_INVOICE" ? `${settings.invoicePrefix || "N3D"}C` : settings.invoicePrefix || "N3D";
+  const { documentNumber, sequenceNumber, financialYear } = await allocateNextDocumentNumber(
+    classification.sequenceSeries,
+    seriesPrefix,
+    settings.invoiceStartSequence || 1,
+    issueDate
+  );
+  const exactAmount = Number(co.finalPayableAmount ?? co.amount ?? gstCalc.finalPayableAmount);
+  const roundOffPaise = rupeesToPaise(exactAmount) - gstCalc.paise.finalPayable;
+  const roundOffAmount = Math.abs(roundOffPaise) <= 100 ? paiseToRupees(roundOffPaise) : 0;
+  const finalTotal = roundOffAmount !== 0 ? exactAmount : gstCalc.finalPayableAmount;
+  const amountInWords = numberToIndianCurrencyWords(finalTotal);
+  const eInvEval = evaluateEInvoiceApplicability(settings, {
+    supplyType: isB2B ? "B2B" : "B2C",
+    totalAmount: finalTotal,
+    invoiceType: classification.documentType
+  });
+  const paymentVerificationSource = co.paymentVerificationSource || (co.manualPaymentReference ? "MANUAL_OFFLINE" : "CASHFREE_VERIFIED");
+  const paymentMethod = co.manualPaymentMethod || "CASHFREE";
+  const supplierSnapshot = buildSupplierSnapshot(settings);
+  const shippingAddrStr = isHomeDelivery ? [
+    co.deliveryAddressLine1,
+    co.deliveryAddressLine2,
+    co.deliveryLandmark ? `Landmark: ${co.deliveryLandmark}` : null,
+    [co.deliveryCity, co.deliveryState, co.deliveryPincode].filter(Boolean).join(", ")
+  ].filter(Boolean).join(", ") : `Store Pickup \u2014 ${supplierSnapshot.addressLine1}, ${supplierSnapshot.city} - ${supplierSnapshot.pincode}`;
+  const billingAddrStr = [co.billingAddressLine1, co.billingAddressLine2, [co.billingCity, co.billingState, co.billingPincode].filter(Boolean).join(", ")].filter(Boolean).join(", ") || shippingAddrStr;
+  const customerSnapshot = {
+    name: String(co.customerName || "Customer"),
+    legalName: co.customerLegalName || null,
+    billingType: isB2B ? "B2B" : "B2C",
+    gstin: gstinCheck.valid && gstinCheck.normalized ? gstinCheck.normalized : null,
+    email: co.email || null,
+    phone: co.phone || null,
+    billingAddress: billingAddrStr,
+    shippingAddress: shippingAddrStr,
+    billingState: co.billingState || placeOfSupplyState,
+    shippingState: isHomeDelivery ? co.deliveryState || placeOfSupplyState : supplierState
+  };
+  const pdfData = {
+    documentKind: classification.documentType,
+    documentNumber,
+    financialYear,
+    issueDate,
+    referenceOrderNumber: co.id,
+    paymentReference: options.paymentReference || co.manualPaymentReference || co.cashfreePaymentId || co.cashfreeOrderId || co.razorpayOrderId || null,
+    paymentMethod,
+    paymentVerificationSource,
+    paymentDate: co.paidAt ? new Date(co.paidAt) : /* @__PURE__ */ new Date(),
+    supplyType: isB2B ? "B2B" : "B2C",
+    reverseCharge: false,
+    placeOfSupplyState,
+    placeOfSupplyCode: getGstStateCode(placeOfSupplyState),
+    placeOfSupplyRule,
+    shippingTaxTreatment,
+    eInvoiceStatus: eInvEval.status,
+    isIntraState: gstCalc.isIntraState,
+    gstMode,
+    supplier: supplierSnapshot,
+    customer: customerSnapshot,
+    items: pdfItems,
+    hsnSummary,
+    subtotalAmount: gstCalc.productSubtotal,
+    discountAmount: gstCalc.discountAmount,
+    deliveryCharges: gstCalc.deliveryTaxableAmount,
+    deliverySacCode: settings.defaultDeliverySacCode || null,
+    deliveryGstRate: gstCalc.deliveryGstRate,
+    deliveryGstAmount: gstCalc.deliveryGstAmount,
+    taxableAmount: gstCalc.taxableAmount,
+    cgstAmount: gstCalc.cgstAmount,
+    sgstAmount: gstCalc.sgstAmount,
+    igstAmount: gstCalc.igstAmount,
+    cessAmount: 0,
+    totalGstAmount: gstCalc.totalGstAmount,
+    roundOffAmount,
+    totalAmount: finalTotal,
+    amountInWords
+  };
+  const pdfResult = await generateGstDocumentPdf(pdfData);
+  const stored = await storePrivateInvoicePdf({
+    subdir: "invoices",
+    documentNumber,
+    buffer: pdfResult.buffer,
+    sha256: pdfResult.sha256
+  });
+  let createdInvoice;
+  try {
+    createdInvoice = await prisma.invoice.create({
+      data: {
+        invoiceNumber: documentNumber,
+        sequenceNumber,
+        financialYear,
+        sourceType: "CUSTOM_ORDER",
+        customOrderId: co.id,
+        userId: null,
+        status: "ISSUED",
+        invoiceType: classification.documentType,
+        supplyType: isB2B ? "B2B" : "B2C",
+        reverseCharge: false,
+        issueDate,
+        paymentDate: co.paidAt ? new Date(co.paidAt) : /* @__PURE__ */ new Date(),
+        paymentReference: pdfData.paymentReference,
+        paymentMethod,
+        paymentVerificationSource,
+        supplierSnapshot,
+        customerSnapshot,
+        placeOfSupplyState,
+        placeOfSupplyCode: pdfData.placeOfSupplyCode,
+        placeOfSupplyRule,
+        shippingTaxTreatment,
+        eInvoiceStatus: eInvEval.status,
+        isIntraState: gstCalc.isIntraState,
+        gstMode,
+        subtotalAmount: gstCalc.productSubtotal,
+        discountAmount: gstCalc.discountAmount,
+        deliveryCharges: gstCalc.deliveryTaxableAmount,
+        deliverySacCode: settings.defaultDeliverySacCode || null,
+        deliveryGstRate: gstCalc.deliveryGstRate,
+        deliveryGstAmount: gstCalc.deliveryGstAmount,
+        taxableAmount: gstCalc.taxableAmount,
+        cgstAmount: gstCalc.cgstAmount,
+        sgstAmount: gstCalc.sgstAmount,
+        igstAmount: gstCalc.igstAmount,
+        cessAmount: 0,
+        totalGstAmount: gstCalc.totalGstAmount,
+        roundOffAmount,
+        totalAmount: finalTotal,
+        amountInWords,
+        hsnSummary,
+        pdfStorageProvider: stored.provider,
+        pdfStorageBucket: stored.bucket,
+        pdfStoragePath: stored.storagePath,
+        pdfBase64: stored.storeDbBase64 ? pdfResult.buffer.toString("base64") : null,
+        pdfSha256: pdfResult.sha256,
+        pdfSizeBytes: pdfResult.sizeBytes,
+        emailNotificationStatus: "PENDING",
+        whatsappNotificationStatus: "PENDING",
+        emailIdempotencyKey: `inv-email-${documentNumber}`,
+        whatsappIdempotencyKey: `inv-wa-${documentNumber}`,
+        items: {
+          create: pdfItems.map((it, idx) => ({
+            productId: null,
+            name: it.name,
+            description: it.description || null,
+            hsnSacCode: it.hsnSacCode || null,
+            quantity: it.quantity,
+            unit: it.unit || "NOS",
+            unitPrice: it.unitPrice,
+            grossAmount: it.grossAmount,
+            discountAmount: it.discountAmount,
+            taxableAmount: it.taxableAmount,
+            gstRate: it.gstRate,
+            cgstRate: it.cgstRate,
+            cgstAmount: it.cgstAmount,
+            sgstRate: it.sgstRate,
+            sgstAmount: it.sgstAmount,
+            igstRate: it.igstRate,
+            igstAmount: it.igstAmount,
+            cessRate: 0,
+            cessAmount: 0,
+            totalGstAmount: it.totalGstAmount,
+            lineTotal: it.lineTotal,
+            isShipping: Boolean(it.isShipping),
+            sortOrder: idx
+          }))
+        }
+      },
+      include: { items: true, creditNotes: true }
+    });
+  } catch (err) {
+    if (err?.code === "P2002") {
+      const raceWinner = await prisma.invoice.findUnique({
+        where: { customOrderId },
+        include: { items: true, creditNotes: true }
+      });
+      if (raceWinner) return { invoice: raceWinner, created: false };
+    }
+    throw err;
+  }
+  await recordInvoiceAuditLog({
+    entityType: "INVOICE",
+    entityId: createdInvoice.id,
+    action: "ISSUED",
+    metadata: {
+      invoiceNumber: documentNumber,
+      invoiceType: classification.documentType,
+      statutoryBasis: classification.statutoryBasis,
+      paymentVerificationSource,
+      sourceType: "CUSTOM_ORDER",
+      customOrderId
+    }
+  });
+  if (options.sendNotifications !== false) {
+    createdInvoice = await dispatchInvoiceNotifications(createdInvoice, pdfResult.buffer, options.publicOrigin);
+  }
+  return { invoice: createdInvoice, created: true };
+}
+async function dispatchInvoiceNotifications(invoice, pdfBuffer, publicOrigin, options = {}) {
+  const shouldSendEmail = options.forceEmail || invoice.emailNotificationStatus !== "SENT";
+  const shouldSendWhatsapp = options.forceWhatsapp || invoice.whatsappNotificationStatus !== "SENT";
+  let guestDownloadUrl = null;
+  if (shouldSendEmail || shouldSendWhatsapp) {
+    try {
+      const minted = await issueGuestInvoiceToken(invoice.id, { label: "NOTIFICATION_LINK" });
+      guestDownloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, publicOrigin);
+    } catch {
+      guestDownloadUrl = null;
+    }
+  }
+  const emailKey = invoice.emailIdempotencyKey || `inv-email-${invoice.invoiceNumber}`;
+  const waKey = invoice.whatsappIdempotencyKey || `inv-wa-${invoice.invoiceNumber}`;
+  const [emailRes, waRes] = await Promise.all([
+    shouldSendEmail ? sendInvoiceEmail({ invoice, pdfBuffer, publicOrigin, guestDownloadUrl, idempotencyKey: emailKey }).catch(
+      (e) => ({
+        success: false,
+        status: "FAILED",
+        provider: "Resend",
+        messageId: void 0,
+        sentAt: void 0,
+        error: e?.message || "Invoice email send failed"
+      })
+    ) : Promise.resolve(null),
+    shouldSendWhatsapp ? sendInvoiceWhatsappOrSms({ invoice, publicOrigin, guestDownloadUrl, idempotencyKey: waKey }).catch(
+      (e) => ({
+        success: false,
+        status: "FAILED",
+        provider: "WhatsApp/SMS",
+        messageId: void 0,
+        sentAt: void 0,
+        error: e?.message || "Invoice WhatsApp/SMS send failed"
+      })
+    ) : Promise.resolve(null)
+  ]);
+  const updateData = {};
+  if (emailRes) {
+    updateData.emailNotificationStatus = emailRes.status;
+    updateData.emailSentAt = emailRes.sentAt ? new Date(emailRes.sentAt) : invoice.emailSentAt || null;
+    updateData.emailMessageId = emailRes.messageId || invoice.emailMessageId || null;
+    updateData.emailError = emailRes.error || null;
+    updateData.emailAttempts = Number(invoice.emailAttempts || 0) + 1;
+    updateData.emailIdempotencyKey = emailKey;
+  }
+  if (waRes) {
+    updateData.whatsappNotificationStatus = waRes.status;
+    updateData.whatsappSentAt = waRes.sentAt ? new Date(waRes.sentAt) : invoice.whatsappSentAt || null;
+    updateData.whatsappMessageId = waRes.messageId || invoice.whatsappMessageId || null;
+    updateData.whatsappProvider = waRes.provider || invoice.whatsappProvider || null;
+    updateData.whatsappError = waRes.error || null;
+    updateData.whatsappAttempts = Number(invoice.whatsappAttempts || 0) + 1;
+    updateData.whatsappIdempotencyKey = waKey;
+  }
+  if (Object.keys(updateData).length === 0) return invoice;
+  return prisma.invoice.update({
+    where: { id: invoice.id },
+    data: updateData,
+    include: { items: true, creditNotes: true }
+  }).catch(() => invoice);
+}
+async function resendInvoiceEmail(invoiceId, recipientEmail, publicOrigin) {
+  const invoice = await prisma.invoice.findUnique({
+    where: { id: invoiceId },
+    include: { items: true, creditNotes: true }
+  });
+  if (!invoice) throw new Error("Invoice not found.");
+  const pdfBuffer = await getInvoicePdfBuffer(invoice);
+  let guestDownloadUrl = null;
+  try {
+    const minted = await issueGuestInvoiceToken(invoice.id, { label: "EMAIL_RESEND" });
+    guestDownloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, publicOrigin);
+  } catch {
+    guestDownloadUrl = null;
+  }
+  const attemptNum = Number(invoice.emailAttempts || 0) + 1;
+  const res = await sendInvoiceEmail({
+    invoice,
+    pdfBuffer,
+    recipientEmail,
+    publicOrigin,
+    guestDownloadUrl,
+    idempotencyKey: `inv-email-${invoice.invoiceNumber}-r${attemptNum}`
+  });
+  const updated = await prisma.invoice.update({
+    where: { id: invoice.id },
+    data: {
+      emailNotificationStatus: res.status,
+      emailSentAt: res.sentAt ? new Date(res.sentAt) : invoice.emailSentAt,
+      emailMessageId: res.messageId || invoice.emailMessageId,
+      emailError: res.error || null,
+      emailAttempts: attemptNum
+    },
+    include: { items: true, creditNotes: true }
+  });
+  return { invoice: updated, result: res };
+}
+async function resendInvoiceWhatsapp(invoiceId, publicOrigin) {
+  const invoice = await prisma.invoice.findUnique({
+    where: { id: invoiceId },
+    include: { items: true, creditNotes: true }
+  });
+  if (!invoice) throw new Error("Invoice not found.");
+  let guestDownloadUrl = null;
+  try {
+    const minted = await issueGuestInvoiceToken(invoice.id, { label: "WHATSAPP_RESEND" });
+    guestDownloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, publicOrigin);
+  } catch {
+    guestDownloadUrl = null;
+  }
+  const attemptNum = Number(invoice.whatsappAttempts || 0) + 1;
+  const res = await sendInvoiceWhatsappOrSms({
+    invoice,
+    publicOrigin,
+    guestDownloadUrl,
+    idempotencyKey: `inv-wa-${invoice.invoiceNumber}-r${attemptNum}`
+  });
+  const updated = await prisma.invoice.update({
+    where: { id: invoice.id },
+    data: {
+      whatsappNotificationStatus: res.status,
+      whatsappSentAt: res.sentAt ? new Date(res.sentAt) : invoice.whatsappSentAt,
+      whatsappMessageId: res.messageId || invoice.whatsappMessageId,
+      whatsappProvider: res.provider || invoice.whatsappProvider,
+      whatsappError: res.error || null,
+      whatsappAttempts: attemptNum
+    },
+    include: { items: true, creditNotes: true }
+  });
+  return { invoice: updated, result: res };
+}
+async function generateCreditNoteForInvoice(invoiceId, input) {
+  const invoice = await prisma.invoice.findUnique({
+    where: { id: invoiceId },
+    include: { items: true, creditNotes: true }
+  });
+  if (!invoice) {
+    throw new Error("Invoice not found.");
+  }
+  if (invoice.status === "VOID") {
+    throw new Error("Cannot issue a credit note against a voided document.");
+  }
+  if (invoice.status === "CREDITED") {
+    throw new Error("This invoice has already been fully credited.");
+  }
+  const origTotalPaise = rupeesToPaise(invoice.totalAmount);
+  const existingCreditedPaise = (Array.isArray(invoice.creditNotes) ? invoice.creditNotes : []).reduce(
+    (sum, cn) => sum + rupeesToPaise(cn.totalAmount),
+    0
+  );
+  const remainingPaise = Math.max(0, origTotalPaise - existingCreditedPaise);
+  if (remainingPaise <= 0) {
+    throw new Error("No remaining balance left to credit on this invoice.");
+  }
+  const origItems = Array.isArray(invoice.items) ? invoice.items : [];
+  const isIntra = Boolean(invoice.isIntraState);
+  const originalCollectedGst = invoice.invoiceType !== "COMMERCIAL_INVOICE" && !(invoice.invoiceType === "BILL_OF_SUPPLY" && Number(invoice.totalGstAmount || 0) === 0);
+  const creditNoteType = input.creditNoteType === "COMMERCIAL_CREDIT_NOTE" ? "COMMERCIAL_CREDIT_NOTE" : originalCollectedGst ? "GST_CREDIT_NOTE" : "COMMERCIAL_CREDIT_NOTE";
+  const reversesGst = creditNoteType === "GST_CREDIT_NOTE" && originalCollectedGst;
+  let sumTaxablePaise = 0;
+  let sumCgstPaise = 0;
+  let sumSgstPaise = 0;
+  let sumIgstPaise = 0;
+  let requestedPaise = 0;
+  let creditItems = [];
+  const itemUpdates = [];
+  if (Array.isArray(input.items) && input.items.length > 0) {
+    for (const reqItem of input.items) {
+      const orig = origItems.find((i) => i.id === reqItem.invoiceItemId);
+      if (!orig) {
+        throw new Error(`Invoice item "${reqItem.invoiceItemId}" was not found on invoice ${invoice.invoiceNumber}.`);
+      }
+      const origQty = Math.max(1, Number(orig.quantity || 1));
+      const alreadyCredQty = Number(orig.creditedQuantity || 0);
+      const remainingQty = Math.max(0, origQty - alreadyCredQty);
+      const origLineTotalPaise = rupeesToPaise(orig.lineTotal);
+      const alreadyCredPaise = rupeesToPaise(orig.creditedAmount || 0);
+      const remainingLinePaise = Math.max(0, origLineTotalPaise - alreadyCredPaise);
+      const reqQty = reqItem.quantity !== void 0 ? Number(reqItem.quantity) : remainingQty;
+      if (reqQty < 0 || reqQty > remainingQty) {
+        throw new Error(
+          `Requested credit quantity (${reqQty}) for "${orig.name}" exceeds remaining eligible quantity (${remainingQty}).`
+        );
+      }
+      const ratio = reqItem.amount !== void 0 ? rupeesToPaise(reqItem.amount) / Math.max(1, origLineTotalPaise) : reqQty / origQty;
+      const lineTotalPaise = reqItem.amount !== void 0 ? rupeesToPaise(reqItem.amount) : Math.round(origLineTotalPaise * ratio);
+      if (lineTotalPaise <= 0) {
+        throw new Error(`Credit amount for "${orig.name}" must be greater than \u20B90.`);
+      }
+      if (lineTotalPaise > remainingLinePaise) {
+        throw new Error(
+          `Credit amount (\u20B9${paiseToRupees(lineTotalPaise).toFixed(2)}) for "${orig.name}" exceeds remaining eligible item balance (\u20B9${paiseToRupees(remainingLinePaise).toFixed(2)}).`
+        );
+      }
+      const lineCgstPaise = reversesGst && isIntra ? Math.round(rupeesToPaise(orig.cgstAmount) * ratio) : 0;
+      const lineSgstPaise = reversesGst && isIntra ? Math.round(rupeesToPaise(orig.sgstAmount) * ratio) : 0;
+      const lineIgstPaise = reversesGst && !isIntra ? Math.round(rupeesToPaise(orig.igstAmount) * ratio) : 0;
+      const lineGstPaise = lineCgstPaise + lineSgstPaise + lineIgstPaise;
+      const lineTaxablePaise = lineTotalPaise - lineGstPaise;
+      sumTaxablePaise += lineTaxablePaise;
+      sumCgstPaise += lineCgstPaise;
+      sumSgstPaise += lineSgstPaise;
+      sumIgstPaise += lineIgstPaise;
+      requestedPaise += lineTotalPaise;
+      creditItems.push({
+        name: String(orig.name),
+        description: orig.description || null,
+        hsnSacCode: orig.hsnSacCode || null,
+        quantity: reqQty || origQty,
+        unit: orig.unit || "NOS",
+        unitPrice: paiseToRupees(lineTaxablePaise / Math.max(1, reqQty || origQty)),
+        grossAmount: paiseToRupees(lineTaxablePaise),
+        discountAmount: 0,
+        taxableAmount: paiseToRupees(lineTaxablePaise),
+        gstRate: reversesGst ? Number(orig.gstRate || 0) : 0,
+        cgstRate: reversesGst && isIntra ? Number(orig.cgstRate || 0) : 0,
+        cgstAmount: paiseToRupees(lineCgstPaise),
+        sgstRate: reversesGst && isIntra ? Number(orig.sgstRate || 0) : 0,
+        sgstAmount: paiseToRupees(lineSgstPaise),
+        igstRate: reversesGst && !isIntra ? Number(orig.igstRate || 0) : 0,
+        igstAmount: paiseToRupees(lineIgstPaise),
+        cessRate: 0,
+        cessAmount: 0,
+        totalGstAmount: paiseToRupees(lineGstPaise),
+        lineTotal: paiseToRupees(lineTotalPaise),
+        isShipping: Boolean(orig.isShipping)
+      });
+      itemUpdates.push({
+        id: orig.id,
+        addQty: reqItem.amount !== void 0 ? 0 : reqQty,
+        addAmount: paiseToRupees(lineTotalPaise)
+      });
+    }
+    if (requestedPaise > remainingPaise) {
+      throw new Error(
+        `Total credit note amount (\u20B9${paiseToRupees(requestedPaise).toFixed(2)}) exceeds remaining refundable invoice balance (\u20B9${paiseToRupees(remainingPaise).toFixed(2)}).`
+      );
+    }
+  } else {
+    requestedPaise = input.refundAmount !== void 0 && input.refundAmount !== null ? rupeesToPaise(input.refundAmount) : remainingPaise;
+    if (requestedPaise <= 0) {
+      throw new Error("Credit note amount must be greater than \u20B90.");
+    }
+    if (requestedPaise > remainingPaise) {
+      throw new Error(
+        `Credit note amount (\u20B9${paiseToRupees(requestedPaise).toFixed(2)}) exceeds remaining refundable balance (\u20B9${paiseToRupees(remainingPaise).toFixed(2)}).`
+      );
+    }
+    const ratio = origTotalPaise > 0 ? requestedPaise / origTotalPaise : 1;
+    creditItems = origItems.map((it, idx) => {
+      const lineCgstPaise = reversesGst && isIntra ? Math.round(rupeesToPaise(it.cgstAmount) * ratio) : 0;
+      const lineSgstPaise = reversesGst && isIntra ? Math.round(rupeesToPaise(it.sgstAmount) * ratio) : 0;
+      const lineIgstPaise = reversesGst && !isIntra ? Math.round(rupeesToPaise(it.igstAmount) * ratio) : 0;
+      const lineGstPaise = lineCgstPaise + lineSgstPaise + lineIgstPaise;
+      const lineTaxablePaise = reversesGst ? Math.round(rupeesToPaise(it.taxableAmount) * ratio) : Math.round(rupeesToPaise(it.lineTotal) * ratio);
+      sumTaxablePaise += lineTaxablePaise;
+      sumCgstPaise += lineCgstPaise;
+      sumSgstPaise += lineSgstPaise;
+      sumIgstPaise += lineIgstPaise;
+      const lineTotalPaise = lineTaxablePaise + lineGstPaise;
+      itemUpdates.push({
+        id: it.id,
+        addQty: requestedPaise === remainingPaise && existingCreditedPaise === 0 ? Number(it.quantity || 1) : 0,
+        addAmount: paiseToRupees(lineTotalPaise)
+      });
+      return {
+        name: String(it.name || `Item ${idx + 1}`),
+        description: it.description || null,
+        hsnSacCode: it.hsnSacCode || null,
+        quantity: Number(it.quantity || 1),
+        unit: it.unit || "NOS",
+        unitPrice: paiseToRupees(lineTaxablePaise / Math.max(1, Number(it.quantity || 1))),
+        grossAmount: paiseToRupees(lineTaxablePaise),
+        discountAmount: 0,
+        taxableAmount: paiseToRupees(lineTaxablePaise),
+        gstRate: reversesGst ? Number(it.gstRate || 0) : 0,
+        cgstRate: reversesGst && isIntra ? Number(it.cgstRate || 0) : 0,
+        cgstAmount: paiseToRupees(lineCgstPaise),
+        sgstRate: reversesGst && isIntra ? Number(it.sgstRate || 0) : 0,
+        sgstAmount: paiseToRupees(lineSgstPaise),
+        igstRate: reversesGst && !isIntra ? Number(it.igstRate || 0) : 0,
+        igstAmount: paiseToRupees(lineIgstPaise),
+        cessRate: 0,
+        cessAmount: 0,
+        totalGstAmount: paiseToRupees(lineGstPaise),
+        lineTotal: paiseToRupees(lineTotalPaise),
+        isShipping: Boolean(it.isShipping)
+      };
+    });
+    const currentTotalPaise = sumTaxablePaise + sumCgstPaise + sumSgstPaise + sumIgstPaise;
+    const driftPaise = requestedPaise - currentTotalPaise;
+    if (driftPaise !== 0 && creditItems.length > 0) {
+      const last = creditItems[creditItems.length - 1];
+      sumTaxablePaise += driftPaise;
+      last.taxableAmount = paiseToRupees(rupeesToPaise(last.taxableAmount) + driftPaise);
+      last.lineTotal = paiseToRupees(rupeesToPaise(last.lineTotal) + driftPaise);
+    }
+  }
+  const isFullReversal = requestedPaise === remainingPaise && existingCreditedPaise === 0;
+  const isCompletingCredit = requestedPaise === remainingPaise;
+  const totalGstPaise = sumCgstPaise + sumSgstPaise + sumIgstPaise;
+  const hsnSummary = buildHsnSummary(creditItems, isIntra);
+  const settings = await getCompanyGstSettings();
+  const issueDate = /* @__PURE__ */ new Date();
+  const { documentNumber, sequenceNumber, financialYear } = await allocateNextDocumentNumber(
+    "CREDIT_NOTE",
+    settings.creditNotePrefix || "CN",
+    settings.creditNoteStartSequence || 1,
+    issueDate
+  );
+  const amountInWords = numberToIndianCurrencyWords(paiseToRupees(requestedPaise));
+  const pdfResult = await generateGstDocumentPdf({
+    documentKind: reversesGst ? "CREDIT_NOTE" : "COMMERCIAL_CREDIT_NOTE",
+    documentNumber,
+    financialYear,
+    issueDate,
+    originalInvoiceNumber: invoice.invoiceNumber,
+    originalInvoiceDate: invoice.issueDate,
+    creditNoteReason: input.reason || "REFUND",
+    creditNoteReasonDetails: input.reasonDetails || null,
+    refundReference: input.refundReference || null,
+    referenceOrderNumber: invoice.orderId || invoice.customOrderId || null,
+    paymentReference: input.refundReference || invoice.paymentReference || null,
+    paymentMethod: invoice.paymentMethod || "CASHFREE",
+    supplyType: invoice.supplyType === "B2B" ? "B2B" : "B2C",
+    reverseCharge: false,
+    placeOfSupplyState: invoice.placeOfSupplyState,
+    placeOfSupplyCode: invoice.placeOfSupplyCode,
+    isIntraState: isIntra,
+    gstMode: invoice.gstMode || "EXCLUSIVE",
+    supplier: invoice.supplierSnapshot,
+    customer: invoice.customerSnapshot,
+    items: creditItems,
+    hsnSummary,
+    subtotalAmount: paiseToRupees(sumTaxablePaise),
+    discountAmount: 0,
+    deliveryCharges: 0,
+    taxableAmount: paiseToRupees(sumTaxablePaise),
+    cgstAmount: paiseToRupees(sumCgstPaise),
+    sgstAmount: paiseToRupees(sumSgstPaise),
+    igstAmount: paiseToRupees(sumIgstPaise),
+    cessAmount: 0,
+    totalGstAmount: paiseToRupees(totalGstPaise),
+    roundOffAmount: 0,
+    totalAmount: paiseToRupees(requestedPaise),
+    amountInWords
+  });
+  const stored = await storePrivateInvoicePdf({
+    subdir: "credit-notes",
+    documentNumber,
+    buffer: pdfResult.buffer,
+    sha256: pdfResult.sha256
+  });
+  let createdCn = await prisma.creditNote.create({
+    data: {
+      creditNoteNumber: documentNumber,
+      sequenceNumber,
+      financialYear,
+      invoiceId: invoice.id,
+      orderId: invoice.orderId || null,
+      customOrderId: invoice.customOrderId || null,
+      userId: invoice.userId || null,
+      creditNoteType,
+      reversesGst,
+      reason: String(input.reason || "REFUND").toUpperCase(),
+      reasonDetails: input.reasonDetails ? String(input.reasonDetails).trim() : null,
+      issueDate,
+      refundReference: input.refundReference ? String(input.refundReference).trim() : null,
+      isFullReversal,
+      supplierSnapshot: invoice.supplierSnapshot,
+      customerSnapshot: invoice.customerSnapshot,
+      placeOfSupplyState: invoice.placeOfSupplyState,
+      isIntraState: isIntra,
+      taxableAmount: paiseToRupees(sumTaxablePaise),
+      cgstAmount: paiseToRupees(sumCgstPaise),
+      sgstAmount: paiseToRupees(sumSgstPaise),
+      igstAmount: paiseToRupees(sumIgstPaise),
+      cessAmount: 0,
+      totalGstAmount: paiseToRupees(totalGstPaise),
+      totalAmount: paiseToRupees(requestedPaise),
+      amountInWords,
+      hsnSummary,
+      itemsJson: creditItems,
+      pdfStorageProvider: stored.provider,
+      pdfStorageBucket: stored.bucket,
+      pdfStoragePath: stored.storagePath,
+      pdfBase64: stored.storeDbBase64 ? pdfResult.buffer.toString("base64") : null,
+      pdfSha256: pdfResult.sha256,
+      pdfSizeBytes: pdfResult.sizeBytes,
+      emailNotificationStatus: "PENDING",
+      createdBy: input.createdBy || null
+    }
+  });
+  for (const upd of itemUpdates) {
+    const orig = origItems.find((i) => i.id === upd.id);
+    if (!orig) continue;
+    await prisma.invoiceItem.update({
+      where: { id: upd.id },
+      data: {
+        creditedQuantity: Math.min(Number(orig.quantity || 1), Number(orig.creditedQuantity || 0) + upd.addQty),
+        creditedAmount: paiseToRupees(rupeesToPaise(orig.creditedAmount || 0) + rupeesToPaise(upd.addAmount))
+      }
+    }).catch(() => {
+    });
+  }
+  await prisma.invoice.update({
+    where: { id: invoice.id },
+    data: {
+      status: isCompletingCredit ? "CREDITED" : "PARTIALLY_REFUNDED"
+    }
+  });
+  await recordInvoiceAuditLog({
+    entityType: "CREDIT_NOTE",
+    entityId: createdCn.id,
+    action: "ISSUED",
+    actorEmail: input.createdBy || null,
+    reason: input.reason,
+    metadata: {
+      creditNoteNumber: documentNumber,
+      creditNoteType,
+      reversesGst,
+      invoiceId: invoice.id,
+      invoiceNumber: invoice.invoiceNumber,
+      totalAmount: paiseToRupees(requestedPaise),
+      refundReference: input.refundReference || null
+    }
+  });
+  if (input.sendEmail !== false) {
+    const mailRes = await sendCreditNoteEmail({
+      creditNote: createdCn,
+      invoice,
+      pdfBuffer: pdfResult.buffer
+    }).catch((e) => ({
+      success: false,
+      status: "FAILED",
+      messageId: void 0,
+      sentAt: void 0,
+      error: e?.message || "Credit note email failed"
+    }));
+    createdCn = await prisma.creditNote.update({
+      where: { id: createdCn.id },
+      data: {
+        emailNotificationStatus: mailRes.status,
+        emailSentAt: mailRes.sentAt ? new Date(mailRes.sentAt) : null,
+        emailMessageId: mailRes.messageId || null,
+        emailError: mailRes.error || null
+      }
+    }).catch(() => createdCn);
+  }
+  return createdCn;
+}
+async function voidInvoice(invoiceId, reason, actor) {
+  const cleanReason = String(reason || "").trim();
+  if (!cleanReason) {
+    throw new Error("A clear reason is required to void an invoice.");
+  }
+  const invoice = await prisma.invoice.findUnique({ where: { id: invoiceId } });
+  if (!invoice) throw new Error("Invoice not found.");
+  if (invoice.status === "VOID") throw new Error("Invoice is already voided.");
+  const updated = await prisma.invoice.update({
+    where: { id: invoiceId },
+    data: {
+      status: "VOID",
+      voidReason: cleanReason,
+      voidedAt: /* @__PURE__ */ new Date(),
+      voidedBy: actor?.email || actor?.id || "ADMIN"
+    },
+    include: { items: true, creditNotes: true }
+  });
+  await revokeInvoiceGuestTokens(invoiceId, actor?.email || "ADMIN", "Invoice voided");
+  await recordInvoiceAuditLog({
+    entityType: "INVOICE",
+    entityId: invoiceId,
+    action: "VOIDED",
+    actorId: actor?.id || null,
+    actorEmail: actor?.email || null,
+    actorRole: actor?.role || null,
+    reason: cleanReason,
+    metadata: { invoiceNumber: invoice.invoiceNumber, note: "Number permanently retired and never reused." }
+  });
+  return updated;
+}
+function buildSecurePdfDownloadHeaders(filename, sha256) {
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const headers = {
+    "Content-Type": "application/pdf",
+    "Content-Disposition": `attachment; filename="${safeName}"`,
+    "Cache-Control": "private, no-store, max-age=0",
+    "Pragma": "no-cache",
+    "X-Content-Type-Options": "nosniff"
+  };
+  if (sha256) headers["X-Document-SHA256"] = sha256;
+  return headers;
+}
+
+// src/lib/invoiceJobs.ts
+var LEASE_DURATION_MS = 2 * 60 * 1e3;
+var BACKOFF_SCHEDULE_MS = [3e4, 12e4, 6e5, 18e5, 72e5];
+function getNextRetryDate(attempts) {
+  const idx = Math.max(0, Math.min(BACKOFF_SCHEDULE_MS.length - 1, attempts - 1));
+  return new Date(Date.now() + BACKOFF_SCHEDULE_MS[idx]);
+}
+async function enqueueInvoiceJob(params) {
+  if (params.jobType === "ORDER_INVOICE" && !params.orderId) {
+    throw new Error("orderId is required for ORDER_INVOICE job.");
+  }
+  if (params.jobType === "CUSTOM_ORDER_INVOICE" && !params.customOrderId) {
+    throw new Error("customOrderId is required for CUSTOM_ORDER_INVOICE job.");
+  }
+  const whereUnique = params.jobType === "ORDER_INVOICE" ? { orderId: params.orderId } : { customOrderId: params.customOrderId };
+  const existing = await prisma.invoiceGenerationJob.findUnique({ where: whereUnique }).catch(() => null);
+  if (existing) {
+    return { job: existing, created: false };
+  }
+  try {
+    const job = await prisma.invoiceGenerationJob.create({
+      data: {
+        jobType: params.jobType,
+        orderId: params.jobType === "ORDER_INVOICE" ? params.orderId : null,
+        customOrderId: params.jobType === "CUSTOM_ORDER_INVOICE" ? params.customOrderId : null,
+        trigger: params.trigger || "PAYMENT_VERIFIED",
+        paymentReference: params.paymentReference || null,
+        publicOrigin: params.publicOrigin || null,
+        status: "PENDING",
+        attempts: 0,
+        maxAttempts: Math.max(1, Math.min(10, Number(params.maxAttempts ?? 5))),
+        nextAttemptAt: /* @__PURE__ */ new Date()
+      }
+    });
+    return { job, created: true };
+  } catch (err) {
+    if (err?.code === "P2002") {
+      const winner = await prisma.invoiceGenerationJob.findUnique({ where: whereUnique });
+      if (winner) return { job: winner, created: false };
+    }
+    throw err;
+  }
+}
+async function claimAndProcessInvoiceJob(jobId, workerId = `worker-${process.pid}`) {
+  const now = /* @__PURE__ */ new Date();
+  const leaseExpiresAt = new Date(now.getTime() + LEASE_DURATION_MS);
+  const jobSnapshot = await prisma.invoiceGenerationJob.findUnique({ where: { id: jobId } }).catch(() => null);
+  if (!jobSnapshot) {
+    return { processed: false, status: "NOT_FOUND", error: "Job not found." };
+  }
+  if (jobSnapshot.status === "COMPLETED") {
+    return { processed: false, status: "COMPLETED", invoiceId: jobSnapshot.invoiceId || null };
+  }
+  const claimRes = await prisma.invoiceGenerationJob.updateMany({
+    where: {
+      id: jobId,
+      OR: [
+        { status: { in: ["PENDING", "RETRY_PENDING"] }, nextAttemptAt: { lte: now } },
+        { status: "PROCESSING", leaseExpiresAt: { lt: now } }
+      ]
+    },
+    data: {
+      status: "PROCESSING",
+      lockedBy: workerId,
+      lockedAt: now,
+      leaseExpiresAt,
+      attempts: Number(jobSnapshot.attempts || 0) + 1
+    }
+  });
+  if (!claimRes || Number(claimRes.count || 0) === 0) {
+    return { processed: false, status: jobSnapshot.status };
+  }
+  const nextAttemptCount = Number(jobSnapshot.attempts || 0) + 1;
+  try {
+    const res = jobSnapshot.jobType === "ORDER_INVOICE" ? await generateInvoiceForOrder(jobSnapshot.orderId, {
+      trigger: jobSnapshot.trigger || "PAYMENT_VERIFIED",
+      paymentReference: jobSnapshot.paymentReference || void 0,
+      publicOrigin: jobSnapshot.publicOrigin || void 0,
+      sendNotifications: true,
+      resumeNotifications: true
+    }) : await generateInvoiceForCustomOrder(jobSnapshot.customOrderId, {
+      trigger: jobSnapshot.trigger || "PAYMENT_VERIFIED",
+      paymentReference: jobSnapshot.paymentReference || void 0,
+      publicOrigin: jobSnapshot.publicOrigin || void 0,
+      sendNotifications: true,
+      resumeNotifications: true
+    });
+    const invoiceId = res.invoice?.id || null;
+    await prisma.invoiceGenerationJob.update({
+      where: { id: jobId },
+      data: {
+        status: "COMPLETED",
+        invoiceId,
+        completedAt: /* @__PURE__ */ new Date(),
+        lockedBy: null,
+        leaseExpiresAt: null,
+        lastError: res.skippedReason || null
+      }
+    });
+    return { processed: true, status: "COMPLETED", invoiceId };
+  } catch (err) {
+    const errMsg = String(err?.message || "Invoice job execution failed").slice(0, 1e3);
+    const maxAttempts = Number(jobSnapshot.maxAttempts || 5);
+    const exhausted = nextAttemptCount >= maxAttempts;
+    await prisma.invoiceGenerationJob.update({
+      where: { id: jobId },
+      data: {
+        status: exhausted ? "FAILED" : "RETRY_PENDING",
+        lastError: errMsg,
+        lockedBy: null,
+        leaseExpiresAt: null,
+        nextAttemptAt: exhausted ? now : getNextRetryDate(nextAttemptCount)
+      }
+    }).catch(() => {
+    });
+    return { processed: true, status: exhausted ? "FAILED" : "RETRY_PENDING", error: errMsg };
+  }
+}
+async function enqueueAndAttemptInvoiceJob(params) {
+  try {
+    const { job } = await enqueueInvoiceJob(params);
+    const outcome = await claimAndProcessInvoiceJob(job.id).catch((e) => ({
+      processed: false,
+      status: "RETRY_PENDING",
+      error: e?.message || "Immediate attempt deferred"
+    }));
+    return { jobId: job.id, ...outcome };
+  } catch (err) {
+    console.warn("[INVOICE_JOB] Enqueue warning (payment remains settled):", err?.message || err);
+    return { jobId: null, processed: false, status: "DEFERRED", error: err?.message || "Enqueue error" };
+  }
+}
+async function processDueInvoiceJobs(options = {}) {
+  const limit = Math.max(1, Math.min(50, Number(options.limit || 20)));
+  const now = /* @__PURE__ */ new Date();
+  const dueJobs = await prisma.invoiceGenerationJob.findMany({
+    where: {
+      OR: [
+        { status: { in: ["PENDING", "RETRY_PENDING"] }, nextAttemptAt: { lte: now } },
+        { status: "PROCESSING", leaseExpiresAt: { lt: now } }
+      ]
+    },
+    orderBy: { createdAt: "asc" },
+    take: limit
+  }).catch(() => []) || [];
+  const results = [];
+  for (const job of dueJobs) {
+    const r = await claimAndProcessInvoiceJob(job.id, options.workerId);
+    results.push({ jobId: job.id, ...r });
+  }
+  return { scanned: dueJobs.length, results };
+}
+async function retryInvoiceJob(jobId, actorEmail) {
+  const job = await prisma.invoiceGenerationJob.findUnique({ where: { id: jobId } });
+  if (!job) throw new Error("Invoice job not found.");
+  await prisma.invoiceGenerationJob.update({
+    where: { id: jobId },
+    data: {
+      status: "PENDING",
+      nextAttemptAt: /* @__PURE__ */ new Date(),
+      lockedBy: null,
+      leaseExpiresAt: null,
+      maxAttempts: Math.max(Number(job.maxAttempts || 5), Number(job.attempts || 0) + 1)
+    }
+  });
+  await recordInvoiceAuditLog({
+    entityType: "INVOICE_JOB",
+    entityId: jobId,
+    action: "MANUAL_RETRY",
+    actorEmail: actorEmail || null
+  });
+  return claimAndProcessInvoiceJob(jobId, `manual-${actorEmail || "admin"}`);
+}
+async function recoverStaleAndReconcilePaidOrders(options = {}) {
+  const now = /* @__PURE__ */ new Date();
+  const limit = Math.max(1, Math.min(100, Number(options.limit || 50)));
+  const staleRes = await prisma.invoiceGenerationJob.updateMany({
+    where: { status: "PROCESSING", leaseExpiresAt: { lt: now } },
+    data: { status: "RETRY_PENDING", lockedBy: null, leaseExpiresAt: null, nextAttemptAt: now }
+  }).catch(() => ({ count: 0 }));
+  const paidOrders = await prisma.order.findMany({
+    where: { paymentStatus: "PAID" },
+    select: { id: true, razorpayPaymentId: true, razorpayOrderId: true },
+    take: limit
+  }).catch(() => []) || [];
+  let enqueuedOrders = 0;
+  for (const o of paidOrders) {
+    const inv = await prisma.invoice.findUnique({ where: { orderId: o.id }, select: { id: true } }).catch(() => null);
+    if (!inv) {
+      const { created } = await enqueueInvoiceJob({
+        jobType: "ORDER_INVOICE",
+        orderId: o.id,
+        trigger: "PAYMENT_VERIFIED",
+        paymentReference: o.razorpayPaymentId || o.razorpayOrderId || null,
+        publicOrigin: options.publicOrigin || null
+      });
+      if (created) enqueuedOrders++;
+    }
+  }
+  const paidCustom = await prisma.customOrder.findMany({
+    where: { paymentStatus: "PAID" },
+    select: { id: true, cashfreePaymentId: true, cashfreeOrderId: true, manualPaymentReference: true },
+    take: limit
+  }).catch(() => []) || [];
+  let enqueuedCustom = 0;
+  for (const co of paidCustom) {
+    const inv = await prisma.invoice.findUnique({ where: { customOrderId: co.id }, select: { id: true } }).catch(() => null);
+    if (!inv) {
+      const { created } = await enqueueInvoiceJob({
+        jobType: "CUSTOM_ORDER_INVOICE",
+        customOrderId: co.id,
+        trigger: "PAYMENT_VERIFIED",
+        paymentReference: co.manualPaymentReference || co.cashfreePaymentId || co.cashfreeOrderId || null,
+        publicOrigin: options.publicOrigin || null
+      });
+      if (created) enqueuedCustom++;
+    }
+  }
+  return {
+    recoveredStaleLeases: staleRes?.count ?? 0,
+    enqueuedOrders,
+    enqueuedCustom
+  };
+}
+
+// src/lib/gstReports.ts
+import ExcelJS from "exceljs";
+var GST_REPORT_DISCLAIMER = "Internal accounting summary generated from issued documents (separate from payment analytics). Not a certified GSTN GSTR-1/GSTR-3B return schema and never auto-filed. Verify with your Chartered Accountant before statutory filing.";
+function inDateRange(val, fromDate, toDate) {
+  if (!fromDate && !toDate) return true;
+  const ts = new Date(val).getTime();
+  if (isNaN(ts)) return false;
+  if (fromDate) {
+    const start = (/* @__PURE__ */ new Date(`${fromDate.slice(0, 10)}T00:00:00.000+05:30`)).getTime();
+    if (!isNaN(start) && ts < start) return false;
+  }
+  if (toDate) {
+    const end = (/* @__PURE__ */ new Date(`${toDate.slice(0, 10)}T23:59:59.999+05:30`)).getTime();
+    if (!isNaN(end) && ts > end) return false;
+  }
+  return true;
+}
+async function fetchFilteredInvoicesAndCreditNotes(filters = {}) {
+  const allInvoices = await prisma.invoice.findMany({
+    include: { items: true, creditNotes: true },
+    orderBy: { issueDate: "asc" }
+  }) || [];
+  const invoices = allInvoices.filter((inv) => {
+    if (!filters.includeVoid && inv.status === "VOID") return false;
+    if (filters.financialYear && inv.financialYear !== filters.financialYear) return false;
+    if (filters.supplyType && filters.supplyType !== "ALL" && inv.supplyType !== filters.supplyType) return false;
+    if (filters.sourceType && filters.sourceType !== "ALL" && inv.sourceType !== filters.sourceType) return false;
+    if (filters.documentType && filters.documentType !== "ALL" && inv.invoiceType !== filters.documentType) return false;
+    if (!inDateRange(inv.issueDate, filters.fromDate, filters.toDate)) return false;
+    return true;
+  });
+  const allCreditNotes = filters.includeCreditNotes !== false ? await prisma.creditNote.findMany({
+    include: { invoice: true },
+    orderBy: { issueDate: "asc" }
+  }) || [] : [];
+  const creditNotes = allCreditNotes.filter((cn) => {
+    if (filters.financialYear && cn.financialYear !== filters.financialYear) return false;
+    if (filters.supplyType && filters.supplyType !== "ALL" && cn.invoice?.supplyType && cn.invoice.supplyType !== filters.supplyType) return false;
+    if (filters.sourceType && filters.sourceType !== "ALL" && cn.invoice?.sourceType && cn.invoice.sourceType !== filters.sourceType) return false;
+    const cnType = cn.creditNoteType || (cn.reversesGst === false ? "COMMERCIAL_CREDIT_NOTE" : "GST_CREDIT_NOTE");
+    if (filters.documentType && filters.documentType !== "ALL" && filters.documentType !== cnType && filters.documentType !== "CREDIT_NOTE") {
+      return false;
+    }
+    if (!inDateRange(cn.issueDate, filters.fromDate, filters.toDate)) return false;
+    return true;
+  });
+  return { invoices, creditNotes };
+}
+async function getGstSalesRegister(filters = {}) {
+  const { invoices, creditNotes } = await fetchFilteredInvoicesAndCreditNotes(filters);
+  const rows = [];
+  let grossTaxablePaise = 0;
+  let grossCgstPaise = 0;
+  let grossSgstPaise = 0;
+  let grossIgstPaise = 0;
+  let grossTotalPaise = 0;
+  for (const inv of invoices) {
+    const cust = inv.customerSnapshot || {};
+    const taxable = Number(inv.taxableAmount || 0);
+    const cgst = Number(inv.cgstAmount || 0);
+    const sgst = Number(inv.sgstAmount || 0);
+    const igst = Number(inv.igstAmount || 0);
+    const totalGst = Number(inv.totalGstAmount || 0);
+    const total = Number(inv.totalAmount || 0);
+    const docType = inv.invoiceType || "TAX_INVOICE";
+    grossTaxablePaise += rupeesToPaise(taxable);
+    grossCgstPaise += rupeesToPaise(cgst);
+    grossSgstPaise += rupeesToPaise(sgst);
+    grossIgstPaise += rupeesToPaise(igst);
+    grossTotalPaise += rupeesToPaise(total);
+    rows.push({
+      documentType: docType,
+      documentNumber: inv.invoiceNumber,
+      issueDate: new Date(inv.issueDate).toISOString(),
+      financialYear: inv.financialYear,
+      sourceType: inv.sourceType,
+      paymentVerificationSource: inv.paymentVerificationSource || "CASHFREE_VERIFIED",
+      referenceId: inv.orderId || inv.customOrderId || "",
+      originalInvoiceNumber: "",
+      supplyType: inv.supplyType,
+      customerName: cust.legalName || cust.name || "Customer",
+      customerGstin: cust.gstin || "",
+      placeOfSupply: inv.placeOfSupplyState,
+      placeOfSupplyCode: inv.placeOfSupplyCode || "",
+      status: inv.status,
+      reversesGst: false,
+      taxableAmount: taxable,
+      cgstAmount: cgst,
+      sgstAmount: sgst,
+      igstAmount: igst,
+      totalGstAmount: totalGst,
+      totalAmount: total
+    });
+  }
+  let gstCnTaxablePaise = 0;
+  let gstCnCgstPaise = 0;
+  let gstCnSgstPaise = 0;
+  let gstCnIgstPaise = 0;
+  let gstCnTotalPaise = 0;
+  let commercialCnTotalPaise = 0;
+  let commercialCreditNoteCount = 0;
+  for (const cn of creditNotes) {
+    const cust = cn.customerSnapshot || {};
+    const reversesGst = cn.reversesGst !== false && cn.creditNoteType !== "COMMERCIAL_CREDIT_NOTE";
+    const docType = reversesGst ? "GST_CREDIT_NOTE" : "COMMERCIAL_CREDIT_NOTE";
+    const taxable = Number(cn.taxableAmount || 0);
+    const cgst = reversesGst ? Number(cn.cgstAmount || 0) : 0;
+    const sgst = reversesGst ? Number(cn.sgstAmount || 0) : 0;
+    const igst = reversesGst ? Number(cn.igstAmount || 0) : 0;
+    const totalGst = reversesGst ? Number(cn.totalGstAmount || 0) : 0;
+    const total = Number(cn.totalAmount || 0);
+    if (reversesGst) {
+      gstCnTaxablePaise += rupeesToPaise(taxable);
+      gstCnCgstPaise += rupeesToPaise(cgst);
+      gstCnSgstPaise += rupeesToPaise(sgst);
+      gstCnIgstPaise += rupeesToPaise(igst);
+      gstCnTotalPaise += rupeesToPaise(total);
+    } else {
+      commercialCnTotalPaise += rupeesToPaise(total);
+      commercialCreditNoteCount += 1;
+    }
+    rows.push({
+      documentType: docType,
+      documentNumber: cn.creditNoteNumber,
+      issueDate: new Date(cn.issueDate).toISOString(),
+      financialYear: cn.financialYear,
+      sourceType: cn.invoice?.sourceType || (cn.customOrderId ? "CUSTOM_ORDER" : "ORDER"),
+      paymentVerificationSource: cn.invoice?.paymentVerificationSource || "",
+      referenceId: cn.orderId || cn.customOrderId || "",
+      originalInvoiceNumber: cn.invoice?.invoiceNumber || "",
+      supplyType: cn.invoice?.supplyType || "B2C",
+      customerName: cust.legalName || cust.name || "Customer",
+      customerGstin: cust.gstin || "",
+      placeOfSupply: cn.placeOfSupplyState,
+      placeOfSupplyCode: cn.invoice?.placeOfSupplyCode || "",
+      status: cn.reason,
+      reversesGst,
+      taxableAmount: taxable === 0 ? 0 : -taxable,
+      cgstAmount: cgst === 0 ? 0 : -cgst,
+      sgstAmount: sgst === 0 ? 0 : -sgst,
+      igstAmount: igst === 0 ? 0 : -igst,
+      totalGstAmount: totalGst === 0 ? 0 : -totalGst,
+      totalAmount: total === 0 ? 0 : -total
+    });
+  }
+  return {
+    disclaimer: GST_REPORT_DISCLAIMER,
+    filters,
+    invoiceCount: invoices.length,
+    creditNoteCount: creditNotes.length,
+    commercialCreditNoteCount,
+    rows,
+    totals: {
+      grossTaxableAmount: paiseToRupees(grossTaxablePaise),
+      grossCgstAmount: paiseToRupees(grossCgstPaise),
+      grossSgstAmount: paiseToRupees(grossSgstPaise),
+      grossIgstAmount: paiseToRupees(grossIgstPaise),
+      grossTotalGstAmount: paiseToRupees(grossCgstPaise + grossSgstPaise + grossIgstPaise),
+      grossTotalAmount: paiseToRupees(grossTotalPaise),
+      creditNoteTaxableAmount: paiseToRupees(gstCnTaxablePaise),
+      creditNoteGstAmount: paiseToRupees(gstCnCgstPaise + gstCnSgstPaise + gstCnIgstPaise),
+      creditNoteTotalAmount: paiseToRupees(gstCnTotalPaise),
+      commercialCreditNoteTotalAmount: paiseToRupees(commercialCnTotalPaise),
+      netTaxableAmount: paiseToRupees(grossTaxablePaise - gstCnTaxablePaise),
+      netCgstAmount: paiseToRupees(grossCgstPaise - gstCnCgstPaise),
+      netSgstAmount: paiseToRupees(grossSgstPaise - gstCnSgstPaise),
+      netIgstAmount: paiseToRupees(grossIgstPaise - gstCnIgstPaise),
+      netTotalGstAmount: paiseToRupees(
+        grossCgstPaise + grossSgstPaise + grossIgstPaise - (gstCnCgstPaise + gstCnSgstPaise + gstCnIgstPaise)
+      ),
+      netTotalAmount: paiseToRupees(grossTotalPaise - gstCnTotalPaise - commercialCnTotalPaise)
+    }
+  };
+}
+async function getHsnSummaryReport(filters = {}) {
+  const { invoices, creditNotes } = await fetchFilteredInvoicesAndCreditNotes(filters);
+  const buckets = /* @__PURE__ */ new Map();
+  const applyRow = (row, sign, reverseGst = true) => {
+    const code = String(row.hsnSacCode || "UNASSIGNED").trim() || "UNASSIGNED";
+    const rate = reverseGst ? Number(row.gstRate || 0) : 0;
+    const uqc = String(row.unit || (row.isShipping ? "SER" : "NOS")).toUpperCase();
+    const key = `${code}__${uqc}__${rate.toFixed(2)}`;
+    const b = buckets.get(key) || {
+      hsnSacCode: code,
+      description: String(row.description || row.name || ""),
+      uqc,
+      gstRate: rate,
+      totalQuantity: 0,
+      taxablePaise: 0,
+      cgstPaise: 0,
+      sgstPaise: 0,
+      igstPaise: 0,
+      totalTaxPaise: 0,
+      totalValuePaise: 0
+    };
+    const qty = Number(row.quantity || 0);
+    const taxable = rupeesToPaise(row.taxableAmount);
+    const cgst = reverseGst ? rupeesToPaise(row.cgstAmount) : 0;
+    const sgst = reverseGst ? rupeesToPaise(row.sgstAmount) : 0;
+    const igst = reverseGst ? rupeesToPaise(row.igstAmount) : 0;
+    const tax = cgst + sgst + igst;
+    b.totalQuantity += sign * qty;
+    b.taxablePaise += sign * taxable;
+    b.cgstPaise += sign * cgst;
+    b.sgstPaise += sign * sgst;
+    b.igstPaise += sign * igst;
+    b.totalTaxPaise += sign * tax;
+    b.totalValuePaise += sign * (taxable + tax);
+    buckets.set(key, b);
+  };
+  for (const inv of invoices) {
+    if (Array.isArray(inv.items) && inv.items.length > 0) {
+      inv.items.forEach((it) => applyRow(it, 1, true));
+    } else if (Array.isArray(inv.hsnSummary)) {
+      inv.hsnSummary.forEach((hs) => applyRow(hs, 1, true));
+    }
+  }
+  for (const cn of creditNotes) {
+    const reversesGst = cn.reversesGst !== false && cn.creditNoteType !== "COMMERCIAL_CREDIT_NOTE";
+    if (!reversesGst) continue;
+    const items = Array.isArray(cn.itemsJson) && cn.itemsJson.length > 0 ? cn.itemsJson : cn.hsnSummary || [];
+    items.forEach((it) => applyRow(it, -1, true));
+  }
+  const rows = Array.from(buckets.values()).sort((a, b) => a.hsnSacCode.localeCompare(b.hsnSacCode) || a.gstRate - b.gstRate).map((b) => ({
+    hsnSacCode: b.hsnSacCode,
+    description: b.description,
+    uqc: b.uqc,
+    gstRate: b.gstRate,
+    totalQuantity: b.totalQuantity,
+    taxableAmount: paiseToRupees(b.taxablePaise),
+    cgstAmount: paiseToRupees(b.cgstPaise),
+    sgstAmount: paiseToRupees(b.sgstPaise),
+    igstAmount: paiseToRupees(b.igstPaise),
+    totalGstAmount: paiseToRupees(b.totalTaxPaise),
+    totalValue: paiseToRupees(b.totalValuePaise)
+  }));
+  const totals = rows.reduce(
+    (acc, r) => ({
+      totalQuantity: acc.totalQuantity + r.totalQuantity,
+      taxableAmount: paiseToRupees(rupeesToPaise(acc.taxableAmount) + rupeesToPaise(r.taxableAmount)),
+      cgstAmount: paiseToRupees(rupeesToPaise(acc.cgstAmount) + rupeesToPaise(r.cgstAmount)),
+      sgstAmount: paiseToRupees(rupeesToPaise(acc.sgstAmount) + rupeesToPaise(r.sgstAmount)),
+      igstAmount: paiseToRupees(rupeesToPaise(acc.igstAmount) + rupeesToPaise(r.igstAmount)),
+      totalGstAmount: paiseToRupees(rupeesToPaise(acc.totalGstAmount) + rupeesToPaise(r.totalGstAmount)),
+      totalValue: paiseToRupees(rupeesToPaise(acc.totalValue) + rupeesToPaise(r.totalValue))
+    }),
+    { totalQuantity: 0, taxableAmount: 0, cgstAmount: 0, sgstAmount: 0, igstAmount: 0, totalGstAmount: 0, totalValue: 0 }
+  );
+  return { disclaimer: GST_REPORT_DISCLAIMER, filters, rows, totals };
+}
+async function getB2bB2cReport(filters = {}) {
+  const { invoices } = await fetchFilteredInvoicesAndCreditNotes({ ...filters, supplyType: "ALL" });
+  const b2bInvoices = [];
+  const b2cInvoices = [];
+  let b2bTaxable = 0, b2bGst = 0, b2bTotal = 0;
+  let b2cTaxable = 0, b2cGst = 0, b2cTotal = 0;
+  for (const inv of invoices) {
+    const cust = inv.customerSnapshot || {};
+    const entry = {
+      documentType: inv.invoiceType || "TAX_INVOICE",
+      invoiceNumber: inv.invoiceNumber,
+      issueDate: new Date(inv.issueDate).toISOString(),
+      financialYear: inv.financialYear,
+      sourceType: inv.sourceType,
+      customerName: cust.legalName || cust.name || "Customer",
+      customerGstin: cust.gstin || "",
+      placeOfSupply: inv.placeOfSupplyState,
+      placeOfSupplyCode: inv.placeOfSupplyCode || "",
+      isIntraState: Boolean(inv.isIntraState),
+      taxableAmount: Number(inv.taxableAmount || 0),
+      cgstAmount: Number(inv.cgstAmount || 0),
+      sgstAmount: Number(inv.sgstAmount || 0),
+      igstAmount: Number(inv.igstAmount || 0),
+      totalGstAmount: Number(inv.totalGstAmount || 0),
+      totalAmount: Number(inv.totalAmount || 0),
+      status: inv.status
+    };
+    if (inv.supplyType === "B2B") {
+      b2bInvoices.push(entry);
+      b2bTaxable += rupeesToPaise(entry.taxableAmount);
+      b2bGst += rupeesToPaise(entry.totalGstAmount);
+      b2bTotal += rupeesToPaise(entry.totalAmount);
+    } else {
+      b2cInvoices.push(entry);
+      b2cTaxable += rupeesToPaise(entry.taxableAmount);
+      b2cGst += rupeesToPaise(entry.totalGstAmount);
+      b2cTotal += rupeesToPaise(entry.totalAmount);
+    }
+  }
+  return {
+    disclaimer: GST_REPORT_DISCLAIMER,
+    filters,
+    b2b: {
+      count: b2bInvoices.length,
+      taxableAmount: paiseToRupees(b2bTaxable),
+      totalGstAmount: paiseToRupees(b2bGst),
+      totalAmount: paiseToRupees(b2bTotal),
+      invoices: b2bInvoices
+    },
+    b2c: {
+      count: b2cInvoices.length,
+      taxableAmount: paiseToRupees(b2cTaxable),
+      totalGstAmount: paiseToRupees(b2cGst),
+      totalAmount: paiseToRupees(b2cTotal),
+      invoices: b2cInvoices
+    }
+  };
+}
+async function getMissingHsnClassificationReport() {
+  const [products, hsnList] = await Promise.all([
+    prisma.product.findMany({
+      select: {
+        id: true,
+        name: true,
+        hsnSacCode: true,
+        hsnSacId: true,
+        taxPercentage: true,
+        gstMode: true
+      }
+    }).catch(() => []),
+    prisma.hsnSacMaster.findMany().catch(() => [])
+  ]);
+  const hsnByCode = /* @__PURE__ */ new Map();
+  for (const h of hsnList || []) {
+    hsnByCode.set(String(h.code), h);
+  }
+  const now = Date.now();
+  const missing = [];
+  const unapprovedOrExpired = [];
+  for (const p of products || []) {
+    const code = String(p.hsnSacCode || "").trim();
+    if (!code) {
+      missing.push({
+        id: p.id,
+        name: p.name,
+        taxPercentage: Number(p.taxPercentage || 0),
+        issue: "MISSING_HSN_SAC"
+      });
+      continue;
+    }
+    const master = hsnByCode.get(code);
+    if (!master) {
+      unapprovedOrExpired.push({
+        id: p.id,
+        name: p.name,
+        hsnSacCode: code,
+        issue: "UNLINKED_MASTER_CODE"
+      });
+    } else if (master.approvalStatus && master.approvalStatus !== "APPROVED") {
+      unapprovedOrExpired.push({
+        id: p.id,
+        name: p.name,
+        hsnSacCode: code,
+        issue: `STATUS_${master.approvalStatus}`
+      });
+    } else if (master.effectiveTo && new Date(master.effectiveTo).getTime() < now) {
+      unapprovedOrExpired.push({
+        id: p.id,
+        name: p.name,
+        hsnSacCode: code,
+        issue: "EXPIRED_HSN_SAC"
+      });
+    }
+  }
+  return {
+    totalProducts: (products || []).length,
+    missingCount: missing.length,
+    unapprovedOrExpiredCount: unapprovedOrExpired.length,
+    missing,
+    unapprovedOrExpired
+  };
+}
+async function exportGstReportCsv(reportType, filters = {}) {
+  const stamp = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  if (reportType === "hsn-summary") {
+    const data = await getHsnSummaryReport(filters);
+    const headers2 = ["HSN/SAC Code", "Description", "UQC", "GST Rate (%)", "Quantity", "Taxable Value (INR)", "CGST (INR)", "SGST (INR)", "IGST (INR)", "Total GST (INR)", "Total Value (INR)"];
+    const lines2 = [
+      csvEscapeCell(`DISCLAIMER: ${GST_REPORT_DISCLAIMER}`),
+      headers2.map(csvEscapeCell).join(","),
+      ...data.rows.map(
+        (r) => [
+          r.hsnSacCode,
+          r.description,
+          r.uqc,
+          r.gstRate,
+          r.totalQuantity,
+          r.taxableAmount.toFixed(2),
+          r.cgstAmount.toFixed(2),
+          r.sgstAmount.toFixed(2),
+          r.igstAmount.toFixed(2),
+          r.totalGstAmount.toFixed(2),
+          r.totalValue.toFixed(2)
+        ].map(csvEscapeCell).join(",")
+      )
+    ];
+    return { filename: `nexra3d_hsn_sac_summary_${stamp}.csv`, content: lines2.join("\r\n") };
+  }
+  if (reportType === "b2b" || reportType === "b2c") {
+    const split = await getB2bB2cReport(filters);
+    const list = reportType === "b2b" ? split.b2b.invoices : split.b2c.invoices;
+    const headers2 = ["Doc Type", "Invoice No", "Date", "FY", "Source", "Customer Name", "GSTIN", "Place of Supply", "State Code", "Taxable Value", "CGST", "SGST", "IGST", "Total GST", "Invoice Total", "Status"];
+    const lines2 = [
+      csvEscapeCell(`DISCLAIMER: ${GST_REPORT_DISCLAIMER}`),
+      headers2.map(csvEscapeCell).join(","),
+      ...list.map(
+        (r) => [
+          r.documentType,
+          r.invoiceNumber,
+          r.issueDate.slice(0, 10),
+          r.financialYear,
+          r.sourceType,
+          r.customerName,
+          r.customerGstin,
+          r.placeOfSupply,
+          r.placeOfSupplyCode,
+          r.taxableAmount.toFixed(2),
+          r.cgstAmount.toFixed(2),
+          r.sgstAmount.toFixed(2),
+          r.igstAmount.toFixed(2),
+          r.totalGstAmount.toFixed(2),
+          r.totalAmount.toFixed(2),
+          r.status
+        ].map(csvEscapeCell).join(",")
+      )
+    ];
+    return { filename: `nexra3d_${reportType}_sales_${stamp}.csv`, content: lines2.join("\r\n") };
+  }
+  const reg = await getGstSalesRegister(filters);
+  const headers = ["Document Type", "Document No", "Date", "FY", "Source", "Verification", "Order Ref", "Original Invoice", "Supply Type", "Customer Name", "GSTIN", "Place of Supply", "State Code", "Reverses GST", "Status", "Taxable Value", "CGST", "SGST", "IGST", "Total GST", "Total Amount"];
+  const lines = [
+    csvEscapeCell(`DISCLAIMER: ${GST_REPORT_DISCLAIMER}`),
+    headers.map(csvEscapeCell).join(","),
+    ...reg.rows.map(
+      (r) => [
+        r.documentType,
+        r.documentNumber,
+        r.issueDate.slice(0, 10),
+        r.financialYear,
+        r.sourceType,
+        r.paymentVerificationSource,
+        r.referenceId,
+        r.originalInvoiceNumber,
+        r.supplyType,
+        r.customerName,
+        r.customerGstin,
+        r.placeOfSupply,
+        r.placeOfSupplyCode,
+        r.reversesGst ? "YES" : "NO",
+        r.status,
+        r.taxableAmount.toFixed(2),
+        r.cgstAmount.toFixed(2),
+        r.sgstAmount.toFixed(2),
+        r.igstAmount.toFixed(2),
+        r.totalGstAmount.toFixed(2),
+        r.totalAmount.toFixed(2)
+      ].map(csvEscapeCell).join(",")
+    )
+  ];
+  return { filename: `nexra3d_gst_sales_register_${stamp}.csv`, content: lines.join("\r\n") };
+}
+function styleHeaderRow(sheet, colorHex = "FF0F172A") {
+  const row = sheet.getRow(1);
+  row.font = { bold: true, color: { argb: "FFFFFFFF" }, size: 10 };
+  row.fill = { type: "pattern", pattern: "solid", fgColor: { argb: colorHex } };
+  row.alignment = { vertical: "middle", horizontal: "left" };
+  row.height = 24;
+  sheet.views = [{ state: "frozen", ySplit: 1 }];
+}
+async function exportGstReportExcel(filters = {}) {
+  const [salesReg, hsnReport, splitReport] = await Promise.all([
+    getGstSalesRegister(filters),
+    getHsnSummaryReport(filters),
+    getB2bB2cReport(filters)
+  ]);
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = "NEXRA 3D GST Billing System";
+  workbook.created = /* @__PURE__ */ new Date();
+  const wsSales = workbook.addWorksheet("Sales Register");
+  wsSales.columns = [
+    { header: "Doc Type", key: "documentType", width: 24 },
+    { header: "Document No", key: "documentNumber", width: 20 },
+    { header: "Date", key: "issueDate", width: 14 },
+    { header: "FY", key: "financialYear", width: 10 },
+    { header: "Source", key: "sourceType", width: 15 },
+    { header: "Verification", key: "paymentVerificationSource", width: 18 },
+    { header: "Supply Type", key: "supplyType", width: 11 },
+    { header: "Customer Name", key: "customerName", width: 26 },
+    { header: "Customer GSTIN", key: "customerGstin", width: 20 },
+    { header: "Place of Supply", key: "placeOfSupply", width: 18 },
+    { header: "Original Invoice", key: "originalInvoiceNumber", width: 20 },
+    { header: "Reverses GST", key: "reversesGstLabel", width: 12 },
+    { header: "Status", key: "status", width: 16 },
+    { header: "Taxable Value", key: "taxableAmount", width: 15 },
+    { header: "CGST", key: "cgstAmount", width: 13 },
+    { header: "SGST", key: "sgstAmount", width: 13 },
+    { header: "IGST", key: "igstAmount", width: 13 },
+    { header: "Total GST", key: "totalGstAmount", width: 14 },
+    { header: "Total Amount", key: "totalAmount", width: 16 }
+  ];
+  styleHeaderRow(wsSales, "FF0F172A");
+  for (const r of salesReg.rows) {
+    wsSales.addRow({
+      ...r,
+      issueDate: r.issueDate.slice(0, 10),
+      reversesGstLabel: r.reversesGst ? "YES" : "NO"
+    });
+  }
+  const totalsRow = wsSales.addRow({
+    documentType: "NET TOTAL",
+    taxableAmount: salesReg.totals.netTaxableAmount,
+    cgstAmount: salesReg.totals.netCgstAmount,
+    sgstAmount: salesReg.totals.netSgstAmount,
+    igstAmount: salesReg.totals.netIgstAmount,
+    totalGstAmount: salesReg.totals.netTotalGstAmount,
+    totalAmount: salesReg.totals.netTotalAmount
+  });
+  totalsRow.font = { bold: true };
+  totalsRow.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE2E8F0" } };
+  if (salesReg.totals.commercialCreditNoteTotalAmount > 0) {
+    const commRow = wsSales.addRow({
+      documentType: "COMMERCIAL CN (NO GST REV)",
+      totalAmount: -salesReg.totals.commercialCreditNoteTotalAmount
+    });
+    commRow.font = { italic: true, color: { argb: "FF9A3412" } };
+  }
+  const wsHsn = workbook.addWorksheet("HSN-SAC Summary");
+  wsHsn.columns = [
+    { header: "HSN/SAC Code", key: "hsnSacCode", width: 16 },
+    { header: "Description", key: "description", width: 32 },
+    { header: "UQC", key: "uqc", width: 9 },
+    { header: "GST Rate (%)", key: "gstRate", width: 13 },
+    { header: "Net Qty", key: "totalQuantity", width: 11 },
+    { header: "Taxable Value", key: "taxableAmount", width: 16 },
+    { header: "CGST", key: "cgstAmount", width: 13 },
+    { header: "SGST", key: "sgstAmount", width: 13 },
+    { header: "IGST", key: "igstAmount", width: 13 },
+    { header: "Total GST", key: "totalGstAmount", width: 14 },
+    { header: "Total Value", key: "totalValue", width: 16 }
+  ];
+  styleHeaderRow(wsHsn, "FF4F46E5");
+  for (const r of hsnReport.rows) {
+    wsHsn.addRow(r);
+  }
+  const hsnTotalsRow = wsHsn.addRow({
+    hsnSacCode: "TOTAL",
+    totalQuantity: hsnReport.totals.totalQuantity,
+    taxableAmount: hsnReport.totals.taxableAmount,
+    cgstAmount: hsnReport.totals.cgstAmount,
+    sgstAmount: hsnReport.totals.sgstAmount,
+    igstAmount: hsnReport.totals.igstAmount,
+    totalGstAmount: hsnReport.totals.totalGstAmount,
+    totalValue: hsnReport.totals.totalValue
+  });
+  hsnTotalsRow.font = { bold: true };
+  const wsB2b = workbook.addWorksheet("B2B Invoices");
+  wsB2b.columns = [
+    { header: "Doc Type", key: "documentType", width: 22 },
+    { header: "Invoice No", key: "invoiceNumber", width: 20 },
+    { header: "Date", key: "issueDate", width: 14 },
+    { header: "Customer / Legal Name", key: "customerName", width: 26 },
+    { header: "GSTIN", key: "customerGstin", width: 20 },
+    { header: "Place of Supply", key: "placeOfSupply", width: 18 },
+    { header: "Taxable Value", key: "taxableAmount", width: 15 },
+    { header: "CGST", key: "cgstAmount", width: 13 },
+    { header: "SGST", key: "sgstAmount", width: 13 },
+    { header: "IGST", key: "igstAmount", width: 13 },
+    { header: "Total GST", key: "totalGstAmount", width: 14 },
+    { header: "Invoice Total", key: "totalAmount", width: 16 }
+  ];
+  styleHeaderRow(wsB2b, "FF065F46");
+  for (const r of splitReport.b2b.invoices) {
+    wsB2b.addRow({ ...r, issueDate: r.issueDate.slice(0, 10) });
+  }
+  const wsB2c = workbook.addWorksheet("B2C Invoices");
+  wsB2c.columns = [
+    { header: "Doc Type", key: "documentType", width: 22 },
+    { header: "Invoice No", key: "invoiceNumber", width: 20 },
+    { header: "Date", key: "issueDate", width: 14 },
+    { header: "Customer Name", key: "customerName", width: 26 },
+    { header: "Place of Supply", key: "placeOfSupply", width: 18 },
+    { header: "Taxable Value", key: "taxableAmount", width: 15 },
+    { header: "CGST", key: "cgstAmount", width: 13 },
+    { header: "SGST", key: "sgstAmount", width: 13 },
+    { header: "IGST", key: "igstAmount", width: 13 },
+    { header: "Total GST", key: "totalGstAmount", width: 14 },
+    { header: "Invoice Total", key: "totalAmount", width: 16 }
+  ];
+  styleHeaderRow(wsB2c, "FF334155");
+  for (const r of splitReport.b2c.invoices) {
+    wsB2c.addRow({ ...r, issueDate: r.issueDate.slice(0, 10) });
+  }
+  const wsNotes = workbook.addWorksheet("Compliance Notes");
+  wsNotes.columns = [
+    { header: "Topic", key: "topic", width: 26 },
+    { header: "Details", key: "details", width: 88 }
+  ];
+  styleHeaderRow(wsNotes, "FF475569");
+  wsNotes.addRow({ topic: "Statutory Disclaimer", details: GST_REPORT_DISCLAIMER });
+  wsNotes.addRow({ topic: "Generated At (ISO)", details: (/* @__PURE__ */ new Date()).toISOString() });
+  wsNotes.addRow({ topic: "Applied Filters", details: JSON.stringify(filters) });
+  wsNotes.addRow({
+    topic: "Commercial Credit Notes",
+    details: "Commercial credit notes adjust commercial revenue totals only and are excluded from GST tax reversal totals."
+  });
+  const arrBuf = await workbook.xlsx.writeBuffer();
+  const stamp = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  return { filename: `nexra3d_gst_reports_${stamp}.xlsx`, buffer: Buffer.from(arrBuf) };
+}
+
+// src/lib/securityLogger.ts
+var MAX_LOG_ENTRIES = 1e3;
+var auditLogBuffer = [];
+var ipProfiles = /* @__PURE__ */ new Map();
+var cleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [ip, profile] of ipProfiles.entries()) {
+    if (now - profile.lastWindowReset > 15 * 60 * 1e3) {
+      ipProfiles.delete(ip);
+    }
+  }
+}, 15 * 60 * 1e3);
+if (cleanupTimer.unref) cleanupTimer.unref();
+function maskSensitiveData(data) {
+  if (!data) return data;
+  if (typeof data === "string") {
+    if (data.startsWith("ey") && data.includes(".")) {
+      return `${data.substring(0, 10)}...[MASKED_JWT]`;
+    }
+    if (data.length > 20 && /^[a-zA-Z0-9_-]+$/.test(data)) {
+      return `${data.substring(0, 4)}...[MASKED_KEY]`;
+    }
+    return data;
+  }
+  if (typeof data !== "object") return data;
+  if (Array.isArray(data)) {
+    return data.map(maskSensitiveData);
+  }
+  const masked = {};
+  const sensitiveKeys = [
+    "password",
+    "newpassword",
+    "oldpassword",
+    "confirmpassword",
+    "token",
+    "accesstoken",
+    "refreshtoken",
+    "jwt",
+    "secret",
+    "apikey",
+    "key",
+    "cashfree_signature",
+    "x_webhook_signature",
+    "razorpay_signature",
+    "cvv",
+    "cardnumber",
+    "database_url",
+    "direct_url",
+    "cookie",
+    "authorization"
+  ];
+  for (const [k, v] of Object.entries(data)) {
+    const lowerKey = k.toLowerCase().replace(/[-_]/g, "");
+    if (sensitiveKeys.some((sk) => lowerKey.includes(sk))) {
+      masked[k] = "[REDACTED_SECRET]";
+    } else {
+      masked[k] = maskSensitiveData(v);
+    }
+  }
+  return masked;
+}
+function recordSecurityEvent(event) {
+  const securityEvent = {
+    id: `sec_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    ...event,
+    details: event.details ? maskSensitiveData(event.details) : void 0
+  };
+  auditLogBuffer.unshift(securityEvent);
+  if (auditLogBuffer.length > MAX_LOG_ENTRIES) {
+    auditLogBuffer.pop();
+  }
+  const logPrefix = `[SECURITY][${securityEvent.level}][${securityEvent.type}]`;
+  const ipInfo = securityEvent.ip ? `[IP: ${securityEvent.ip}]` : "";
+  const user = securityEvent.userEmail ? `[User: ${securityEvent.userEmail}]` : "";
+  const path6 = securityEvent.path ? `[Path: ${securityEvent.method || "GET"} ${securityEvent.path}]` : "";
+  if (securityEvent.level === "ERROR" || securityEvent.level === "SECURITY_ALERT") {
+    console.error(`${logPrefix}${ipInfo}${user}${path6} ${securityEvent.message}`, securityEvent.details || "");
+  } else if (securityEvent.level === "WARN") {
+    console.warn(`${logPrefix}${ipInfo}${user}${path6} ${securityEvent.message}`, securityEvent.details || "");
+  } else {
+    console.log(`${logPrefix}${ipInfo}${user}${path6} ${securityEvent.message}`);
+  }
+  return securityEvent;
 }
 
 // src/lib/authSecurity.ts
-import crypto2 from "crypto";
+import crypto5 from "crypto";
 import bcrypt2 from "bcryptjs";
 import jwt from "jsonwebtoken";
 var KNOWN_INSECURE_SECRETS = /* @__PURE__ */ new Set([
@@ -7159,16 +11422,16 @@ function resolveJwtSecret() {
   }
   if (isProduction && !RAW_JWT_SECRET) {
     console.warn("[SECURITY NOTICE] JWT_SECRET is not configured in production environment. Generating a 256-bit cryptographically secure ephemeral secret for this process.");
-    return crypto2.randomBytes(32).toString("hex");
+    return crypto5.randomBytes(32).toString("hex");
   }
   if (isWeak) {
-    return crypto2.randomBytes(32).toString("hex");
+    return crypto5.randomBytes(32).toString("hex");
   }
   return RAW_JWT_SECRET.trim();
 }
 var JWT_SECRET = resolveJwtSecret();
 var revokedTokens = /* @__PURE__ */ new Map();
-var cleanupTimer = setInterval(() => {
+var cleanupTimer2 = setInterval(() => {
   const now = Date.now();
   for (const [token, expiry] of revokedTokens.entries()) {
     if (expiry < now) {
@@ -7176,7 +11439,7 @@ var cleanupTimer = setInterval(() => {
     }
   }
 }, 30 * 60 * 1e3);
-if (cleanupTimer.unref) cleanupTimer.unref();
+if (cleanupTimer2.unref) cleanupTimer2.unref();
 function revokeToken(token, expiryMs = 24 * 60 * 60 * 1e3) {
   if (!token) return;
   const hash = hashToken(token);
@@ -7194,7 +11457,7 @@ function isTokenRevoked(token) {
   return true;
 }
 function hashToken(token) {
-  return crypto2.createHash("sha256").update(token).digest("hex");
+  return crypto5.createHash("sha256").update(token).digest("hex");
 }
 var InMemoryRateLimiter = class {
   constructor(options) {
@@ -7326,92 +11589,6 @@ function validateRasterImageBuffer(buffer) {
     return { valid: true };
   }
   return { valid: false, reason: "File content signature does not match any allowed raster image format (JPEG, PNG, WEBP, GIF, AVIF)." };
-}
-
-// src/lib/securityLogger.ts
-var MAX_LOG_ENTRIES = 1e3;
-var auditLogBuffer = [];
-var ipProfiles = /* @__PURE__ */ new Map();
-var cleanupTimer2 = setInterval(() => {
-  const now = Date.now();
-  for (const [ip, profile] of ipProfiles.entries()) {
-    if (now - profile.lastWindowReset > 15 * 60 * 1e3) {
-      ipProfiles.delete(ip);
-    }
-  }
-}, 15 * 60 * 1e3);
-if (cleanupTimer2.unref) cleanupTimer2.unref();
-function maskSensitiveData(data) {
-  if (!data) return data;
-  if (typeof data === "string") {
-    if (data.startsWith("ey") && data.includes(".")) {
-      return `${data.substring(0, 10)}...[MASKED_JWT]`;
-    }
-    if (data.length > 20 && /^[a-zA-Z0-9_-]+$/.test(data)) {
-      return `${data.substring(0, 4)}...[MASKED_KEY]`;
-    }
-    return data;
-  }
-  if (typeof data !== "object") return data;
-  if (Array.isArray(data)) {
-    return data.map(maskSensitiveData);
-  }
-  const masked = {};
-  const sensitiveKeys = [
-    "password",
-    "newpassword",
-    "oldpassword",
-    "confirmpassword",
-    "token",
-    "accesstoken",
-    "refreshtoken",
-    "jwt",
-    "secret",
-    "apikey",
-    "key",
-    "cashfree_signature",
-    "x_webhook_signature",
-    "razorpay_signature",
-    "cvv",
-    "cardnumber",
-    "database_url",
-    "direct_url",
-    "cookie",
-    "authorization"
-  ];
-  for (const [k, v] of Object.entries(data)) {
-    const lowerKey = k.toLowerCase().replace(/[-_]/g, "");
-    if (sensitiveKeys.some((sk) => lowerKey.includes(sk))) {
-      masked[k] = "[REDACTED_SECRET]";
-    } else {
-      masked[k] = maskSensitiveData(v);
-    }
-  }
-  return masked;
-}
-function recordSecurityEvent(event) {
-  const securityEvent = {
-    id: `sec_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
-    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-    ...event,
-    details: event.details ? maskSensitiveData(event.details) : void 0
-  };
-  auditLogBuffer.unshift(securityEvent);
-  if (auditLogBuffer.length > MAX_LOG_ENTRIES) {
-    auditLogBuffer.pop();
-  }
-  const logPrefix = `[SECURITY][${securityEvent.level}][${securityEvent.type}]`;
-  const ipInfo = securityEvent.ip ? `[IP: ${securityEvent.ip}]` : "";
-  const user = securityEvent.userEmail ? `[User: ${securityEvent.userEmail}]` : "";
-  const path4 = securityEvent.path ? `[Path: ${securityEvent.method || "GET"} ${securityEvent.path}]` : "";
-  if (securityEvent.level === "ERROR" || securityEvent.level === "SECURITY_ALERT") {
-    console.error(`${logPrefix}${ipInfo}${user}${path4} ${securityEvent.message}`, securityEvent.details || "");
-  } else if (securityEvent.level === "WARN") {
-    console.warn(`${logPrefix}${ipInfo}${user}${path4} ${securityEvent.message}`, securityEvent.details || "");
-  } else {
-    console.log(`${logPrefix}${ipInfo}${user}${path4} ${securityEvent.message}`);
-  }
-  return securityEvent;
 }
 
 // src/lib/abuseProtection.ts
@@ -7704,6 +11881,81 @@ var uploadRateLimiter = new AdvancedRateLimiter({
   message: "Upload frequency limit exceeded. Please wait before uploading more files."
 });
 
+// src/lib/pagination.ts
+function encodeCursor(payload) {
+  const normalized = {
+    id: payload.id,
+    createdAt: payload.createdAt instanceof Date ? payload.createdAt.toISOString() : payload.createdAt
+  };
+  return Buffer.from(JSON.stringify(normalized)).toString("base64url");
+}
+function decodeCursor(cursorStr) {
+  if (!cursorStr || typeof cursorStr !== "string") return null;
+  try {
+    const raw = Buffer.from(cursorStr.trim(), "base64url").toString("utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && parsed.id) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    if (cursorStr.trim().length > 0 && !cursorStr.includes("{")) {
+      return { id: cursorStr.trim() };
+    }
+    return null;
+  }
+}
+function parseOffsetPagination(query, defaultLimit = 20, maxLimit = 100) {
+  const rawPage = query?.page ?? query?.p;
+  const rawLimit = query?.limit ?? query?.pageSize ?? query?.perPage;
+  const page = Math.max(parseInt(String(rawPage || 1), 10) || 1, 1);
+  const limit = Math.min(Math.max(parseInt(String(rawLimit || defaultLimit), 10) || defaultLimit, 1), maxLimit);
+  const skip = (page - 1) * limit;
+  return { page, limit, skip };
+}
+function parseCursorPagination(query, defaultLimit = 20, maxLimit = 100) {
+  const rawLimit = query?.limit ?? query?.pageSize ?? query?.perPage;
+  const limit = Math.min(Math.max(parseInt(String(rawLimit || defaultLimit), 10) || defaultLimit, 1), maxLimit);
+  const cursor = query?.cursor ? String(query.cursor) : void 0;
+  const decoded = decodeCursor(cursor);
+  const page = Math.max(parseInt(String(query?.page || 1), 10) || 1, 1);
+  return {
+    limit,
+    cursor,
+    decoded,
+    page
+  };
+}
+function buildPaginationMeta({
+  total,
+  page,
+  limit,
+  hasMore,
+  nextCursor = null,
+  prevCursor = null
+}) {
+  const totalPages = Math.max(Math.ceil(total / limit), 1);
+  return {
+    total,
+    page,
+    limit,
+    totalPages,
+    hasMore,
+    nextCursor: nextCursor || null,
+    prevCursor: prevCursor || null
+  };
+}
+function setPaginationHeaders(res, meta) {
+  res.setHeader("X-Total-Count", String(meta.total));
+  res.setHeader("X-Page", String(meta.page));
+  res.setHeader("X-Limit", String(meta.limit));
+  res.setHeader("X-Total-Pages", String(meta.totalPages));
+  res.setHeader("X-Has-More", String(meta.hasMore));
+  if (meta.nextCursor) {
+    res.setHeader("X-Next-Cursor", meta.nextCursor);
+  }
+}
+
 // app.ts
 var BCRYPT_SALT_ROUNDS = process.env.NODE_ENV === "test" || process.env.VITEST ? 1 : 10;
 var keyLockQueues = /* @__PURE__ */ new Map();
@@ -7737,6 +11989,12 @@ function isCashfreeAmountMatching(paidRupees, expectedRupees, requirePresent = f
   }
   return rupeesToPaise(n) === rupeesToPaise(expectedRupees);
 }
+var guestInvoiceRateLimiter = new AdvancedRateLimiter({
+  name: "guest_invoice_access",
+  windowMs: 60 * 1e3,
+  maxAttempts: 20,
+  message: "Too many invoice access requests. Please wait a minute and try again."
+});
 var upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024 },
@@ -7753,7 +12011,7 @@ var upload = multer({
       "image/heif"
     ];
     const mime = (file.mimetype || "").toLowerCase().trim();
-    const ext = path3.extname(file.originalname || "").toLowerCase();
+    const ext = path5.extname(file.originalname || "").toLowerCase();
     const disallowedExts = [".svg", ".svgz", ".html", ".htm", ".xml", ".js", ".php", ".sh"];
     if (disallowedExts.includes(ext) || mime.includes("svg") || mime.includes("xml") || mime.includes("html")) {
       return cb(new Error("Vector formats (SVG) and script files are strictly prohibited."));
@@ -7811,6 +12069,16 @@ function formatPrismaProductResponse(p) {
     mrp: mrpNum,
     discountPercentage: Number(p.discountPercentage) || 0,
     taxPercentage: Number(p.taxPercentage) || 0,
+    hsnSacId: p.hsnSacId || null,
+    hsnSacCode: p.hsnSacCode || p.hsnSac?.code || null,
+    gstMode: p.gstMode || null,
+    hsnSac: p.hsnSac ? {
+      id: p.hsnSac.id,
+      code: p.hsnSac.code,
+      codeType: p.hsnSac.codeType,
+      description: p.hsnSac.description,
+      gstRate: Number(p.hsnSac.gstRate || 0)
+    } : null,
     stockQuantity: stockQty,
     stock: stockQty,
     lowStockThreshold: p.lowStockThreshold ?? 5,
@@ -9182,8 +13450,8 @@ app.post("/api/auth/register", registrationRateLimiter.middleware(), async (req,
         error: "Maximum verification code attempts reached for this hour. Please try again later."
       });
     }
-    const rawOtp = String(crypto3.randomInt(1e5, 1e6));
-    const otpHash = crypto3.createHash("sha256").update(rawOtp).digest("hex");
+    const rawOtp = String(crypto6.randomInt(1e5, 1e6));
+    const otpHash = crypto6.createHash("sha256").update(rawOtp).digest("hex");
     const expiresAt = new Date(Date.now() + 10 * 60 * 1e3);
     await prisma.emailVerificationOTP.updateMany({
       where: { email: normalizedEmail, usedAt: null },
@@ -9305,8 +13573,8 @@ app.post("/api/auth/resend-otp", async (req, res) => {
         message: "Too many verification code requests. Please try again later."
       });
     }
-    const rawOtp = String(crypto3.randomInt(1e5, 1e6));
-    const otpHash = crypto3.createHash("sha256").update(rawOtp).digest("hex");
+    const rawOtp = String(crypto6.randomInt(1e5, 1e6));
+    const otpHash = crypto6.createHash("sha256").update(rawOtp).digest("hex");
     const expiresAt = new Date(Date.now() + 10 * 60 * 1e3);
     await prisma.emailVerificationOTP.updateMany({
       where: { email: normalizedEmail, usedAt: null },
@@ -9433,10 +13701,10 @@ app.post("/api/auth/verify-email-otp", async (req, res) => {
         message: "Too many failed attempts. Please request a new code."
       });
     }
-    const incomingHash = crypto3.createHash("sha256").update(cleanOtp).digest("hex");
+    const incomingHash = crypto6.createHash("sha256").update(cleanOtp).digest("hex");
     let isMatch = false;
     try {
-      isMatch = crypto3.timingSafeEqual(
+      isMatch = crypto6.timingSafeEqual(
         Buffer.from(incomingHash, "hex"),
         Buffer.from(otpRecord.otpHash, "hex")
       );
@@ -9953,7 +14221,7 @@ app.post("/api/privacy/delete-account", requireAuthMiddleware, async (req, res) 
           company: null,
           gst: null,
           avatar: null,
-          password: `ANONYMIZED_${crypto3.randomBytes(16).toString("hex")}`,
+          password: `ANONYMIZED_${crypto6.randomBytes(16).toString("hex")}`,
           emailVerified: false,
           marketingOptIn: false,
           analyticsOptIn: false,
@@ -10671,7 +14939,10 @@ app.post("/api/products", requireAdminMiddleware, async (req, res) => {
     height,
     seoTitle,
     seoDescription,
-    metaDescription
+    metaDescription,
+    hsnSacId,
+    hsnSacCode,
+    gstMode
   } = parseResult.data;
   try {
     const targetCategoryId = categoryId ? String(categoryId).trim() : null;
@@ -10684,6 +14955,26 @@ app.post("/api/products", requireAdminMiddleware, async (req, res) => {
     if (!categoryExists) {
       return res.status(400).json({ error: `Selected category ID '${targetCategoryId}' does not exist` });
     }
+    let resolvedHsnSacId = hsnSacId ? String(hsnSacId).trim() || null : null;
+    let resolvedHsnSacCode = hsnSacCode ? String(hsnSacCode).trim() || null : null;
+    let resolvedTaxPct = taxPercentage || 0;
+    if (resolvedHsnSacId) {
+      const hsnRec = await prisma.hsnSacMaster.findUnique({ where: { id: resolvedHsnSacId } }).catch(() => null);
+      if (!hsnRec) {
+        return res.status(400).json({ error: `Selected HSN/SAC ID '${resolvedHsnSacId}' does not exist.` });
+      }
+      resolvedHsnSacCode = hsnRec.code;
+      const taxWasExplicitlyProvided = req.body?.taxPercentage !== void 0 && req.body?.taxPercentage !== null && String(req.body?.taxPercentage).trim() !== "";
+      if (!taxWasExplicitlyProvided) {
+        resolvedTaxPct = Number(hsnRec.gstRate || 0);
+      }
+    } else if (resolvedHsnSacCode) {
+      const codeCheck = validateHsnSacCode(resolvedHsnSacCode);
+      if (!codeCheck.valid) {
+        return res.status(400).json({ error: codeCheck.error || "Invalid HSN/SAC code." });
+      }
+      resolvedHsnSacCode = codeCheck.normalized;
+    }
     const generatedSlug = slug || name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "") + "-" + Math.floor(Math.random() * 1e3);
     const newProduct = await prisma.product.create({
       data: {
@@ -10695,7 +14986,10 @@ app.post("/api/products", requireAdminMiddleware, async (req, res) => {
         price,
         mrp: mrp || price,
         discountPercentage: discountPercentage || 0,
-        taxPercentage: taxPercentage || 0,
+        taxPercentage: resolvedTaxPct,
+        hsnSacCode: resolvedHsnSacCode,
+        gstMode: gstMode || null,
+        ...resolvedHsnSacId ? { hsnSac: { connect: { id: resolvedHsnSacId } } } : {},
         stockQuantity: stockQuantity ?? 10,
         lowStockThreshold: lowStockThreshold ?? 5,
         category: {
@@ -10782,12 +15076,45 @@ app.put("/api/products/:id", requireAdminMiddleware, async (req, res) => {
     height,
     seoTitle,
     seoDescription,
-    metaDescription
+    metaDescription,
+    hsnSacId,
+    hsnSacCode,
+    gstMode
   } = parseResult.data;
   try {
     const existing = await prisma.product.findUnique({ where: { id } });
     if (!existing) {
       return res.status(404).json({ error: "Product not found" });
+    }
+    let nextHsnSacId = existing.hsnSacId ?? null;
+    let nextHsnSacCode = existing.hsnSacCode ?? null;
+    let nextTaxPercentage = taxPercentage !== void 0 ? taxPercentage : existing.taxPercentage;
+    if (hsnSacId !== void 0) {
+      if (!hsnSacId) {
+        nextHsnSacId = null;
+        if (hsnSacCode === void 0) nextHsnSacCode = null;
+      } else {
+        const hsnRec = await prisma.hsnSacMaster.findUnique({ where: { id: String(hsnSacId).trim() } }).catch(() => null);
+        if (!hsnRec) {
+          return res.status(400).json({ error: `Selected HSN/SAC ID '${hsnSacId}' does not exist.` });
+        }
+        nextHsnSacId = hsnRec.id;
+        nextHsnSacCode = hsnRec.code;
+        if (taxPercentage === void 0) {
+          nextTaxPercentage = Number(hsnRec.gstRate || 0);
+        }
+      }
+    }
+    if (hsnSacCode !== void 0) {
+      if (!hsnSacCode) {
+        nextHsnSacCode = null;
+      } else {
+        const codeCheck = validateHsnSacCode(hsnSacCode);
+        if (!codeCheck.valid) {
+          return res.status(400).json({ error: codeCheck.error || "Invalid HSN/SAC code." });
+        }
+        nextHsnSacCode = codeCheck.normalized;
+      }
     }
     let categoryData = void 0;
     if (categoryId !== void 0 && categoryId !== null && String(categoryId).trim() !== "") {
@@ -10811,7 +15138,10 @@ app.put("/api/products/:id", requireAdminMiddleware, async (req, res) => {
       price: price !== void 0 ? price : existing.price,
       mrp: mrp !== void 0 ? mrp : existing.mrp,
       discountPercentage: discountPercentage !== void 0 ? discountPercentage : existing.discountPercentage,
-      taxPercentage: taxPercentage !== void 0 ? taxPercentage : existing.taxPercentage,
+      taxPercentage: nextTaxPercentage,
+      hsnSacId: nextHsnSacId,
+      hsnSacCode: nextHsnSacCode,
+      gstMode: gstMode !== void 0 ? gstMode || null : existing.gstMode ?? null,
       stockQuantity: stockQuantity !== void 0 ? stockQuantity : existing.stockQuantity,
       lowStockThreshold: lowStockThreshold !== void 0 ? lowStockThreshold : existing.lowStockThreshold,
       weight: weight !== void 0 ? weight !== null ? Number(weight) : null : existing.weight,
@@ -11653,25 +15983,45 @@ app.get("/api/gst-settings", async (_req, res) => {
 });
 app.get("/api/admin/gst-settings", requireAdminMiddleware, async (_req, res) => {
   try {
-    const settings = await getEffectiveGstSettings();
-    return res.json(settings);
-  } catch {
-    return res.status(500).json({ error: "Failed to fetch GST settings" });
+    const [effective, company] = await Promise.all([
+      getEffectiveGstSettings(),
+      getCompanyGstSettings()
+    ]);
+    return res.json({
+      ...effective,
+      settings: company
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to fetch GST settings" });
   }
 });
 app.put("/api/admin/gst-settings", requireAdminMiddleware, async (req, res) => {
   try {
-    const requestedMode = String(req.body?.defaultPricingMode || "EXCLUSIVE").toUpperCase() === "INCLUSIVE" ? "INCLUSIVE" : "EXCLUSIVE";
-    const requestedState = String(req.body?.supplierState || getSupplierState()).trim() || getSupplierState();
+    const body = req.body || {};
+    const existingEffective = await getEffectiveGstSettings();
+    const requestedMode = body.defaultPricingMode !== void 0 || body.defaultGstMode !== void 0 ? String(body.defaultPricingMode ?? body.defaultGstMode).toUpperCase() === "INCLUSIVE" ? "INCLUSIVE" : "EXCLUSIVE" : existingEffective.defaultPricingMode;
+    const requestedState = String(body.supplierState ?? body.state ?? existingEffective.supplierState ?? getSupplierState()).trim() || getSupplierState();
+    const updatedCompany = await updateCompanyGstSettings(
+      {
+        ...body,
+        state: body.state ?? body.supplierState ?? void 0,
+        defaultGstMode: body.defaultGstMode ?? requestedMode
+      },
+      req.user?.email || req.user?.id
+    );
     const val = { defaultPricingMode: requestedMode, supplierState: requestedState };
     await prisma.siteSetting.upsert({
       where: { key: "gst_settings" },
       create: { key: "gst_settings", value: val },
       update: { value: val }
     });
-    return res.json(val);
+    return res.json({
+      ...val,
+      settings: updatedCompany,
+      message: "Company GST & invoice settings saved successfully."
+    });
   } catch (err) {
-    return res.status(500).json({ error: err?.message || "Failed to update GST settings" });
+    return res.status(400).json({ error: err?.message || "Failed to update GST settings" });
   }
 });
 app.post("/api/checkout/gst-preview", requireAuthMiddleware, async (req, res) => {
@@ -12266,6 +16616,8 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
         total,
         subtotal: total,
         taxPercentage: Number(p?.taxPercentage ?? 0),
+        hsnSacCode: p?.hsnSacCode || null,
+        itemGstMode: p?.gstMode || null,
         imageUrl: p.images && p.images[0]?.url || p.imageUrl || "",
         customizationImages: cartItemImages.length > 0 ? {
           create: cartItemImages.map((cImg, idx) => ({
@@ -12331,13 +16683,24 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
         });
       }
     }
+    const rawBillingType = String(req.body.customerBillingType || "B2C").toUpperCase();
+    const rawCustomerGstin = String(req.body.customerGstin || shippingAddressData?.gstin || "").trim();
+    const gstinCheck = validateGstin(rawCustomerGstin, { allowEmpty: rawBillingType !== "B2B" });
+    if (!gstinCheck.valid) {
+      return res.status(400).json({ error: gstinCheck.error || "Invalid customer GSTIN." });
+    }
+    const customerBillingType = rawBillingType === "B2B" || Boolean(gstinCheck.normalized) ? "B2B" : "B2C";
+    const customerLegalName = req.body.customerLegalName ? String(req.body.customerLegalName).trim() : shippingAddressData?.company || null;
+    const billingState = req.body.billingState ? String(req.body.billingState).trim() : shippingAddressData?.state || gstSettings.supplierState;
+    const billingPincode = req.body.billingPincode ? String(req.body.billingPincode).trim() : shippingAddressData?.postalCode || shippingAddressData?.pincode || null;
     const checkoutGst = calculateGstBreakdown({
       items: orderItemsData.map((item) => ({
         id: item.productId,
         name: item.productTitle || "Product",
         quantity: item.quantity,
         unitPrice: item.price,
-        gstRate: Number(item.taxPercentage ?? 0)
+        gstRate: Number(item.taxPercentage ?? 0),
+        pricingMode: item.itemGstMode === "INCLUSIVE" || item.itemGstMode === "EXCLUSIVE" ? item.itemGstMode : resolvedGstMode
       })),
       discountAmount,
       deliveryMethod: resolvedDeliveryMethod,
@@ -12347,7 +16710,18 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
       destinationState: isStorePickup ? gstSettings.supplierState : shippingAddressData?.state || gstSettings.supplierState,
       defaultPricingMode: resolvedGstMode
     });
-    const cleanOrderItemsData = orderItemsData.map(({ taxPercentage: _tp, ...rest }) => rest);
+    const cleanOrderItemsData = orderItemsData.map(({ taxPercentage, itemGstMode: _igm, ...rest }, idx) => {
+      const calcItem = checkoutGst.items[idx];
+      return {
+        ...rest,
+        gstRate: calcItem?.gstRate ?? Number(taxPercentage ?? 0),
+        taxableAmount: calcItem?.taxableAmount ?? rest.subtotal,
+        gstAmount: calcItem?.gstAmount ?? 0,
+        cgstAmount: calcItem?.cgstAmount ?? 0,
+        sgstAmount: calcItem?.sgstAmount ?? 0,
+        igstAmount: calcItem?.igstAmount ?? 0
+      };
+    });
     const taxAmount = checkoutGst.totalGstAmount;
     const totalAmount = checkoutGst.finalPayableAmount;
     console.log(`[Checkout] Delivery Method: ${resolvedDeliveryMethod} | POS: ${checkoutGst.placeOfSupplyState}`);
@@ -12445,6 +16819,11 @@ app.post("/api/checkout", requireAuthMiddleware, checkoutRateLimiter.middleware(
             sgstAmount: checkoutGst.sgstAmount,
             igstAmount: checkoutGst.igstAmount,
             deliveryGstAmount: checkoutGst.deliveryGstAmount,
+            customerBillingType,
+            customerLegalName,
+            customerGstin: gstinCheck.normalized || null,
+            billingState,
+            billingPincode,
             shippingProvider: selectedProvider,
             couponCode: couponCode || null,
             couponId: appliedCouponId || null,
@@ -12971,6 +17350,12 @@ var formatOrder = (o) => {
     sgstAmount: Number(o.sgstAmount ?? 0),
     igstAmount: Number(o.igstAmount ?? 0),
     deliveryGstAmount: Number(o.deliveryGstAmount ?? 0),
+    customerBillingType: o.customerBillingType || "B2C",
+    customerLegalName: o.customerLegalName || null,
+    customerGstin: o.customerGstin || null,
+    billingState: o.billingState || null,
+    billingPincode: o.billingPincode || null,
+    invoice: o.invoice ? sanitizeInvoiceForClient(o.invoice) : null,
     items,
     orderStatus: o.status,
     shippingProvider,
@@ -13497,7 +17882,7 @@ var handleCashfreeCreateOrder = async (req, res) => {
       }
       let claimToken = "";
       if (targetOrderId) {
-        claimToken = `cf_claim_${crypto3.randomUUID()}`;
+        claimToken = `cf_claim_${crypto6.randomUUID()}`;
         const claimFilter = currentGatewayOrderId && !currentGatewayOrderId.startsWith("cf_claim_") ? { OR: [{ razorpayOrderId: null }, { razorpayOrderId: currentGatewayOrderId }] } : { razorpayOrderId: null };
         const claimRes = await prisma.order.updateMany({
           where: {
@@ -13774,6 +18159,15 @@ var handleCashfreeVerifyPayment = async (req, res) => {
           sendNewOrderNotificationEmail(updatedOrder, "PAID").catch((e) => {
             console.error("[Payment Notification Email Failed]", e);
           });
+          enqueueAndAttemptInvoiceJob({
+            jobType: "ORDER_INVOICE",
+            orderId: updatedOrder.id,
+            trigger: "PAYMENT_VERIFIED",
+            paymentReference: verifiedPaymentId || effectiveCfOrderId,
+            publicOrigin: resolvePublicOrigin(req)
+          }).catch((e) => {
+            console.error("[Phase 2 Auto-Invoice Enqueue Failed - Verify Payment]", e?.message || e);
+          });
         }
       }
       return res.json({
@@ -13830,7 +18224,7 @@ app.post(["/api/payments/cashfree/webhook", "/api/webhooks/cashfree"], async (re
     const paidAmountRaw = paymentEntity?.payment_amount ?? orderEntity?.order_amount ?? linkEntity?.link_amount_paid ?? linkEntity?.link_amount ?? data?.amount ?? null;
     const paidAmountRupees = paidAmountRaw !== null && paidAmountRaw !== void 0 ? Number(paidAmountRaw) : null;
     const headerEventId = String(req.headers["x-webhook-id"] || req.body?.event_id || "").trim();
-    const deterministicDigest = crypto3.createHash("sha256").update(
+    const deterministicDigest = crypto6.createHash("sha256").update(
       `${eventType}|${cfOrderId || ""}|${cfLinkId || ""}|${cfLinkNumericId || ""}|${cfPaymentId || ""}|${paymentStatusStr}|${paidAmountRaw ?? ""}`
     ).digest("hex").slice(0, 32);
     const eventKey = headerEventId || `${eventType || "CF_EVENT"}_${cfPaymentId || cfOrderId || cfLinkId || "ANON"}_${deterministicDigest}`;
@@ -13895,6 +18289,15 @@ app.post(["/api/payments/cashfree/webhook", "/api/webhooks/cashfree"], async (re
                       await autoProcessShipment(updated.id, updated.shippingProvider);
                       sendNewOrderNotificationEmail(updated, "PAID").catch(() => {
                       });
+                      enqueueAndAttemptInvoiceJob({
+                        jobType: "ORDER_INVOICE",
+                        orderId: updated.id,
+                        trigger: "PAYMENT_VERIFIED",
+                        paymentReference: cfPaymentId || cfOrderId || void 0,
+                        publicOrigin: resolvePublicOrigin(req)
+                      }).catch((e) => {
+                        console.error("[Phase 2 Auto-Invoice Enqueue Failed - Webhook Order]", e?.message || e);
+                      });
                     }
                   }
                 }
@@ -13933,6 +18336,15 @@ app.post(["/api/payments/cashfree/webhook", "/api/webhooks/cashfree"], async (re
                     }
                   });
                   console.log(`[Cashfree Webhook] Custom order ${customOrder.id} marked as PAID via ${eventType}`);
+                  enqueueAndAttemptInvoiceJob({
+                    jobType: "CUSTOM_ORDER_INVOICE",
+                    customOrderId: customOrder.id,
+                    trigger: "PAYMENT_VERIFIED",
+                    paymentReference: cfPaymentId || cfOrderId || void 0,
+                    publicOrigin: resolvePublicOrigin(req)
+                  }).catch((e) => {
+                    console.error("[Phase 2 Auto-Invoice Enqueue Failed - Webhook CustomOrder]", e?.message || e);
+                  });
                 }
               });
             }
@@ -15471,6 +19883,14 @@ app.post("/api/admin/orders/:id/shipments", requireAdminMiddleware, async (req, 
       where: { id: order.id },
       data: { status: "SHIPPED" }
     });
+    enqueueAndAttemptInvoiceJob({
+      jobType: "ORDER_INVOICE",
+      orderId: order.id,
+      trigger: "ORDER_DISPATCHED",
+      publicOrigin: resolvePublicOrigin(req)
+    }).catch((e) => {
+      console.warn("[Phase 2 ON_DISPATCH Invoice Enqueue Warning]", e?.message || e);
+    });
     return res.status(201).json(shipment);
   } catch (err) {
     return res.status(500).json({ error: err.message || "Failed to create shipment" });
@@ -15646,7 +20066,7 @@ function canonicalizeCustomOrderPreviewPayload(payload) {
 function signCustomOrderPreviewPayload(payload, expiresAtMs) {
   const expMs = Number.isFinite(Number(expiresAtMs)) ? Number(expiresAtMs) : Date.now() + PREVIEW_APPROVAL_TTL_MS;
   const canonical = canonicalizeCustomOrderPreviewPayload(payload);
-  const sigHex = crypto3.createHmac("sha256", JWT_SECRET).update(`${expMs}:${canonical}`).digest("hex");
+  const sigHex = crypto6.createHmac("sha256", JWT_SECRET).update(`${expMs}:${canonical}`).digest("hex");
   return `${expMs}.${sigHex}`;
 }
 function verifyCustomOrderPreviewHash(payload, token) {
@@ -15663,10 +20083,10 @@ function verifyCustomOrderPreviewHash(payload, token) {
     return { valid: false, reason: "EXPIRED", expiresAtMs: expMs };
   }
   const canonical = canonicalizeCustomOrderPreviewPayload(payload);
-  const expectedSig = crypto3.createHmac("sha256", JWT_SECRET).update(`${expMs}:${canonical}`).digest("hex");
+  const expectedSig = crypto6.createHmac("sha256", JWT_SECRET).update(`${expMs}:${canonical}`).digest("hex");
   const providedBuf = Buffer.from(providedSig, "utf8");
   const expectedBuf = Buffer.from(expectedSig, "utf8");
-  if (providedBuf.length !== expectedBuf.length || !crypto3.timingSafeEqual(expectedBuf, providedBuf)) {
+  if (providedBuf.length !== expectedBuf.length || !crypto6.timingSafeEqual(expectedBuf, providedBuf)) {
     return { valid: false, reason: "MISMATCH", expiresAtMs: expMs };
   }
   return { valid: true, expiresAtMs: expMs };
@@ -15928,17 +20348,32 @@ app.post("/api/admin/custom-orders/preview", requireAdminMiddleware, async (req,
       deliveryCharges = shippingQuote.deliveryCharges;
       destinationState = state;
     }
+    const rawItemsJson = Array.isArray(body.itemsJson) ? body.itemsJson.filter((it) => it && String(it.name || "").trim() && Number(it.unitPrice) > 0) : [];
+    if (body.customerGstin) {
+      const gCheck = validateGstin(body.customerGstin, { allowEmpty: true });
+      if (!gCheck.valid) {
+        return res.status(400).json({ error: gCheck.error || "Invalid customer GSTIN." });
+      }
+    }
+    const lineItemsForGst = rawItemsJson.length > 0 ? rawItemsJson.map((it, idx) => ({
+      id: `custom-item-${idx}`,
+      name: String(it.name).trim(),
+      quantity: Math.max(1, Math.floor(Number(it.quantity || 1))),
+      unitPrice: Number(it.unitPrice),
+      gstRate: Number(it.gstRate ?? gstRate ?? 0),
+      pricingMode: String(it.pricingMode || gstMode).toUpperCase() === "INCLUSIVE" ? "INCLUSIVE" : "EXCLUSIVE"
+    })) : [
+      {
+        id: "custom-item",
+        name: customOrderName || description || "Custom Order",
+        quantity,
+        unitPrice,
+        gstRate,
+        pricingMode: gstMode
+      }
+    ];
     const gstBreakdown = calculateGstBreakdown({
-      items: [
-        {
-          id: "custom-item",
-          name: customOrderName || description || "Custom Order",
-          quantity,
-          unitPrice,
-          gstRate,
-          pricingMode: gstMode
-        }
-      ],
+      items: lineItemsForGst,
       discountAmount,
       deliveryMethod: deliveryType,
       deliveryCharges,
@@ -15956,6 +20391,11 @@ app.post("/api/admin/custom-orders/preview", requireAdminMiddleware, async (req,
       description: description || null,
       quantity,
       unitPrice,
+      hsnSacCode: body.hsnSacCode || null,
+      customerBillingType: String(body.customerBillingType || (body.customerGstin ? "B2B" : "B2C")).toUpperCase() === "B2B" ? "B2B" : "B2C",
+      customerLegalName: body.customerLegalName || null,
+      customerGstin: body.customerGstin ? String(body.customerGstin).trim().toUpperCase() : null,
+      itemsJson: rawItemsJson.length > 0 ? rawItemsJson : null,
       productSubtotal: gstBreakdown.productSubtotal,
       discountAmount: gstBreakdown.discountAmount,
       deliveryType,
@@ -16115,7 +20555,18 @@ app.post("/api/admin/custom-orders", requireAdminMiddleware, async (req, res) =>
       packageHeightCm,
       actualWeightKg,
       delhiveryServiceType,
-      sendNotifications
+      sendNotifications,
+      hsnSacId,
+      hsnSacCode,
+      customerBillingType,
+      customerLegalName,
+      customerGstin,
+      billingAddressLine1,
+      billingAddressLine2,
+      billingCity,
+      billingState,
+      billingPincode,
+      itemsJson
     } = body;
     if (!customerName || typeof customerName !== "string" || customerName.trim().length < 2) {
       return res.status(400).json({ error: "Customer Name is required (min 2 characters)." });
@@ -16198,17 +20649,32 @@ app.post("/api/admin/custom-orders", requireAdminMiddleware, async (req, res) =>
         deliveryCharges = shippingQuote.deliveryCharges;
         destinationState = cleanState;
       }
+      if (customerGstin) {
+        const gCheck = validateGstin(customerGstin, { allowEmpty: true });
+        if (!gCheck.valid) {
+          return res.status(400).json({ error: gCheck.error || "Invalid customer GSTIN." });
+        }
+      }
+      const parsedItemsJson = Array.isArray(itemsJson) ? itemsJson.filter((it) => it && String(it.name || "").trim() && Number(it.unitPrice) > 0) : [];
+      const lineItemsForCreate = parsedItemsJson.length > 0 ? parsedItemsJson.map((it, idx) => ({
+        id: `custom-item-${idx}`,
+        name: String(it.name).trim(),
+        quantity: Math.max(1, Math.floor(Number(it.quantity || 1))),
+        unitPrice: Number(it.unitPrice),
+        gstRate: Number(it.gstRate ?? gstRate ?? 0),
+        pricingMode: String(it.pricingMode || gstMode).toUpperCase() === "INCLUSIVE" ? "INCLUSIVE" : "EXCLUSIVE"
+      })) : [
+        {
+          id: "custom-item",
+          name: String(customOrderName || description || "Custom Order").trim(),
+          quantity: qty,
+          unitPrice,
+          gstRate,
+          pricingMode: gstMode
+        }
+      ];
       const gstCalc = calculateGstBreakdown({
-        items: [
-          {
-            id: "custom-item",
-            name: String(customOrderName || description || "Custom Order").trim(),
-            quantity: qty,
-            unitPrice,
-            gstRate,
-            pricingMode: gstMode
-          }
-        ],
+        items: lineItemsForCreate,
         discountAmount,
         deliveryMethod: normalizedDeliveryType,
         deliveryCharges,
@@ -16296,7 +20762,18 @@ app.post("/api/admin/custom-orders", requireAdminMiddleware, async (req, res) =>
         delhiveryEstimatedDays: normalizedDeliveryType === "HOME_DELIVERY" ? shippingQuote.estimatedDays : null,
         delhiveryEstimatedText: normalizedDeliveryType === "HOME_DELIVERY" ? shippingQuote.estimatedDeliveryText || null : null,
         previewApprovedAt: (/* @__PURE__ */ new Date()).toISOString(),
-        previewApprovalHash: String(previewApprovalHash)
+        previewApprovalHash: String(previewApprovalHash),
+        hsnSacId: hsnSacId ? String(hsnSacId).trim() : null,
+        hsnSacCode: hsnSacCode ? String(hsnSacCode).trim() : null,
+        customerBillingType: String(customerBillingType || (customerGstin ? "B2B" : "B2C")).toUpperCase() === "B2B" ? "B2B" : "B2C",
+        customerLegalName: customerLegalName ? String(customerLegalName).trim() : null,
+        customerGstin: customerGstin ? String(customerGstin).trim().toUpperCase() : null,
+        billingAddressLine1: billingAddressLine1 ? String(billingAddressLine1).trim() : null,
+        billingAddressLine2: billingAddressLine2 ? String(billingAddressLine2).trim() : null,
+        billingCity: billingCity ? String(billingCity).trim() : null,
+        billingState: billingState ? String(billingState).trim() : null,
+        billingPincode: billingPincode ? String(billingPincode).trim() : null,
+        itemsJson: Array.isArray(itemsJson) && itemsJson.length > 0 ? itemsJson : null
       };
     } else {
       const numAmount = Number(amount);
@@ -16321,7 +20798,18 @@ app.post("/api/admin/custom-orders", requireAdminMiddleware, async (req, res) =>
         deliveryCharges: 0,
         deliveryGstRate: 0,
         deliveryGstAmount: 0,
-        finalPayableAmount: numAmount
+        finalPayableAmount: numAmount,
+        hsnSacId: hsnSacId ? String(hsnSacId).trim() : null,
+        hsnSacCode: hsnSacCode ? String(hsnSacCode).trim() : null,
+        customerBillingType: String(customerBillingType || (customerGstin ? "B2B" : "B2C")).toUpperCase() === "B2B" ? "B2B" : "B2C",
+        customerLegalName: customerLegalName ? String(customerLegalName).trim() : null,
+        customerGstin: customerGstin ? String(customerGstin).trim().toUpperCase() : null,
+        billingAddressLine1: billingAddressLine1 ? String(billingAddressLine1).trim() : null,
+        billingAddressLine2: billingAddressLine2 ? String(billingAddressLine2).trim() : null,
+        billingCity: billingCity ? String(billingCity).trim() : null,
+        billingState: billingState ? String(billingState).trim() : null,
+        billingPincode: billingPincode ? String(billingPincode).trim() : null,
+        itemsJson: Array.isArray(itemsJson) && itemsJson.length > 0 ? itemsJson : null
       };
     }
     const submissionIdempotencyKey = !body.forceNew ? String(body.idempotencyKey || (previewApprovalHash ? `preview:${String(previewApprovalHash)}` : "")).trim() || null : body.idempotencyKey ? String(body.idempotencyKey).trim() : null;
@@ -16567,6 +21055,28 @@ app.get("/api/custom-orders/:id/checkout-session", async (req, res) => {
         paymentSessionId = sessionInfo.paymentSessionId;
       }
     }
+    if (currentStatus === "PAID") {
+      enqueueAndAttemptInvoiceJob({
+        jobType: "CUSTOM_ORDER_INVOICE",
+        customOrderId: order.id,
+        trigger: "PAYMENT_VERIFIED",
+        paymentReference: order.cashfreePaymentId || order.cashfreeOrderId || void 0,
+        publicOrigin: resolvePublicOrigin(req)
+      }).catch(() => {
+      });
+    }
+    let invoiceNumber = null;
+    let guestInvoiceDownloadUrl = null;
+    if (currentStatus === "PAID") {
+      const inv = await prisma.invoice.findUnique({ where: { customOrderId: order.id } }).catch(() => null);
+      if (inv && inv.status !== "VOID") {
+        invoiceNumber = inv.invoiceNumber;
+        const minted = await issueGuestInvoiceToken(inv.id, { ttlDays: 7, label: "CUSTOM_PAY_PAGE" }).catch(() => null);
+        if (minted?.rawToken) {
+          guestInvoiceDownloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, resolvePublicOrigin(req));
+        }
+      }
+    }
     const firstName = String(order.customerName || "Customer").trim().split(/\s+/)[0];
     return res.json({
       id: order.id,
@@ -16599,7 +21109,9 @@ app.get("/api/custom-orders/:id/checkout-session", async (req, res) => {
       isSimulated: Boolean(order.isSimulated),
       environment: cfg.environment,
       cashfreeOrderId: cfOrderCandidate.startsWith("cf_") ? cfOrderCandidate : null,
-      paymentSessionId: paymentSessionId || null
+      paymentSessionId: paymentSessionId || null,
+      invoiceNumber,
+      guestInvoiceDownloadUrl
     });
   } catch (err) {
     console.error("Error loading custom order checkout session:", err);
@@ -16640,11 +21152,31 @@ app.post("/api/custom-orders/:id/verify-payment", async (req, res) => {
             }
           });
           const updated = await prisma.customOrder.findUnique({ where: { id: order.id } });
+          await enqueueAndAttemptInvoiceJob({
+            jobType: "CUSTOM_ORDER_INVOICE",
+            customOrderId: order.id,
+            trigger: "PAYMENT_VERIFIED",
+            paymentReference: check.paymentId || order.cashfreeOrderId || void 0,
+            publicOrigin: resolvePublicOrigin(req)
+          }).catch(() => {
+          });
+          let invoiceNumber = null;
+          let guestInvoiceDownloadUrl = null;
+          const inv = await prisma.invoice.findUnique({ where: { customOrderId: order.id } }).catch(() => null);
+          if (inv && inv.status !== "VOID") {
+            invoiceNumber = inv.invoiceNumber;
+            const minted = await issueGuestInvoiceToken(inv.id, { ttlDays: 7, label: "CUSTOM_PAY_VERIFY" }).catch(() => null);
+            if (minted?.rawToken) {
+              guestInvoiceDownloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, resolvePublicOrigin(req));
+            }
+          }
           return res.json({
             isPaid: true,
             paymentStatus: "PAID",
             paidAt: updated?.paidAt || (/* @__PURE__ */ new Date()).toISOString(),
-            paymentId: check.paymentId || null
+            paymentId: check.paymentId || null,
+            invoiceNumber,
+            guestInvoiceDownloadUrl
           });
         }
       }
@@ -16698,6 +21230,15 @@ app.post("/api/admin/custom-orders/:id/verify-status", requireAdminMiddleware, a
           }
         });
         const updated = await prisma.customOrder.findUnique({ where: { id } });
+        enqueueAndAttemptInvoiceJob({
+          jobType: "CUSTOM_ORDER_INVOICE",
+          customOrderId: id,
+          trigger: "PAYMENT_VERIFIED",
+          paymentReference: paymentDetails?.paymentId || void 0,
+          publicOrigin: resolvePublicOrigin(req)
+        }).catch((e) => {
+          console.error("[Phase 2 Auto-Invoice Enqueue Failed - Custom Verify]", e?.message || e);
+        });
         return res.json({
           customOrder: updated,
           message: paymentDetails?.paymentId ? `Payment confirmed & verified via Cashfree! (Ref: ${paymentDetails.paymentId}) \u2705` : "Payment confirmed & verified via Cashfree! \u2705"
@@ -16981,19 +21522,111 @@ app.post("/api/admin/custom-orders/:id/cancel", requireAdminMiddleware, async (r
 app.post("/api/admin/custom-orders/:id/mark-paid", requireAdminMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
-    const order = await prisma.customOrder.findUnique({ where: { id } });
-    if (!order) {
-      return res.status(404).json({ error: "Custom order not found" });
+    const body = req.body || {};
+    const paymentMethod = String(body.paymentMethod || "").trim().toUpperCase();
+    const paymentReference = String(body.paymentReference || "").trim();
+    const reason = String(body.reason || "").trim();
+    const evidenceReference = body.evidenceReference ? String(body.evidenceReference).trim() : null;
+    const paymentDateRaw = body.paymentDate ? new Date(body.paymentDate) : /* @__PURE__ */ new Date();
+    const amountReceived = Number(body.amountReceived);
+    const allowedMethods = ["CASH", "UPI_OFFLINE", "BANK_TRANSFER", "NEFT_RTGS_IMPS", "CHEQUE", "CARD_POS", "OTHER"];
+    if (!paymentMethod || !allowedMethods.includes(paymentMethod)) {
+      return res.status(400).json({
+        error: `Valid paymentMethod is required (${allowedMethods.join(", ")}).`
+      });
     }
-    const updated = await prisma.customOrder.update({
-      where: { id },
-      data: {
-        paymentStatus: "PAID",
-        paidAt: (/* @__PURE__ */ new Date()).toISOString(),
-        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    if (!paymentReference || paymentReference.length < 3) {
+      return res.status(400).json({
+        error: "A paymentReference (receipt no / UTR / cheque no / UPI ref) is required for manual payment confirmation."
+      });
+    }
+    if (!reason || reason.length < 5) {
+      return res.status(400).json({
+        error: "A clear audit reason (minimum 5 characters) is required for manual payment confirmation."
+      });
+    }
+    if (isNaN(paymentDateRaw.getTime())) {
+      return res.status(400).json({ error: "Valid paymentDate is required." });
+    }
+    if (!Number.isFinite(amountReceived) || amountReceived <= 0) {
+      return res.status(400).json({ error: "Valid positive amountReceived (INR) is required." });
+    }
+    return await withKeyLock(`custom_pay_${id}`, async () => {
+      const order = await prisma.customOrder.findUnique({ where: { id } });
+      if (!order) {
+        return res.status(404).json({ error: "Custom order not found" });
       }
+      if (order.paymentStatus === "PAID") {
+        return res.status(409).json({
+          error: "Order is already marked as PAID (cannot overwrite settled Cashfree/manual payment record).",
+          paymentVerificationSource: order.paymentVerificationSource || "CASHFREE_VERIFIED"
+        });
+      }
+      const expectedAmount = Number(order.finalPayableAmount ?? order.amount ?? 0);
+      const expectedPaise = Math.round(expectedAmount * 100);
+      const receivedPaise = Math.round(amountReceived * 100);
+      if (expectedPaise !== receivedPaise) {
+        return res.status(400).json({
+          error: `Amount received (\u20B9${(receivedPaise / 100).toFixed(2)}) does not match exact order payable amount (\u20B9${(expectedPaise / 100).toFixed(2)}).`
+        });
+      }
+      const actorEmail = req.user?.email || req.user?.id || "ADMIN";
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const claim = await prisma.customOrder.updateMany({
+        where: { id, paymentStatus: { not: "PAID" } },
+        data: {
+          paymentStatus: "PAID",
+          paidAt: paymentDateRaw.toISOString(),
+          paymentVerificationSource: "MANUAL_OFFLINE",
+          manualPaymentMethod: paymentMethod,
+          manualPaymentReference: paymentReference,
+          manualPaymentAmount: amountReceived,
+          manualPaymentDate: paymentDateRaw.toISOString(),
+          manualPaymentReason: reason,
+          manualPaymentEvidence: evidenceReference,
+          manualConfirmedBy: actorEmail,
+          manualConfirmedAt: nowIso,
+          updatedAt: nowIso
+        }
+      });
+      if (!claim || Number(claim.count || 0) === 0) {
+        return res.status(409).json({
+          error: "Order was already settled concurrently (e.g., via Cashfree webhook)."
+        });
+      }
+      const updated = await prisma.customOrder.findUnique({ where: { id } });
+      await recordInvoiceAuditLog({
+        entityType: "CUSTOM_ORDER_PAYMENT",
+        entityId: id,
+        action: "MANUAL_MARK_PAID",
+        actorId: req.user?.id || null,
+        actorEmail: req.user?.email || null,
+        actorRole: req.user?.role || "ADMIN",
+        reason,
+        metadata: {
+          paymentVerificationSource: "MANUAL_OFFLINE",
+          paymentMethod,
+          paymentReference,
+          amountReceived,
+          paymentDate: paymentDateRaw.toISOString(),
+          evidenceReference
+        }
+      });
+      enqueueAndAttemptInvoiceJob({
+        jobType: "CUSTOM_ORDER_INVOICE",
+        customOrderId: id,
+        trigger: "PAYMENT_VERIFIED",
+        paymentReference,
+        publicOrigin: resolvePublicOrigin(req)
+      }).catch((e) => {
+        console.error("[Phase 2 Auto-Invoice Enqueue Failed - Mark Paid]", e?.message || e);
+      });
+      return res.json({
+        customOrder: updated,
+        paymentVerificationSource: "MANUAL_OFFLINE",
+        message: "Custom order manually marked as Paid (MANUAL_OFFLINE) with audit record \u2705"
+      });
     });
-    return res.json({ customOrder: updated, message: "Custom order marked as Paid \u2705" });
   } catch (err) {
     console.error("Error marking custom order as paid:", err);
     return res.status(500).json({ error: err.message || "Failed to mark custom order as paid" });
@@ -17996,6 +22629,16 @@ async function syncDelhiveryOrderStatus(existingOrder, tracking) {
   } catch (e) {
     console.warn(`[Delhivery Sync Warning] Failed updating Shipment for Order ${existingOrder.id}:`, e.message);
   }
+  if (targetOrderStatus === "SHIPPED") {
+    enqueueAndAttemptInvoiceJob({
+      jobType: "ORDER_INVOICE",
+      orderId: existingOrder.id,
+      trigger: "ORDER_DISPATCHED",
+      publicOrigin: process.env.APP_URL || process.env.PUBLIC_BASE_URL || "https://nexra3d.in"
+    }).catch((e) => {
+      console.warn("[Phase 2 ON_DISPATCH Invoice Enqueue Warning]", e?.message || e);
+    });
+  }
   if (isNowDelivered && !wasDeliveredBefore) {
     try {
       const custEmail = updatedOrder.shippingAddress?.email || updatedOrder.user?.email;
@@ -18467,6 +23110,570 @@ app.post("/api/shipping/cancel", requireAdminMiddleware, async (req, res) => {
     return res.json(cancelResult);
   } catch (err) {
     return res.status(500).json({ error: "Failed to cancel shipment", details: err.message });
+  }
+});
+app.post("/api/gst/validate-gstin", async (req, res) => {
+  const result = validateGstin(req.body?.gstin, { allowEmpty: false });
+  return res.status(result.valid ? 200 : 400).json(result);
+});
+app.get("/api/hsn-sac/active", requireAuthMiddleware, async (_req, res) => {
+  try {
+    const items = await prisma.hsnSacMaster.findMany({
+      where: { isActive: true },
+      orderBy: { code: "asc" }
+    });
+    return res.json({ items: (items || []).map((i) => ({ ...i, gstRate: Number(i.gstRate || 0), cessRate: Number(i.cessRate || 0) })) });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to fetch active HSN/SAC codes" });
+  }
+});
+app.get("/api/admin/hsn-sac", requireAdminMiddleware, async (_req, res) => {
+  try {
+    const items = await prisma.hsnSacMaster.findMany({ orderBy: { code: "asc" } });
+    return res.json({ items: (items || []).map((i) => ({ ...i, gstRate: Number(i.gstRate || 0), cessRate: Number(i.cessRate || 0) })) });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to fetch HSN/SAC master" });
+  }
+});
+app.post("/api/admin/hsn-sac", requireAdminMiddleware, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const settings = await getCompanyGstSettings();
+    const codeType = String(body.codeType || "HSN").toUpperCase() === "SAC" ? "SAC" : "HSN";
+    const check = validateHsnSacCode(body.code, codeType, {
+      turnoverInr: Number(settings.aggregateAnnualTurnoverInr || 0)
+    });
+    if (!check.valid) return res.status(400).json({ error: check.error });
+    const description = String(body.description || "").trim();
+    if (!description) return res.status(400).json({ error: "Description is required." });
+    const gstRate = Number(body.gstRate);
+    if (!Number.isFinite(gstRate) || gstRate < 0 || gstRate > 100) {
+      return res.status(400).json({ error: "GST rate must be between 0 and 100." });
+    }
+    const cessRate = Number(body.cessRate || 0);
+    const approvalStatus = ["DRAFT", "APPROVED", "SUPERSEDED"].includes(String(body.approvalStatus || "").toUpperCase()) ? String(body.approvalStatus).toUpperCase() : "DRAFT";
+    const effectiveFrom = body.effectiveFrom ? new Date(body.effectiveFrom) : null;
+    const effectiveTo = body.effectiveTo ? new Date(body.effectiveTo) : null;
+    const created = await prisma.hsnSacMaster.create({
+      data: {
+        code: check.normalized,
+        codeType,
+        description,
+        gstRate,
+        cessRate: Number.isFinite(cessRate) && cessRate >= 0 ? cessRate : 0,
+        defaultUnit: String(body.defaultUnit || (codeType === "SAC" ? "SER" : "NOS")).trim().toUpperCase(),
+        sourceReference: body.sourceReference ? String(body.sourceReference).trim() : null,
+        effectiveFrom: effectiveFrom && !isNaN(effectiveFrom.getTime()) ? effectiveFrom : null,
+        effectiveTo: effectiveTo && !isNaN(effectiveTo.getTime()) ? effectiveTo : null,
+        approvalStatus,
+        approvedBy: approvalStatus === "APPROVED" ? req.user?.email || "ADMIN" : null,
+        approvedAt: approvalStatus === "APPROVED" ? /* @__PURE__ */ new Date() : null,
+        rateHistoryJson: [{ gstRate, cessRate: Number.isFinite(cessRate) ? cessRate : 0, changedAt: (/* @__PURE__ */ new Date()).toISOString(), changedBy: req.user?.email || "ADMIN", sourceReference: body.sourceReference || null }],
+        isActive: body.isActive !== false
+      }
+    });
+    await recordInvoiceAuditLog({
+      entityType: "HSN_SAC",
+      entityId: created.id,
+      action: "CREATED",
+      actorId: req.user?.id || null,
+      actorEmail: req.user?.email || null,
+      afterJson: { code: created.code, codeType, gstRate, approvalStatus, sourceReference: created.sourceReference }
+    });
+    return res.status(201).json({
+      item: { ...created, gstRate: Number(created.gstRate), cessRate: Number(created.cessRate) },
+      warning: check.warning || null
+    });
+  } catch (err) {
+    if (err?.code === "P2002") {
+      return res.status(409).json({ error: "An HSN/SAC entry with this code already exists." });
+    }
+    return res.status(500).json({ error: err?.message || "Failed to create HSN/SAC code" });
+  }
+});
+app.put("/api/admin/hsn-sac/:id", requireAdminMiddleware, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = await prisma.hsnSacMaster.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: "HSN/SAC entry not found." });
+    const body = req.body || {};
+    const settings = await getCompanyGstSettings();
+    const codeType = body.codeType !== void 0 ? String(body.codeType).toUpperCase() === "SAC" ? "SAC" : "HSN" : existing.codeType;
+    let nextCode = existing.code;
+    let warning = null;
+    if (body.code !== void 0) {
+      const check = validateHsnSacCode(body.code, codeType, {
+        turnoverInr: Number(settings.aggregateAnnualTurnoverInr || 0)
+      });
+      if (!check.valid) return res.status(400).json({ error: check.error });
+      nextCode = check.normalized;
+      warning = check.warning || null;
+    }
+    const gstRate = body.gstRate !== void 0 ? Number(body.gstRate) : Number(existing.gstRate);
+    if (!Number.isFinite(gstRate) || gstRate < 0 || gstRate > 100) {
+      return res.status(400).json({ error: "GST rate must be between 0 and 100." });
+    }
+    const cessRate = body.cessRate !== void 0 ? Math.max(0, Number(body.cessRate) || 0) : Number(existing.cessRate || 0);
+    const approvalStatus = body.approvalStatus !== void 0 ? ["DRAFT", "APPROVED", "SUPERSEDED"].includes(String(body.approvalStatus).toUpperCase()) ? String(body.approvalStatus).toUpperCase() : existing.approvalStatus || "DRAFT" : existing.approvalStatus || "DRAFT";
+    const prevHistory = Array.isArray(existing.rateHistoryJson) ? existing.rateHistoryJson : [];
+    const rateChanged = gstRate !== Number(existing.gstRate) || cessRate !== Number(existing.cessRate || 0);
+    const nextHistory = rateChanged ? [...prevHistory, { gstRate, cessRate, changedAt: (/* @__PURE__ */ new Date()).toISOString(), changedBy: req.user?.email || "ADMIN", sourceReference: body.sourceReference || existing.sourceReference || null }] : prevHistory;
+    const effectiveFrom = body.effectiveFrom !== void 0 ? body.effectiveFrom ? new Date(body.effectiveFrom) : null : existing.effectiveFrom;
+    const effectiveTo = body.effectiveTo !== void 0 ? body.effectiveTo ? new Date(body.effectiveTo) : null : existing.effectiveTo;
+    const updated = await prisma.hsnSacMaster.update({
+      where: { id },
+      data: {
+        code: nextCode,
+        codeType,
+        description: body.description !== void 0 ? String(body.description).trim() : existing.description,
+        gstRate,
+        cessRate,
+        defaultUnit: body.defaultUnit !== void 0 ? String(body.defaultUnit).trim().toUpperCase() : existing.defaultUnit,
+        sourceReference: body.sourceReference !== void 0 ? String(body.sourceReference).trim() || null : existing.sourceReference,
+        effectiveFrom: effectiveFrom && !isNaN(new Date(effectiveFrom).getTime()) ? new Date(effectiveFrom) : null,
+        effectiveTo: effectiveTo && !isNaN(new Date(effectiveTo).getTime()) ? new Date(effectiveTo) : null,
+        approvalStatus,
+        approvedBy: approvalStatus === "APPROVED" ? existing.approvedBy || req.user?.email || "ADMIN" : existing.approvedBy,
+        approvedAt: approvalStatus === "APPROVED" ? existing.approvedAt || /* @__PURE__ */ new Date() : existing.approvedAt,
+        rateHistoryJson: nextHistory,
+        isActive: body.isActive !== void 0 ? Boolean(body.isActive) : existing.isActive
+      }
+    });
+    await recordInvoiceAuditLog({
+      entityType: "HSN_SAC",
+      entityId: id,
+      action: "UPDATED",
+      actorId: req.user?.id || null,
+      actorEmail: req.user?.email || null,
+      beforeJson: { code: existing.code, gstRate: Number(existing.gstRate), approvalStatus: existing.approvalStatus },
+      afterJson: { code: updated.code, gstRate, approvalStatus }
+    });
+    return res.json({ item: { ...updated, gstRate: Number(updated.gstRate), cessRate: Number(updated.cessRate) }, warning });
+  } catch (err) {
+    if (err?.code === "P2002") return res.status(409).json({ error: "Another HSN/SAC entry already uses this code." });
+    return res.status(500).json({ error: err?.message || "Failed to update HSN/SAC entry" });
+  }
+});
+app.delete("/api/admin/hsn-sac/:id", requireAdminMiddleware, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = await prisma.hsnSacMaster.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: "HSN/SAC entry not found." });
+    await prisma.hsnSacMaster.delete({ where: { id } });
+    await recordInvoiceAuditLog({
+      entityType: "HSN_SAC",
+      entityId: id,
+      action: "DELETED",
+      actorId: req.user?.id || null,
+      actorEmail: req.user?.email || null,
+      beforeJson: { code: existing.code, description: existing.description }
+    });
+    return res.json({ success: true, id });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to delete HSN/SAC entry" });
+  }
+});
+app.get("/api/admin/invoices", requireAdminMiddleware, async (req, res) => {
+  try {
+    const statusFilter = req.query.status ? String(req.query.status).toUpperCase() : "";
+    const supplyTypeFilter = req.query.supplyType ? String(req.query.supplyType).toUpperCase() : "";
+    const sourceTypeFilter = req.query.sourceType ? String(req.query.sourceType).toUpperCase() : "";
+    const fyFilter = req.query.financialYear ? String(req.query.financialYear).trim() : "";
+    const search = req.query.search ? String(req.query.search).trim().toLowerCase() : "";
+    const all = await prisma.invoice.findMany({
+      include: { items: true, creditNotes: true },
+      orderBy: { createdAt: "desc" }
+    }) || [];
+    const filtered = all.filter((inv) => {
+      if (statusFilter && statusFilter !== "ALL" && inv.status !== statusFilter) return false;
+      if (supplyTypeFilter && supplyTypeFilter !== "ALL" && inv.supplyType !== supplyTypeFilter) return false;
+      if (sourceTypeFilter && sourceTypeFilter !== "ALL" && inv.sourceType !== sourceTypeFilter) return false;
+      if (fyFilter && fyFilter !== "ALL" && inv.financialYear !== fyFilter) return false;
+      if (search) {
+        const cust = inv.customerSnapshot || {};
+        const hay = `${inv.invoiceNumber} ${inv.orderId || ""} ${inv.customOrderId || ""} ${cust.name || ""} ${cust.legalName || ""} ${cust.gstin || ""} ${cust.email || ""}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+    return res.json({
+      invoices: filtered.map(sanitizeInvoiceForClient),
+      total: filtered.length,
+      currentFinancialYear: getIndianFinancialYear()
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to fetch invoices" });
+  }
+});
+app.get("/api/admin/invoices/:id", requireAdminMiddleware, async (req, res) => {
+  try {
+    const inv = await prisma.invoice.findUnique({
+      where: { id: req.params.id },
+      include: { items: true, creditNotes: true }
+    });
+    if (!inv) return res.status(404).json({ error: "Invoice not found." });
+    return res.json({ invoice: sanitizeInvoiceForClient(inv) });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to load invoice" });
+  }
+});
+app.get("/api/admin/invoices/:id/pdf", requireAdminMiddleware, async (req, res) => {
+  try {
+    const inv = await prisma.invoice.findUnique({
+      where: { id: req.params.id },
+      include: { items: true, creditNotes: true }
+    });
+    if (!inv) return res.status(404).json({ error: "Invoice not found." });
+    const buffer = await getInvoicePdfBuffer(inv);
+    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_Invoice_${inv.invoiceNumber}.pdf`, inv.pdfSha256);
+    Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
+    return res.send(buffer);
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to download invoice PDF" });
+  }
+});
+app.post("/api/admin/invoices/generate-for-order/:orderId", requireAdminMiddleware, async (req, res) => {
+  try {
+    const result = await generateInvoiceForOrder(req.params.orderId, {
+      trigger: "ADMIN_MANUAL",
+      forceBypassTiming: true,
+      sendNotifications: req.body?.sendNotifications !== false,
+      publicOrigin: resolvePublicOrigin(req)
+    });
+    if (!result.invoice) {
+      return res.status(400).json({ error: result.skippedReason || "Could not generate invoice for this order." });
+    }
+    return res.status(result.created ? 201 : 200).json({
+      invoice: sanitizeInvoiceForClient(result.invoice),
+      created: result.created
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || "Failed to generate invoice" });
+  }
+});
+app.post("/api/admin/invoices/generate-for-custom-order/:customOrderId", requireAdminMiddleware, async (req, res) => {
+  try {
+    const result = await generateInvoiceForCustomOrder(req.params.customOrderId, {
+      trigger: "ADMIN_MANUAL",
+      forceBypassTiming: true,
+      sendNotifications: req.body?.sendNotifications !== false,
+      publicOrigin: resolvePublicOrigin(req)
+    });
+    if (!result.invoice) {
+      return res.status(400).json({ error: result.skippedReason || "Could not generate invoice for this custom order." });
+    }
+    return res.status(result.created ? 201 : 200).json({
+      invoice: sanitizeInvoiceForClient(result.invoice),
+      created: result.created
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || "Failed to generate custom order invoice" });
+  }
+});
+app.post("/api/admin/invoices/:id/resend-email", requireAdminMiddleware, async (req, res) => {
+  try {
+    const out = await resendInvoiceEmail(req.params.id, req.body?.email, resolvePublicOrigin(req));
+    return res.json({ invoice: sanitizeInvoiceForClient(out.invoice), result: out.result });
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || "Failed to resend invoice email" });
+  }
+});
+app.post("/api/admin/invoices/:id/resend-whatsapp", requireAdminMiddleware, async (req, res) => {
+  try {
+    const out = await resendInvoiceWhatsapp(req.params.id, resolvePublicOrigin(req));
+    return res.json({ invoice: sanitizeInvoiceForClient(out.invoice), result: out.result });
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || "Failed to resend invoice WhatsApp/SMS" });
+  }
+});
+app.post("/api/admin/invoices/:id/guest-link", requireAdminMiddleware, async (req, res) => {
+  try {
+    const inv = await prisma.invoice.findUnique({ where: { id: req.params.id } });
+    if (!inv) return res.status(404).json({ error: "Invoice not found." });
+    const ttlDays = Math.max(1, Math.min(90, Number(req.body?.ttlDays || 30) || 30));
+    const minted = await issueGuestInvoiceToken(inv.id, {
+      ttlDays,
+      label: String(req.body?.label || "ADMIN_GENERATED").slice(0, 60),
+      createdBy: req.user?.email || req.user?.id
+    });
+    const downloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, resolvePublicOrigin(req));
+    return res.status(201).json({
+      downloadUrl,
+      tokenId: minted.tokenRecord.id,
+      expiresAt: minted.expiresAt.toISOString(),
+      invoiceNumber: inv.invoiceNumber
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || "Failed to create guest invoice link" });
+  }
+});
+app.post("/api/admin/invoices/:id/revoke-tokens", requireAdminMiddleware, async (req, res) => {
+  try {
+    const out = await revokeInvoiceGuestTokens(req.params.id, req.user?.email || req.user?.id, req.body?.reason);
+    return res.json({ success: true, ...out });
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || "Failed to revoke invoice tokens" });
+  }
+});
+app.post("/api/admin/invoices/:id/void", requireAdminMiddleware, async (req, res) => {
+  try {
+    const updated = await voidInvoice(req.params.id, req.body?.reason, {
+      id: req.user?.id,
+      email: req.user?.email,
+      role: req.user?.role
+    });
+    return res.json({ invoice: sanitizeInvoiceForClient(updated) });
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || "Failed to void invoice" });
+  }
+});
+app.post("/api/admin/invoices/:id/credit-notes", requireAdminMiddleware, async (req, res) => {
+  try {
+    const cn = await generateCreditNoteForInvoice(req.params.id, {
+      reason: req.body?.reason || "REFUND",
+      reasonDetails: req.body?.reasonDetails,
+      creditNoteType: req.body?.creditNoteType,
+      items: Array.isArray(req.body?.items) ? req.body.items : void 0,
+      refundAmount: req.body?.refundAmount !== void 0 && req.body?.refundAmount !== "" ? Number(req.body.refundAmount) : void 0,
+      refundReference: req.body?.refundReference,
+      sendEmail: req.body?.sendEmail !== false,
+      createdBy: req.user?.email || req.user?.id
+    });
+    return res.status(201).json({ creditNote: sanitizeCreditNoteForClient(cn) });
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || "Failed to issue credit note" });
+  }
+});
+app.get("/api/admin/invoice-jobs", requireAdminMiddleware, async (_req, res) => {
+  try {
+    const jobs = await prisma.invoiceGenerationJob.findMany({ orderBy: { createdAt: "desc" }, take: 100 }) || [];
+    return res.json({ jobs });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to fetch invoice jobs" });
+  }
+});
+app.post("/api/admin/invoice-jobs/:id/retry", requireAdminMiddleware, async (req, res) => {
+  try {
+    const result = await retryInvoiceJob(req.params.id, req.user?.email || req.user?.id);
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err?.message || "Failed to retry invoice job" });
+  }
+});
+app.post("/api/admin/invoice-jobs/reconcile", requireAdminMiddleware, async (req, res) => {
+  try {
+    const out = await recoverStaleAndReconcilePaidOrders({ publicOrigin: resolvePublicOrigin(req) });
+    return res.json(out);
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to reconcile invoice jobs" });
+  }
+});
+app.post("/api/admin/invoice-jobs/process", requireAdminMiddleware, async (req, res) => {
+  try {
+    const out = await processDueInvoiceJobs({ limit: Number(req.body?.limit || 20) });
+    return res.json(out);
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to process due invoice jobs" });
+  }
+});
+app.get("/api/admin/invoice-audit-logs", requireAdminMiddleware, async (_req, res) => {
+  try {
+    const logs = await prisma.invoiceAuditLog.findMany({ orderBy: { createdAt: "desc" }, take: 150 }) || [];
+    return res.json({ logs });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to load invoice audit logs" });
+  }
+});
+app.get("/api/admin/credit-notes", requireAdminMiddleware, async (_req, res) => {
+  try {
+    const list = await prisma.creditNote.findMany({
+      include: { invoice: true },
+      orderBy: { createdAt: "desc" }
+    }) || [];
+    return res.json({
+      creditNotes: list.map((cn) => ({
+        ...sanitizeCreditNoteForClient(cn),
+        originalInvoiceNumber: cn.invoice?.invoiceNumber || null
+      }))
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to load credit notes" });
+  }
+});
+app.get("/api/admin/credit-notes/:id/pdf", requireAdminMiddleware, async (req, res) => {
+  try {
+    const cn = await prisma.creditNote.findUnique({ where: { id: req.params.id } });
+    if (!cn) return res.status(404).json({ error: "Credit note not found." });
+    const buffer = await getCreditNotePdfBuffer(cn);
+    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_CreditNote_${cn.creditNoteNumber}.pdf`, cn.pdfSha256);
+    Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
+    return res.send(buffer);
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to download credit note PDF" });
+  }
+});
+app.get("/api/invoices/my", requireAuthMiddleware, async (req, res) => {
+  try {
+    const list = await prisma.invoice.findMany({
+      where: { userId: req.user.id },
+      include: { items: true, creditNotes: true },
+      orderBy: { createdAt: "desc" }
+    }) || [];
+    return res.json({ invoices: list.map(sanitizeInvoiceForClient) });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to fetch your invoices" });
+  }
+});
+app.get("/api/orders/:id/invoice", requireAuthMiddleware, async (req, res) => {
+  try {
+    const order = await prisma.order.findUnique({ where: { id: req.params.id } });
+    if (!order) return res.status(404).json({ error: "Order not found." });
+    if (req.user.role !== "ADMIN" && order.userId !== req.user.id) {
+      return res.status(403).json({ error: "Access denied." });
+    }
+    const inv = await prisma.invoice.findUnique({
+      where: { orderId: order.id },
+      include: { items: true, creditNotes: true }
+    });
+    if (!inv) return res.status(404).json({ error: "Invoice has not been issued for this order yet." });
+    return res.json({ invoice: sanitizeInvoiceForClient(inv) });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to load order invoice" });
+  }
+});
+app.get("/api/invoices/:id/pdf", requireAuthMiddleware, async (req, res) => {
+  try {
+    const inv = await prisma.invoice.findUnique({
+      where: { id: req.params.id },
+      include: { items: true, creditNotes: true }
+    });
+    if (!inv) return res.status(404).json({ error: "Invoice not found." });
+    if (req.user.role !== "ADMIN" && inv.userId !== req.user.id) {
+      return res.status(403).json({ error: "You are not authorized to download this invoice." });
+    }
+    const buffer = await getInvoicePdfBuffer(inv);
+    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_Invoice_${inv.invoiceNumber}.pdf`, inv.pdfSha256);
+    Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
+    return res.send(buffer);
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to download invoice PDF" });
+  }
+});
+app.get("/api/credit-notes/:id/pdf", requireAuthMiddleware, async (req, res) => {
+  try {
+    const cn = await prisma.creditNote.findUnique({ where: { id: req.params.id } });
+    if (!cn) return res.status(404).json({ error: "Credit note not found." });
+    if (req.user.role !== "ADMIN" && cn.userId !== req.user.id) {
+      return res.status(403).json({ error: "You are not authorized to download this credit note." });
+    }
+    const buffer = await getCreditNotePdfBuffer(cn);
+    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_CreditNote_${cn.creditNoteNumber}.pdf`, cn.pdfSha256);
+    Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
+    return res.send(buffer);
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to download credit note PDF" });
+  }
+});
+app.get("/api/guest/invoices/:token", guestInvoiceRateLimiter.middleware(), async (req, res) => {
+  try {
+    res.setHeader("Cache-Control", "private, no-store, max-age=0");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const check = await verifyGuestInvoiceToken(req.params.token);
+    if (!check.valid || !check.invoice) {
+      return res.status(404).json({ error: check.reason || "Invoice access link is invalid or expired." });
+    }
+    const inv = check.invoice;
+    return res.json({
+      invoiceNumber: inv.invoiceNumber,
+      invoiceType: inv.invoiceType,
+      financialYear: inv.financialYear,
+      issueDate: inv.issueDate,
+      totalAmount: Number(inv.totalAmount || 0),
+      status: inv.status,
+      expiresAt: check.tokenRecord?.expiresAt || null
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to verify invoice link" });
+  }
+});
+app.get("/api/guest/invoices/:token/pdf", guestInvoiceRateLimiter.middleware(), async (req, res) => {
+  try {
+    const check = await verifyGuestInvoiceToken(req.params.token);
+    if (!check.valid || !check.invoice) {
+      res.setHeader("Cache-Control", "private, no-store, max-age=0");
+      return res.status(404).json({ error: check.reason || "Invoice access link is invalid or expired." });
+    }
+    const inv = check.invoice;
+    const buffer = await getInvoicePdfBuffer(inv);
+    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_${inv.invoiceNumber}.pdf`, inv.pdfSha256);
+    Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
+    return res.send(buffer);
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to download invoice PDF" });
+  }
+});
+var parseGstReportFilters = (q) => ({
+  fromDate: q.fromDate ? String(q.fromDate) : void 0,
+  toDate: q.toDate ? String(q.toDate) : void 0,
+  financialYear: q.financialYear && q.financialYear !== "ALL" ? String(q.financialYear) : void 0,
+  supplyType: ["B2B", "B2C"].includes(String(q.supplyType || "").toUpperCase()) ? String(q.supplyType).toUpperCase() : "ALL",
+  sourceType: ["ORDER", "CUSTOM_ORDER"].includes(String(q.sourceType || "").toUpperCase()) ? String(q.sourceType).toUpperCase() : "ALL",
+  documentType: q.documentType && q.documentType !== "ALL" ? String(q.documentType).toUpperCase() : void 0,
+  includeCreditNotes: q.includeCreditNotes !== "false",
+  includeVoid: q.includeVoid === "true"
+});
+app.get("/api/admin/gst-reports/missing-hsn", requireAdminMiddleware, async (_req, res) => {
+  try {
+    return res.json(await getMissingHsnClassificationReport());
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to generate missing HSN report" });
+  }
+});
+app.get("/api/admin/gst-reports/sales-register", requireAdminMiddleware, async (req, res) => {
+  try {
+    return res.json(await getGstSalesRegister(parseGstReportFilters(req.query)));
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to generate GST sales register" });
+  }
+});
+app.get("/api/admin/gst-reports/hsn-summary", requireAdminMiddleware, async (req, res) => {
+  try {
+    return res.json(await getHsnSummaryReport(parseGstReportFilters(req.query)));
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to generate HSN/SAC summary report" });
+  }
+});
+app.get("/api/admin/gst-reports/b2b-b2c", requireAdminMiddleware, async (req, res) => {
+  try {
+    return res.json(await getB2bB2cReport(parseGstReportFilters(req.query)));
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to generate B2B/B2C sales report" });
+  }
+});
+app.get("/api/admin/gst-reports/export/csv", requireAdminMiddleware, async (req, res) => {
+  try {
+    const rawType = String(req.query.type || "sales-register").toLowerCase();
+    const reportType = ["sales-register", "hsn-summary", "b2b", "b2c"].includes(rawType) ? rawType : "sales-register";
+    const { filename, content } = await exportGstReportCsv(reportType, parseGstReportFilters(req.query));
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename.replace(/[^a-zA-Z0-9._-]/g, "_")}"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    return res.send("\uFEFF" + content);
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to export CSV report" });
+  }
+});
+app.get("/api/admin/gst-reports/export/excel", requireAdminMiddleware, async (req, res) => {
+  try {
+    const { filename, buffer } = await exportGstReportExcel(parseGstReportFilters(req.query));
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename.replace(/[^a-zA-Z0-9._-]/g, "_")}"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    return res.send(buffer);
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Failed to export Excel report" });
   }
 });
 app.use("/api", (req, res) => {

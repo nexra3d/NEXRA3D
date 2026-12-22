@@ -33,6 +33,11 @@ export interface SendEmailOptions {
   html: string;
   from?: string;
   text?: string;
+  attachments?: Array<{
+    filename: string;
+    content: Buffer | string;
+    contentType?: string;
+  }>;
 }
 
 export async function sendEmail(options: SendEmailOptions) {
@@ -69,7 +74,8 @@ export async function sendEmail(options: SendEmailOptions) {
           to: cleanTo,
           subject: options.subject,
           html: options.html,
-          ...(options.text ? { text: options.text } : {})
+          ...(options.text ? { text: options.text } : {}),
+          ...(options.attachments && options.attachments.length > 0 ? { attachments: options.attachments } : {})
         });
 
         if (data.error) {

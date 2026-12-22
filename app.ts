@@ -102,6 +102,54 @@ import {
   sendCustomOrderSmsOrWhatsapp
 } from './src/lib/notifications.js';
 import {
+  validateGstin,
+  validateHsnSacCode,
+  getGstStateCode,
+  getIndianFinancialYear
+} from './src/lib/gstCompliance.js';
+import {
+  getCompanyGstSettings,
+  updateCompanyGstSettings,
+  generateInvoiceForOrder,
+  generateInvoiceForCustomOrder,
+  getInvoicePdfBuffer,
+  getCreditNotePdfBuffer,
+  sanitizeInvoiceForClient,
+  sanitizeCreditNoteForClient,
+  resendInvoiceEmail,
+  resendInvoiceWhatsapp,
+  generateCreditNoteForInvoice,
+  buildSecurePdfDownloadHeaders,
+  issueGuestInvoiceToken,
+  buildGuestInvoiceDownloadUrl,
+  verifyGuestInvoiceToken,
+  revokeInvoiceGuestTokens,
+  voidInvoice,
+  recordInvoiceAuditLog
+} from './src/lib/invoices.js';
+import {
+  enqueueAndAttemptInvoiceJob,
+  processDueInvoiceJobs,
+  retryInvoiceJob,
+  recoverStaleAndReconcilePaidOrders
+} from './src/lib/invoiceJobs.js';
+import {
+  getGstSalesRegister,
+  getHsnSummaryReport,
+  getB2bB2cReport,
+  getMissingHsnClassificationReport,
+  exportGstReportCsv,
+  exportGstReportExcel
+} from './src/lib/gstReports.js';
+import { AdvancedRateLimiter } from './src/lib/abuseProtection.js';
+
+const guestInvoiceRateLimiter = new AdvancedRateLimiter({
+  name: 'guest_invoice_access',
+  windowMs: 60 * 1000,
+  maxAttempts: 20,
+  message: 'Too many invoice access requests. Please wait a minute and try again.'
+});
+import {
   parseOffsetPagination,
   parseCursorPagination,
   buildPaginationMeta,
@@ -223,6 +271,16 @@ function formatPrismaProductResponse(p: any) {
     mrp: mrpNum,
     discountPercentage: Number(p.discountPercentage) || 0,
     taxPercentage: Number(p.taxPercentage) || 0,
+    hsnSacId: p.hsnSacId || null,
+    hsnSacCode: p.hsnSacCode || p.hsnSac?.code || null,
+    gstMode: p.gstMode || null,
+    hsnSac: p.hsnSac ? {
+      id: p.hsnSac.id,
+      code: p.hsnSac.code,
+      codeType: p.hsnSac.codeType,
+      description: p.hsnSac.description,
+      gstRate: Number(p.hsnSac.gstRate || 0)
+    } : null,
     stockQuantity: stockQty,
     stock: stockQty,
     lowStockThreshold: p.lowStockThreshold ?? 5,
@@ -3842,7 +3900,8 @@ app.post('/api/products', requireAdminMiddleware, async (req: Request, res: Resp
     name, slug, sku, shortDescription, description, price, mrp,
     discountPercentage, taxPercentage, stockQuantity, lowStockThreshold, categoryId,
     imageUrl, isActive, isFeatured, isBestSeller, isNewArrival, requiresCustomization, requiresImageUpload, minimumImageUploads, maximumImageUploads, specifications, weight,
-    length, width, height, seoTitle, seoDescription, metaDescription
+    length, width, height, seoTitle, seoDescription, metaDescription,
+    hsnSacId, hsnSacCode, gstMode
   } = parseResult.data;
 
   try {
@@ -3858,6 +3917,31 @@ app.post('/api/products', requireAdminMiddleware, async (req: Request, res: Resp
       return res.status(400).json({ error: `Selected category ID '${targetCategoryId}' does not exist` });
     }
 
+    // Resolve optional HSN/SAC master linkage (never fabricates codes or rates)
+    let resolvedHsnSacId: string | null = hsnSacId ? String(hsnSacId).trim() || null : null;
+    let resolvedHsnSacCode: string | null = hsnSacCode ? String(hsnSacCode).trim() || null : null;
+    let resolvedTaxPct = taxPercentage || 0;
+    if (resolvedHsnSacId) {
+      const hsnRec = await (prisma as any).hsnSacMaster.findUnique({ where: { id: resolvedHsnSacId } }).catch(() => null);
+      if (!hsnRec) {
+        return res.status(400).json({ error: `Selected HSN/SAC ID '${resolvedHsnSacId}' does not exist.` });
+      }
+      resolvedHsnSacCode = hsnRec.code;
+      const taxWasExplicitlyProvided =
+        req.body?.taxPercentage !== undefined &&
+        req.body?.taxPercentage !== null &&
+        String(req.body?.taxPercentage).trim() !== '';
+      if (!taxWasExplicitlyProvided) {
+        resolvedTaxPct = Number(hsnRec.gstRate || 0);
+      }
+    } else if (resolvedHsnSacCode) {
+      const codeCheck = validateHsnSacCode(resolvedHsnSacCode);
+      if (!codeCheck.valid) {
+        return res.status(400).json({ error: codeCheck.error || 'Invalid HSN/SAC code.' });
+      }
+      resolvedHsnSacCode = codeCheck.normalized;
+    }
+
     const generatedSlug = slug || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') + '-' + Math.floor(Math.random() * 1000);
 
     const newProduct = await prisma.product.create({
@@ -3870,7 +3954,10 @@ app.post('/api/products', requireAdminMiddleware, async (req: Request, res: Resp
         price,
         mrp: mrp || price,
         discountPercentage: discountPercentage || 0,
-        taxPercentage: taxPercentage || 0,
+        taxPercentage: resolvedTaxPct,
+        hsnSacCode: resolvedHsnSacCode,
+        gstMode: gstMode || null,
+        ...(resolvedHsnSacId ? { hsnSac: { connect: { id: resolvedHsnSacId } } } : {}),
         stockQuantity: stockQuantity ?? 10,
         lowStockThreshold: lowStockThreshold ?? 5,
         category: {
@@ -3938,13 +4025,45 @@ app.put('/api/products/:id', requireAdminMiddleware, async (req: Request, res: R
     name, slug, sku, shortDescription, description, price, mrp,
     discountPercentage, taxPercentage, stockQuantity, lowStockThreshold, categoryId,
     imageUrl, specifications, isFeatured, isBestSeller, isNewArrival, requiresCustomization, requiresImageUpload, minimumImageUploads, maximumImageUploads, isActive, weight,
-    length, width, height, seoTitle, seoDescription, metaDescription
+    length, width, height, seoTitle, seoDescription, metaDescription,
+    hsnSacId, hsnSacCode, gstMode
   } = parseResult.data;
 
   try {
     const existing = await prisma.product.findUnique({ where: { id } });
     if (!existing) {
       return res.status(404).json({ error: 'Product not found' });
+    }
+
+    let nextHsnSacId: string | null = (existing as any).hsnSacId ?? null;
+    let nextHsnSacCode: string | null = (existing as any).hsnSacCode ?? null;
+    let nextTaxPercentage: any = taxPercentage !== undefined ? taxPercentage : existing.taxPercentage;
+    if (hsnSacId !== undefined) {
+      if (!hsnSacId) {
+        nextHsnSacId = null;
+        if (hsnSacCode === undefined) nextHsnSacCode = null;
+      } else {
+        const hsnRec = await (prisma as any).hsnSacMaster.findUnique({ where: { id: String(hsnSacId).trim() } }).catch(() => null);
+        if (!hsnRec) {
+          return res.status(400).json({ error: `Selected HSN/SAC ID '${hsnSacId}' does not exist.` });
+        }
+        nextHsnSacId = hsnRec.id;
+        nextHsnSacCode = hsnRec.code;
+        if (taxPercentage === undefined) {
+          nextTaxPercentage = Number(hsnRec.gstRate || 0);
+        }
+      }
+    }
+    if (hsnSacCode !== undefined) {
+      if (!hsnSacCode) {
+        nextHsnSacCode = null;
+      } else {
+        const codeCheck = validateHsnSacCode(hsnSacCode);
+        if (!codeCheck.valid) {
+          return res.status(400).json({ error: codeCheck.error || 'Invalid HSN/SAC code.' });
+        }
+        nextHsnSacCode = codeCheck.normalized;
+      }
     }
 
     let categoryData: any = undefined;
@@ -3970,7 +4089,10 @@ app.put('/api/products/:id', requireAdminMiddleware, async (req: Request, res: R
       price: price !== undefined ? price : existing.price,
       mrp: mrp !== undefined ? mrp : existing.mrp,
       discountPercentage: discountPercentage !== undefined ? discountPercentage : existing.discountPercentage,
-      taxPercentage: taxPercentage !== undefined ? taxPercentage : existing.taxPercentage,
+      taxPercentage: nextTaxPercentage,
+      hsnSacId: nextHsnSacId,
+      hsnSacCode: nextHsnSacCode,
+      gstMode: gstMode !== undefined ? (gstMode || null) : (existing as any).gstMode ?? null,
       stockQuantity: stockQuantity !== undefined ? stockQuantity : existing.stockQuantity,
       lowStockThreshold: lowStockThreshold !== undefined ? lowStockThreshold : existing.lowStockThreshold,
       weight: weight !== undefined ? (weight !== null ? Number(weight) : null) : existing.weight,
@@ -4969,26 +5091,53 @@ app.get('/api/gst-settings', async (_req: Request, res: Response) => {
 
 app.get('/api/admin/gst-settings', requireAdminMiddleware, async (_req: Request, res: Response) => {
   try {
-    const settings = await getEffectiveGstSettings();
-    return res.json(settings);
-  } catch {
-    return res.status(500).json({ error: 'Failed to fetch GST settings' });
+    const [effective, company] = await Promise.all([
+      getEffectiveGstSettings(),
+      getCompanyGstSettings()
+    ]);
+    return res.json({
+      ...effective,
+      settings: company
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to fetch GST settings' });
   }
 });
 
-app.put('/api/admin/gst-settings', requireAdminMiddleware, async (req: Request, res: Response) => {
+app.put('/api/admin/gst-settings', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const requestedMode = String(req.body?.defaultPricingMode || 'EXCLUSIVE').toUpperCase() === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE';
-    const requestedState = String(req.body?.supplierState || getSupplierState()).trim() || getSupplierState();
+    const body = req.body || {};
+    const existingEffective = await getEffectiveGstSettings();
+    const requestedMode =
+      body.defaultPricingMode !== undefined || body.defaultGstMode !== undefined
+        ? (String(body.defaultPricingMode ?? body.defaultGstMode).toUpperCase() === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE')
+        : existingEffective.defaultPricingMode;
+    const requestedState =
+      String(body.supplierState ?? body.state ?? existingEffective.supplierState ?? getSupplierState()).trim() || getSupplierState();
+
+    const updatedCompany = await updateCompanyGstSettings(
+      {
+        ...body,
+        state: body.state ?? body.supplierState ?? undefined,
+        defaultGstMode: body.defaultGstMode ?? requestedMode
+      },
+      req.user?.email || req.user?.id
+    );
+
     const val = { defaultPricingMode: requestedMode, supplierState: requestedState };
     await prisma.siteSetting.upsert({
       where: { key: 'gst_settings' },
       create: { key: 'gst_settings', value: val },
       update: { value: val }
     });
-    return res.json(val);
+
+    return res.json({
+      ...val,
+      settings: updatedCompany,
+      message: 'Company GST & invoice settings saved successfully.'
+    });
   } catch (err: any) {
-    return res.status(500).json({ error: err?.message || 'Failed to update GST settings' });
+    return res.status(400).json({ error: err?.message || 'Failed to update GST settings' });
   }
 });
 
@@ -5698,6 +5847,8 @@ app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(
         total,
         subtotal: total,
         taxPercentage: Number(p?.taxPercentage ?? 0),
+        hsnSacCode: (p as any)?.hsnSacCode || null,
+        itemGstMode: (p as any)?.gstMode || null,
         imageUrl: (p.images && p.images[0]?.url) || p.imageUrl || '',
         customizationImages: cartItemImages.length > 0 ? {
           create: cartItemImages.map((cImg: any, idx: number) => ({
@@ -5772,13 +5923,28 @@ app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(
       }
     }
 
+    // Optional B2B / GSTIN customer billing validation
+    const rawBillingType = String(req.body.customerBillingType || 'B2C').toUpperCase();
+    const rawCustomerGstin = String(req.body.customerGstin || shippingAddressData?.gstin || '').trim();
+    const gstinCheck = validateGstin(rawCustomerGstin, { allowEmpty: rawBillingType !== 'B2B' });
+    if (!gstinCheck.valid) {
+      return res.status(400).json({ error: gstinCheck.error || 'Invalid customer GSTIN.' });
+    }
+    const customerBillingType = rawBillingType === 'B2B' || Boolean(gstinCheck.normalized) ? 'B2B' : 'B2C';
+    const customerLegalName = req.body.customerLegalName ? String(req.body.customerLegalName).trim() : (shippingAddressData?.company || null);
+    const billingState = req.body.billingState ? String(req.body.billingState).trim() : (shippingAddressData?.state || gstSettings.supplierState);
+    const billingPincode = req.body.billingPincode ? String(req.body.billingPincode).trim() : (shippingAddressData?.postalCode || shippingAddressData?.pincode || null);
+
     const checkoutGst = calculateGstBreakdown({
       items: orderItemsData.map((item: any) => ({
         id: item.productId,
         name: item.productTitle || 'Product',
         quantity: item.quantity,
         unitPrice: item.price,
-        gstRate: Number(item.taxPercentage ?? 0)
+        gstRate: Number(item.taxPercentage ?? 0),
+        pricingMode: (item.itemGstMode === 'INCLUSIVE' || item.itemGstMode === 'EXCLUSIVE'
+          ? item.itemGstMode
+          : resolvedGstMode) as GstPricingMode
       })),
       discountAmount,
       deliveryMethod: resolvedDeliveryMethod,
@@ -5789,8 +5955,19 @@ app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(
       defaultPricingMode: resolvedGstMode
     });
 
-    // Clean internal taxPercentage helper field before Prisma OrderItem create
-    const cleanOrderItemsData = orderItemsData.map(({ taxPercentage: _tp, ...rest }) => rest);
+    // Persist per-item HSN/SAC & GST snapshots (remove internal helper fields before Prisma create)
+    const cleanOrderItemsData = orderItemsData.map(({ taxPercentage, itemGstMode: _igm, ...rest }, idx) => {
+      const calcItem = checkoutGst.items[idx];
+      return {
+        ...rest,
+        gstRate: calcItem?.gstRate ?? Number(taxPercentage ?? 0),
+        taxableAmount: calcItem?.taxableAmount ?? rest.subtotal,
+        gstAmount: calcItem?.gstAmount ?? 0,
+        cgstAmount: calcItem?.cgstAmount ?? 0,
+        sgstAmount: calcItem?.sgstAmount ?? 0,
+        igstAmount: calcItem?.igstAmount ?? 0
+      };
+    });
 
     const taxAmount = checkoutGst.totalGstAmount;
     const totalAmount = checkoutGst.finalPayableAmount;
@@ -5908,6 +6085,11 @@ app.post('/api/checkout', requireAuthMiddleware, checkoutRateLimiter.middleware(
             sgstAmount: checkoutGst.sgstAmount,
             igstAmount: checkoutGst.igstAmount,
             deliveryGstAmount: checkoutGst.deliveryGstAmount,
+            customerBillingType,
+            customerLegalName,
+            customerGstin: gstinCheck.normalized || null,
+            billingState,
+            billingPincode,
             shippingProvider: selectedProvider,
             couponCode: couponCode || null,
             couponId: appliedCouponId || null,
@@ -6498,6 +6680,12 @@ const formatOrder = (o: any) => {
     sgstAmount: Number(o.sgstAmount ?? 0),
     igstAmount: Number(o.igstAmount ?? 0),
     deliveryGstAmount: Number(o.deliveryGstAmount ?? 0),
+    customerBillingType: o.customerBillingType || 'B2C',
+    customerLegalName: o.customerLegalName || null,
+    customerGstin: o.customerGstin || null,
+    billingState: o.billingState || null,
+    billingPincode: o.billingPincode || null,
+    invoice: o.invoice ? sanitizeInvoiceForClient(o.invoice) : null,
     items,
     orderStatus: o.status,
     shippingProvider,
@@ -7444,6 +7632,16 @@ const handleCashfreeVerifyPayment = async (req: AuthenticatedRequest, res: Respo
           sendNewOrderNotificationEmail(updatedOrder, 'PAID').catch((e) => {
             console.error('[Payment Notification Email Failed]', e);
           });
+
+          enqueueAndAttemptInvoiceJob({
+            jobType: 'ORDER_INVOICE',
+            orderId: updatedOrder.id,
+            trigger: 'PAYMENT_VERIFIED',
+            paymentReference: verifiedPaymentId || effectiveCfOrderId,
+            publicOrigin: resolvePublicOrigin(req)
+          }).catch((e) => {
+            console.error('[Phase 2 Auto-Invoice Enqueue Failed - Verify Payment]', e?.message || e);
+          });
         }
       }
 
@@ -7608,6 +7806,15 @@ app.post(['/api/payments/cashfree/webhook', '/api/webhooks/cashfree'], async (re
                       await incrementCouponUsageForOrder(updated, prevStatus);
                       await autoProcessShipment(updated.id, updated.shippingProvider);
                       sendNewOrderNotificationEmail(updated, 'PAID').catch(() => {});
+                      enqueueAndAttemptInvoiceJob({
+                        jobType: 'ORDER_INVOICE',
+                        orderId: updated.id,
+                        trigger: 'PAYMENT_VERIFIED',
+                        paymentReference: cfPaymentId || cfOrderId || undefined,
+                        publicOrigin: resolvePublicOrigin(req)
+                      }).catch((e) => {
+                        console.error('[Phase 2 Auto-Invoice Enqueue Failed - Webhook Order]', e?.message || e);
+                      });
                     }
                   }
                 }
@@ -7647,6 +7854,15 @@ app.post(['/api/payments/cashfree/webhook', '/api/webhooks/cashfree'], async (re
                     }
                   });
                   console.log(`[Cashfree Webhook] Custom order ${customOrder.id} marked as PAID via ${eventType}`);
+                  enqueueAndAttemptInvoiceJob({
+                    jobType: 'CUSTOM_ORDER_INVOICE',
+                    customOrderId: customOrder.id,
+                    trigger: 'PAYMENT_VERIFIED',
+                    paymentReference: cfPaymentId || cfOrderId || undefined,
+                    publicOrigin: resolvePublicOrigin(req)
+                  }).catch((e) => {
+                    console.error('[Phase 2 Auto-Invoice Enqueue Failed - Webhook CustomOrder]', e?.message || e);
+                  });
                 }
               });
             }
@@ -9416,6 +9632,15 @@ app.post('/api/admin/orders/:id/shipments', requireAdminMiddleware, async (req: 
       data: { status: 'SHIPPED' }
     });
 
+    enqueueAndAttemptInvoiceJob({
+      jobType: 'ORDER_INVOICE',
+      orderId: order.id,
+      trigger: 'ORDER_DISPATCHED',
+      publicOrigin: resolvePublicOrigin(req)
+    }).catch((e) => {
+      console.warn('[Phase 2 ON_DISPATCH Invoice Enqueue Warning]', e?.message || e);
+    });
+
     return res.status(201).json(shipment);
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Failed to create shipment' });
@@ -9941,17 +10166,38 @@ app.post('/api/admin/custom-orders/preview', requireAdminMiddleware, async (req:
       destinationState = state;
     }
 
+    const rawItemsJson: any[] = Array.isArray(body.itemsJson)
+      ? body.itemsJson.filter((it: any) => it && String(it.name || '').trim() && Number(it.unitPrice) > 0)
+      : [];
+    if (body.customerGstin) {
+      const gCheck = validateGstin(body.customerGstin, { allowEmpty: true });
+      if (!gCheck.valid) {
+        return res.status(400).json({ error: gCheck.error || 'Invalid customer GSTIN.' });
+      }
+    }
+
+    const lineItemsForGst = rawItemsJson.length > 0
+      ? rawItemsJson.map((it: any, idx: number) => ({
+          id: `custom-item-${idx}`,
+          name: String(it.name).trim(),
+          quantity: Math.max(1, Math.floor(Number(it.quantity || 1))),
+          unitPrice: Number(it.unitPrice),
+          gstRate: Number(it.gstRate ?? gstRate ?? 0),
+          pricingMode: (String(it.pricingMode || gstMode).toUpperCase() === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE') as GstPricingMode
+        }))
+      : [
+          {
+            id: 'custom-item',
+            name: customOrderName || description || 'Custom Order',
+            quantity,
+            unitPrice,
+            gstRate,
+            pricingMode: gstMode
+          }
+        ];
+
     const gstBreakdown = calculateGstBreakdown({
-      items: [
-        {
-          id: 'custom-item',
-          name: customOrderName || description || 'Custom Order',
-          quantity,
-          unitPrice,
-          gstRate,
-          pricingMode: gstMode
-        }
-      ],
+      items: lineItemsForGst,
       discountAmount,
       deliveryMethod: deliveryType,
       deliveryCharges,
@@ -9973,6 +10219,11 @@ app.post('/api/admin/custom-orders/preview', requireAdminMiddleware, async (req:
       description: description || null,
       quantity,
       unitPrice,
+      hsnSacCode: body.hsnSacCode || null,
+      customerBillingType: String(body.customerBillingType || (body.customerGstin ? 'B2B' : 'B2C')).toUpperCase() === 'B2B' ? 'B2B' : 'B2C',
+      customerLegalName: body.customerLegalName || null,
+      customerGstin: body.customerGstin ? String(body.customerGstin).trim().toUpperCase() : null,
+      itemsJson: rawItemsJson.length > 0 ? rawItemsJson : null,
       productSubtotal: gstBreakdown.productSubtotal,
       discountAmount: gstBreakdown.discountAmount,
       deliveryType,
@@ -10146,7 +10397,18 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
       packageHeightCm,
       actualWeightKg,
       delhiveryServiceType,
-      sendNotifications
+      sendNotifications,
+      hsnSacId,
+      hsnSacCode,
+      customerBillingType,
+      customerLegalName,
+      customerGstin,
+      billingAddressLine1,
+      billingAddressLine2,
+      billingCity,
+      billingState,
+      billingPincode,
+      itemsJson
     } = body;
 
     if (!customerName || typeof customerName !== 'string' || customerName.trim().length < 2) {
@@ -10253,17 +10515,38 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
         destinationState = cleanState;
       }
 
+      if (customerGstin) {
+        const gCheck = validateGstin(customerGstin, { allowEmpty: true });
+        if (!gCheck.valid) {
+          return res.status(400).json({ error: gCheck.error || 'Invalid customer GSTIN.' });
+        }
+      }
+
+      const parsedItemsJson: any[] = Array.isArray(itemsJson)
+        ? itemsJson.filter((it: any) => it && String(it.name || '').trim() && Number(it.unitPrice) > 0)
+        : [];
+      const lineItemsForCreate = parsedItemsJson.length > 0
+        ? parsedItemsJson.map((it: any, idx: number) => ({
+            id: `custom-item-${idx}`,
+            name: String(it.name).trim(),
+            quantity: Math.max(1, Math.floor(Number(it.quantity || 1))),
+            unitPrice: Number(it.unitPrice),
+            gstRate: Number(it.gstRate ?? gstRate ?? 0),
+            pricingMode: (String(it.pricingMode || gstMode).toUpperCase() === 'INCLUSIVE' ? 'INCLUSIVE' : 'EXCLUSIVE') as GstPricingMode
+          }))
+        : [
+            {
+              id: 'custom-item',
+              name: String(customOrderName || description || 'Custom Order').trim(),
+              quantity: qty,
+              unitPrice,
+              gstRate,
+              pricingMode: gstMode
+            }
+          ];
+
       const gstCalc = calculateGstBreakdown({
-        items: [
-          {
-            id: 'custom-item',
-            name: String(customOrderName || description || 'Custom Order').trim(),
-            quantity: qty,
-            unitPrice,
-            gstRate,
-            pricingMode: gstMode
-          }
-        ],
+        items: lineItemsForCreate,
         discountAmount,
         deliveryMethod: normalizedDeliveryType,
         deliveryCharges,
@@ -10357,7 +10640,18 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
         delhiveryEstimatedDays: normalizedDeliveryType === 'HOME_DELIVERY' ? shippingQuote.estimatedDays : null,
         delhiveryEstimatedText: normalizedDeliveryType === 'HOME_DELIVERY' ? (shippingQuote.estimatedDeliveryText || null) : null,
         previewApprovedAt: new Date().toISOString(),
-        previewApprovalHash: String(previewApprovalHash)
+        previewApprovalHash: String(previewApprovalHash),
+        hsnSacId: hsnSacId ? String(hsnSacId).trim() : null,
+        hsnSacCode: hsnSacCode ? String(hsnSacCode).trim() : null,
+        customerBillingType: String(customerBillingType || (customerGstin ? 'B2B' : 'B2C')).toUpperCase() === 'B2B' ? 'B2B' : 'B2C',
+        customerLegalName: customerLegalName ? String(customerLegalName).trim() : null,
+        customerGstin: customerGstin ? String(customerGstin).trim().toUpperCase() : null,
+        billingAddressLine1: billingAddressLine1 ? String(billingAddressLine1).trim() : null,
+        billingAddressLine2: billingAddressLine2 ? String(billingAddressLine2).trim() : null,
+        billingCity: billingCity ? String(billingCity).trim() : null,
+        billingState: billingState ? String(billingState).trim() : null,
+        billingPincode: billingPincode ? String(billingPincode).trim() : null,
+        itemsJson: Array.isArray(itemsJson) && itemsJson.length > 0 ? itemsJson : null
       };
     } else {
       const numAmount = Number(amount);
@@ -10382,7 +10676,18 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
         deliveryCharges: 0,
         deliveryGstRate: 0,
         deliveryGstAmount: 0,
-        finalPayableAmount: numAmount
+        finalPayableAmount: numAmount,
+        hsnSacId: hsnSacId ? String(hsnSacId).trim() : null,
+        hsnSacCode: hsnSacCode ? String(hsnSacCode).trim() : null,
+        customerBillingType: String(customerBillingType || (customerGstin ? 'B2B' : 'B2C')).toUpperCase() === 'B2B' ? 'B2B' : 'B2C',
+        customerLegalName: customerLegalName ? String(customerLegalName).trim() : null,
+        customerGstin: customerGstin ? String(customerGstin).trim().toUpperCase() : null,
+        billingAddressLine1: billingAddressLine1 ? String(billingAddressLine1).trim() : null,
+        billingAddressLine2: billingAddressLine2 ? String(billingAddressLine2).trim() : null,
+        billingCity: billingCity ? String(billingCity).trim() : null,
+        billingState: billingState ? String(billingState).trim() : null,
+        billingPincode: billingPincode ? String(billingPincode).trim() : null,
+        itemsJson: Array.isArray(itemsJson) && itemsJson.length > 0 ? itemsJson : null
       };
     }
 
@@ -10678,6 +10983,29 @@ app.get('/api/custom-orders/:id/checkout-session', async (req: Request, res: Res
       }
     }
 
+    if (currentStatus === 'PAID') {
+      enqueueAndAttemptInvoiceJob({
+        jobType: 'CUSTOM_ORDER_INVOICE',
+        customOrderId: order.id,
+        trigger: 'PAYMENT_VERIFIED',
+        paymentReference: order.cashfreePaymentId || order.cashfreeOrderId || undefined,
+        publicOrigin: resolvePublicOrigin(req)
+      }).catch(() => {});
+    }
+
+    let invoiceNumber: string | null = null;
+    let guestInvoiceDownloadUrl: string | null = null;
+    if (currentStatus === 'PAID') {
+      const inv = await (prisma as any).invoice.findUnique({ where: { customOrderId: order.id } }).catch(() => null);
+      if (inv && inv.status !== 'VOID') {
+        invoiceNumber = inv.invoiceNumber;
+        const minted = await issueGuestInvoiceToken(inv.id, { ttlDays: 7, label: 'CUSTOM_PAY_PAGE' }).catch(() => null);
+        if (minted?.rawToken) {
+          guestInvoiceDownloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, resolvePublicOrigin(req));
+        }
+      }
+    }
+
     const firstName = String(order.customerName || 'Customer').trim().split(/\s+/)[0];
     return res.json({
       id: order.id,
@@ -10710,7 +11038,9 @@ app.get('/api/custom-orders/:id/checkout-session', async (req: Request, res: Res
       isSimulated: Boolean(order.isSimulated),
       environment: cfg.environment,
       cashfreeOrderId: cfOrderCandidate.startsWith('cf_') ? cfOrderCandidate : null,
-      paymentSessionId: paymentSessionId || null
+      paymentSessionId: paymentSessionId || null,
+      invoiceNumber,
+      guestInvoiceDownloadUrl
     });
   } catch (err: any) {
     console.error('Error loading custom order checkout session:', err);
@@ -10755,11 +11085,32 @@ app.post('/api/custom-orders/:id/verify-payment', async (req: Request, res: Resp
             }
           });
           const updated = await (prisma as any).customOrder.findUnique({ where: { id: order.id } });
+          await enqueueAndAttemptInvoiceJob({
+            jobType: 'CUSTOM_ORDER_INVOICE',
+            customOrderId: order.id,
+            trigger: 'PAYMENT_VERIFIED',
+            paymentReference: check.paymentId || order.cashfreeOrderId || undefined,
+            publicOrigin: resolvePublicOrigin(req)
+          }).catch(() => {});
+
+          let invoiceNumber: string | null = null;
+          let guestInvoiceDownloadUrl: string | null = null;
+          const inv = await (prisma as any).invoice.findUnique({ where: { customOrderId: order.id } }).catch(() => null);
+          if (inv && inv.status !== 'VOID') {
+            invoiceNumber = inv.invoiceNumber;
+            const minted = await issueGuestInvoiceToken(inv.id, { ttlDays: 7, label: 'CUSTOM_PAY_VERIFY' }).catch(() => null);
+            if (minted?.rawToken) {
+              guestInvoiceDownloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, resolvePublicOrigin(req));
+            }
+          }
+
           return res.json({
             isPaid: true,
             paymentStatus: 'PAID',
             paidAt: updated?.paidAt || new Date().toISOString(),
-            paymentId: check.paymentId || null
+            paymentId: check.paymentId || null,
+            invoiceNumber,
+            guestInvoiceDownloadUrl
           });
         }
       }
@@ -10821,6 +11172,15 @@ app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, a
           }
         });
         const updated = await (prisma as any).customOrder.findUnique({ where: { id } });
+        enqueueAndAttemptInvoiceJob({
+          jobType: 'CUSTOM_ORDER_INVOICE',
+          customOrderId: id,
+          trigger: 'PAYMENT_VERIFIED',
+          paymentReference: paymentDetails?.paymentId || undefined,
+          publicOrigin: resolvePublicOrigin(req)
+        }).catch((e) => {
+          console.error('[Phase 2 Auto-Invoice Enqueue Failed - Custom Verify]', e?.message || e);
+        });
         return res.json({
           customOrder: updated,
           message: paymentDetails?.paymentId
@@ -11144,25 +11504,126 @@ app.post('/api/admin/custom-orders/:id/cancel', requireAdminMiddleware, async (r
   }
 });
 
-// 6. Manually Mark Custom Order as Paid (Admin counter/cash override)
-app.post('/api/admin/custom-orders/:id/mark-paid', requireAdminMiddleware, async (req: Request, res: Response) => {
+// 6. Manually Mark Custom Order as Paid (Hardened offline/counter settlement with mandatory audit fields)
+app.post('/api/admin/custom-orders/:id/mark-paid', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
-    const order = await (prisma as any).customOrder.findUnique({ where: { id } });
-    if (!order) {
-      return res.status(404).json({ error: 'Custom order not found' });
+    const body = req.body || {};
+    const paymentMethod = String(body.paymentMethod || '').trim().toUpperCase();
+    const paymentReference = String(body.paymentReference || '').trim();
+    const reason = String(body.reason || '').trim();
+    const evidenceReference = body.evidenceReference ? String(body.evidenceReference).trim() : null;
+    const paymentDateRaw = body.paymentDate ? new Date(body.paymentDate) : new Date();
+    const amountReceived = Number(body.amountReceived);
+
+    const allowedMethods = ['CASH', 'UPI_OFFLINE', 'BANK_TRANSFER', 'NEFT_RTGS_IMPS', 'CHEQUE', 'CARD_POS', 'OTHER'];
+    if (!paymentMethod || !allowedMethods.includes(paymentMethod)) {
+      return res.status(400).json({
+        error: `Valid paymentMethod is required (${allowedMethods.join(', ')}).`
+      });
+    }
+    if (!paymentReference || paymentReference.length < 3) {
+      return res.status(400).json({
+        error: 'A paymentReference (receipt no / UTR / cheque no / UPI ref) is required for manual payment confirmation.'
+      });
+    }
+    if (!reason || reason.length < 5) {
+      return res.status(400).json({
+        error: 'A clear audit reason (minimum 5 characters) is required for manual payment confirmation.'
+      });
+    }
+    if (isNaN(paymentDateRaw.getTime())) {
+      return res.status(400).json({ error: 'Valid paymentDate is required.' });
+    }
+    if (!Number.isFinite(amountReceived) || amountReceived <= 0) {
+      return res.status(400).json({ error: 'Valid positive amountReceived (INR) is required.' });
     }
 
-    const updated = await (prisma as any).customOrder.update({
-      where: { id },
-      data: {
-        paymentStatus: 'PAID',
-        paidAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
+    return await withKeyLock(`custom_pay_${id}`, async () => {
+      const order = await (prisma as any).customOrder.findUnique({ where: { id } });
+      if (!order) {
+        return res.status(404).json({ error: 'Custom order not found' });
       }
-    });
+      if (order.paymentStatus === 'PAID') {
+        return res.status(409).json({
+          error: 'Order is already marked as PAID (cannot overwrite settled Cashfree/manual payment record).',
+          paymentVerificationSource: order.paymentVerificationSource || 'CASHFREE_VERIFIED'
+        });
+      }
 
-    return res.json({ customOrder: updated, message: 'Custom order marked as Paid ✅' });
+      const expectedAmount = Number(order.finalPayableAmount ?? order.amount ?? 0);
+      const expectedPaise = Math.round(expectedAmount * 100);
+      const receivedPaise = Math.round(amountReceived * 100);
+      if (expectedPaise !== receivedPaise) {
+        return res.status(400).json({
+          error: `Amount received (₹${(receivedPaise / 100).toFixed(2)}) does not match exact order payable amount (₹${(expectedPaise / 100).toFixed(2)}).`
+        });
+      }
+
+      const actorEmail = req.user?.email || req.user?.id || 'ADMIN';
+      const nowIso = new Date().toISOString();
+
+      // Atomic conditional update to prevent double settlement when racing a Cashfree webhook
+      const claim = await (prisma as any).customOrder.updateMany({
+        where: { id, paymentStatus: { not: 'PAID' } },
+        data: {
+          paymentStatus: 'PAID',
+          paidAt: paymentDateRaw.toISOString(),
+          paymentVerificationSource: 'MANUAL_OFFLINE',
+          manualPaymentMethod: paymentMethod,
+          manualPaymentReference: paymentReference,
+          manualPaymentAmount: amountReceived,
+          manualPaymentDate: paymentDateRaw.toISOString(),
+          manualPaymentReason: reason,
+          manualPaymentEvidence: evidenceReference,
+          manualConfirmedBy: actorEmail,
+          manualConfirmedAt: nowIso,
+          updatedAt: nowIso
+        }
+      });
+
+      if (!claim || Number(claim.count || 0) === 0) {
+        return res.status(409).json({
+          error: 'Order was already settled concurrently (e.g., via Cashfree webhook).'
+        });
+      }
+
+      const updated = await (prisma as any).customOrder.findUnique({ where: { id } });
+
+      await recordInvoiceAuditLog({
+        entityType: 'CUSTOM_ORDER_PAYMENT',
+        entityId: id,
+        action: 'MANUAL_MARK_PAID',
+        actorId: req.user?.id || null,
+        actorEmail: req.user?.email || null,
+        actorRole: req.user?.role || 'ADMIN',
+        reason,
+        metadata: {
+          paymentVerificationSource: 'MANUAL_OFFLINE',
+          paymentMethod,
+          paymentReference,
+          amountReceived,
+          paymentDate: paymentDateRaw.toISOString(),
+          evidenceReference
+        }
+      });
+
+      enqueueAndAttemptInvoiceJob({
+        jobType: 'CUSTOM_ORDER_INVOICE',
+        customOrderId: id,
+        trigger: 'PAYMENT_VERIFIED',
+        paymentReference,
+        publicOrigin: resolvePublicOrigin(req)
+      }).catch((e) => {
+        console.error('[Phase 2 Auto-Invoice Enqueue Failed - Mark Paid]', e?.message || e);
+      });
+
+      return res.json({
+        customOrder: updated,
+        paymentVerificationSource: 'MANUAL_OFFLINE',
+        message: 'Custom order manually marked as Paid (MANUAL_OFFLINE) with audit record ✅'
+      });
+    });
   } catch (err: any) {
     console.error('Error marking custom order as paid:', err);
     return res.status(500).json({ error: err.message || 'Failed to mark custom order as paid' });
@@ -12324,6 +12785,17 @@ export async function syncDelhiveryOrderStatus(
     console.warn(`[Delhivery Sync Warning] Failed updating Shipment for Order ${existingOrder.id}:`, e.message);
   }
 
+  if (targetOrderStatus === 'SHIPPED') {
+    enqueueAndAttemptInvoiceJob({
+      jobType: 'ORDER_INVOICE',
+      orderId: existingOrder.id,
+      trigger: 'ORDER_DISPATCHED',
+      publicOrigin: process.env.APP_URL || process.env.PUBLIC_BASE_URL || 'https://nexra3d.in'
+    }).catch((e) => {
+      console.warn('[Phase 2 ON_DISPATCH Invoice Enqueue Warning]', e?.message || e);
+    });
+  }
+
   // If status transitioned to DELIVERED, send delivery notification email to customer
   if (isNowDelivered && !wasDeliveredBefore) {
     try {
@@ -12876,6 +13348,638 @@ app.post('/api/shipping/cancel', requireAdminMiddleware, async (req: Authenticat
     return res.json(cancelResult);
   } catch (err: any) {
     return res.status(500).json({ error: 'Failed to cancel shipment', details: err.message });
+  }
+});
+
+// ============================================================================
+// PHASE 2: GST COMPLIANCE, HSN/SAC MASTER, INVOICING, CREDIT NOTES & REPORTS
+// ============================================================================
+
+// 1. Validate Indian GSTIN (format + official Mod-36 checksum)
+app.post('/api/gst/validate-gstin', async (req: Request, res: Response) => {
+  const result = validateGstin(req.body?.gstin, { allowEmpty: false });
+  return res.status(result.valid ? 200 : 400).json(result);
+});
+
+// 2. Company GST & Invoice Settings (Admin) — handled by merged /api/admin/gst-settings above
+
+// 3. HSN/SAC Master Management (Admin CRUD + Active list for pickers)
+app.get('/api/hsn-sac/active', requireAuthMiddleware, async (_req: Request, res: Response) => {
+  try {
+    const items = await (prisma as any).hsnSacMaster.findMany({
+      where: { isActive: true },
+      orderBy: { code: 'asc' }
+    });
+    return res.json({ items: (items || []).map((i: any) => ({ ...i, gstRate: Number(i.gstRate || 0), cessRate: Number(i.cessRate || 0) })) });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to fetch active HSN/SAC codes' });
+  }
+});
+
+app.get('/api/admin/hsn-sac', requireAdminMiddleware, async (_req: Request, res: Response) => {
+  try {
+    const items = await (prisma as any).hsnSacMaster.findMany({ orderBy: { code: 'asc' } });
+    return res.json({ items: (items || []).map((i: any) => ({ ...i, gstRate: Number(i.gstRate || 0), cessRate: Number(i.cessRate || 0) })) });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to fetch HSN/SAC master' });
+  }
+});
+
+app.post('/api/admin/hsn-sac', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const body = req.body || {};
+    const settings = await getCompanyGstSettings();
+    const codeType = String(body.codeType || 'HSN').toUpperCase() === 'SAC' ? 'SAC' : 'HSN';
+    const check = validateHsnSacCode(body.code, codeType, {
+      turnoverInr: Number(settings.aggregateAnnualTurnoverInr || 0)
+    });
+    if (!check.valid) return res.status(400).json({ error: check.error });
+    const description = String(body.description || '').trim();
+    if (!description) return res.status(400).json({ error: 'Description is required.' });
+    const gstRate = Number(body.gstRate);
+    if (!Number.isFinite(gstRate) || gstRate < 0 || gstRate > 100) {
+      return res.status(400).json({ error: 'GST rate must be between 0 and 100.' });
+    }
+    const cessRate = Number(body.cessRate || 0);
+    const approvalStatus = ['DRAFT', 'APPROVED', 'SUPERSEDED'].includes(String(body.approvalStatus || '').toUpperCase())
+      ? String(body.approvalStatus).toUpperCase()
+      : 'DRAFT';
+    const effectiveFrom = body.effectiveFrom ? new Date(body.effectiveFrom) : null;
+    const effectiveTo = body.effectiveTo ? new Date(body.effectiveTo) : null;
+
+    const created = await (prisma as any).hsnSacMaster.create({
+      data: {
+        code: check.normalized,
+        codeType,
+        description,
+        gstRate,
+        cessRate: Number.isFinite(cessRate) && cessRate >= 0 ? cessRate : 0,
+        defaultUnit: String(body.defaultUnit || (codeType === 'SAC' ? 'SER' : 'NOS')).trim().toUpperCase(),
+        sourceReference: body.sourceReference ? String(body.sourceReference).trim() : null,
+        effectiveFrom: effectiveFrom && !isNaN(effectiveFrom.getTime()) ? effectiveFrom : null,
+        effectiveTo: effectiveTo && !isNaN(effectiveTo.getTime()) ? effectiveTo : null,
+        approvalStatus,
+        approvedBy: approvalStatus === 'APPROVED' ? (req.user?.email || 'ADMIN') : null,
+        approvedAt: approvalStatus === 'APPROVED' ? new Date() : null,
+        rateHistoryJson: [{ gstRate, cessRate: Number.isFinite(cessRate) ? cessRate : 0, changedAt: new Date().toISOString(), changedBy: req.user?.email || 'ADMIN', sourceReference: body.sourceReference || null }],
+        isActive: body.isActive !== false
+      }
+    });
+
+    await recordInvoiceAuditLog({
+      entityType: 'HSN_SAC',
+      entityId: created.id,
+      action: 'CREATED',
+      actorId: req.user?.id || null,
+      actorEmail: req.user?.email || null,
+      afterJson: { code: created.code, codeType, gstRate, approvalStatus, sourceReference: created.sourceReference }
+    });
+
+    return res.status(201).json({
+      item: { ...created, gstRate: Number(created.gstRate), cessRate: Number(created.cessRate) },
+      warning: check.warning || null
+    });
+  } catch (err: any) {
+    if (err?.code === 'P2002') {
+      return res.status(409).json({ error: 'An HSN/SAC entry with this code already exists.' });
+    }
+    return res.status(500).json({ error: err?.message || 'Failed to create HSN/SAC code' });
+  }
+});
+
+app.put('/api/admin/hsn-sac/:id', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const existing = await (prisma as any).hsnSacMaster.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'HSN/SAC entry not found.' });
+    const body = req.body || {};
+    const settings = await getCompanyGstSettings();
+    const codeType = body.codeType !== undefined ? (String(body.codeType).toUpperCase() === 'SAC' ? 'SAC' : 'HSN') : existing.codeType;
+    let nextCode = existing.code;
+    let warning: string | null = null;
+    if (body.code !== undefined) {
+      const check = validateHsnSacCode(body.code, codeType, {
+        turnoverInr: Number(settings.aggregateAnnualTurnoverInr || 0)
+      });
+      if (!check.valid) return res.status(400).json({ error: check.error });
+      nextCode = check.normalized;
+      warning = check.warning || null;
+    }
+    const gstRate = body.gstRate !== undefined ? Number(body.gstRate) : Number(existing.gstRate);
+    if (!Number.isFinite(gstRate) || gstRate < 0 || gstRate > 100) {
+      return res.status(400).json({ error: 'GST rate must be between 0 and 100.' });
+    }
+    const cessRate = body.cessRate !== undefined ? Math.max(0, Number(body.cessRate) || 0) : Number(existing.cessRate || 0);
+    const approvalStatus = body.approvalStatus !== undefined
+      ? (['DRAFT', 'APPROVED', 'SUPERSEDED'].includes(String(body.approvalStatus).toUpperCase())
+          ? String(body.approvalStatus).toUpperCase()
+          : existing.approvalStatus || 'DRAFT')
+      : (existing.approvalStatus || 'DRAFT');
+    const prevHistory = Array.isArray(existing.rateHistoryJson) ? existing.rateHistoryJson : [];
+    const rateChanged = gstRate !== Number(existing.gstRate) || cessRate !== Number(existing.cessRate || 0);
+    const nextHistory = rateChanged
+      ? [...prevHistory, { gstRate, cessRate, changedAt: new Date().toISOString(), changedBy: req.user?.email || 'ADMIN', sourceReference: body.sourceReference || existing.sourceReference || null }]
+      : prevHistory;
+
+    const effectiveFrom = body.effectiveFrom !== undefined ? (body.effectiveFrom ? new Date(body.effectiveFrom) : null) : existing.effectiveFrom;
+    const effectiveTo = body.effectiveTo !== undefined ? (body.effectiveTo ? new Date(body.effectiveTo) : null) : existing.effectiveTo;
+
+    const updated = await (prisma as any).hsnSacMaster.update({
+      where: { id },
+      data: {
+        code: nextCode,
+        codeType,
+        description: body.description !== undefined ? String(body.description).trim() : existing.description,
+        gstRate,
+        cessRate,
+        defaultUnit: body.defaultUnit !== undefined ? String(body.defaultUnit).trim().toUpperCase() : existing.defaultUnit,
+        sourceReference: body.sourceReference !== undefined ? (String(body.sourceReference).trim() || null) : existing.sourceReference,
+        effectiveFrom: effectiveFrom && !isNaN(new Date(effectiveFrom).getTime()) ? new Date(effectiveFrom) : null,
+        effectiveTo: effectiveTo && !isNaN(new Date(effectiveTo).getTime()) ? new Date(effectiveTo) : null,
+        approvalStatus,
+        approvedBy: approvalStatus === 'APPROVED' ? (existing.approvedBy || req.user?.email || 'ADMIN') : existing.approvedBy,
+        approvedAt: approvalStatus === 'APPROVED' ? (existing.approvedAt || new Date()) : existing.approvedAt,
+        rateHistoryJson: nextHistory,
+        isActive: body.isActive !== undefined ? Boolean(body.isActive) : existing.isActive
+      }
+    });
+
+    await recordInvoiceAuditLog({
+      entityType: 'HSN_SAC',
+      entityId: id,
+      action: 'UPDATED',
+      actorId: req.user?.id || null,
+      actorEmail: req.user?.email || null,
+      beforeJson: { code: existing.code, gstRate: Number(existing.gstRate), approvalStatus: existing.approvalStatus },
+      afterJson: { code: updated.code, gstRate, approvalStatus }
+    });
+
+    return res.json({ item: { ...updated, gstRate: Number(updated.gstRate), cessRate: Number(updated.cessRate) }, warning });
+  } catch (err: any) {
+    if (err?.code === 'P2002') return res.status(409).json({ error: 'Another HSN/SAC entry already uses this code.' });
+    return res.status(500).json({ error: err?.message || 'Failed to update HSN/SAC entry' });
+  }
+});
+
+app.delete('/api/admin/hsn-sac/:id', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const existing = await (prisma as any).hsnSacMaster.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ error: 'HSN/SAC entry not found.' });
+    await (prisma as any).hsnSacMaster.delete({ where: { id } });
+    await recordInvoiceAuditLog({
+      entityType: 'HSN_SAC',
+      entityId: id,
+      action: 'DELETED',
+      actorId: req.user?.id || null,
+      actorEmail: req.user?.email || null,
+      beforeJson: { code: existing.code, description: existing.description }
+    });
+    return res.json({ success: true, id });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to delete HSN/SAC entry' });
+  }
+});
+
+// 4. Admin Invoice Management
+app.get('/api/admin/invoices', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const statusFilter = req.query.status ? String(req.query.status).toUpperCase() : '';
+    const supplyTypeFilter = req.query.supplyType ? String(req.query.supplyType).toUpperCase() : '';
+    const sourceTypeFilter = req.query.sourceType ? String(req.query.sourceType).toUpperCase() : '';
+    const fyFilter = req.query.financialYear ? String(req.query.financialYear).trim() : '';
+    const search = req.query.search ? String(req.query.search).trim().toLowerCase() : '';
+
+    const all = (await (prisma as any).invoice.findMany({
+      include: { items: true, creditNotes: true },
+      orderBy: { createdAt: 'desc' }
+    })) || [];
+
+    const filtered = all.filter((inv: any) => {
+      if (statusFilter && statusFilter !== 'ALL' && inv.status !== statusFilter) return false;
+      if (supplyTypeFilter && supplyTypeFilter !== 'ALL' && inv.supplyType !== supplyTypeFilter) return false;
+      if (sourceTypeFilter && sourceTypeFilter !== 'ALL' && inv.sourceType !== sourceTypeFilter) return false;
+      if (fyFilter && fyFilter !== 'ALL' && inv.financialYear !== fyFilter) return false;
+      if (search) {
+        const cust = inv.customerSnapshot || {};
+        const hay = `${inv.invoiceNumber} ${inv.orderId || ''} ${inv.customOrderId || ''} ${cust.name || ''} ${cust.legalName || ''} ${cust.gstin || ''} ${cust.email || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+    return res.json({
+      invoices: filtered.map(sanitizeInvoiceForClient),
+      total: filtered.length,
+      currentFinancialYear: getIndianFinancialYear()
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to fetch invoices' });
+  }
+});
+
+app.get('/api/admin/invoices/:id', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const inv = await (prisma as any).invoice.findUnique({
+      where: { id: req.params.id },
+      include: { items: true, creditNotes: true }
+    });
+    if (!inv) return res.status(404).json({ error: 'Invoice not found.' });
+    return res.json({ invoice: sanitizeInvoiceForClient(inv) });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load invoice' });
+  }
+});
+
+app.get('/api/admin/invoices/:id/pdf', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const inv = await (prisma as any).invoice.findUnique({
+      where: { id: req.params.id },
+      include: { items: true, creditNotes: true }
+    });
+    if (!inv) return res.status(404).json({ error: 'Invoice not found.' });
+    const buffer = await getInvoicePdfBuffer(inv);
+    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_Invoice_${inv.invoiceNumber}.pdf`, inv.pdfSha256);
+    Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
+    return res.send(buffer);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to download invoice PDF' });
+  }
+});
+
+app.post('/api/admin/invoices/generate-for-order/:orderId', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const result = await generateInvoiceForOrder(req.params.orderId, {
+      trigger: 'ADMIN_MANUAL',
+      forceBypassTiming: true,
+      sendNotifications: req.body?.sendNotifications !== false,
+      publicOrigin: resolvePublicOrigin(req)
+    });
+    if (!result.invoice) {
+      return res.status(400).json({ error: result.skippedReason || 'Could not generate invoice for this order.' });
+    }
+    return res.status(result.created ? 201 : 200).json({
+      invoice: sanitizeInvoiceForClient(result.invoice),
+      created: result.created
+    });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to generate invoice' });
+  }
+});
+
+app.post('/api/admin/invoices/generate-for-custom-order/:customOrderId', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const result = await generateInvoiceForCustomOrder(req.params.customOrderId, {
+      trigger: 'ADMIN_MANUAL',
+      forceBypassTiming: true,
+      sendNotifications: req.body?.sendNotifications !== false,
+      publicOrigin: resolvePublicOrigin(req)
+    });
+    if (!result.invoice) {
+      return res.status(400).json({ error: result.skippedReason || 'Could not generate invoice for this custom order.' });
+    }
+    return res.status(result.created ? 201 : 200).json({
+      invoice: sanitizeInvoiceForClient(result.invoice),
+      created: result.created
+    });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to generate custom order invoice' });
+  }
+});
+
+app.post('/api/admin/invoices/:id/resend-email', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const out = await resendInvoiceEmail(req.params.id, req.body?.email, resolvePublicOrigin(req));
+    return res.json({ invoice: sanitizeInvoiceForClient(out.invoice), result: out.result });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to resend invoice email' });
+  }
+});
+
+app.post('/api/admin/invoices/:id/resend-whatsapp', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const out = await resendInvoiceWhatsapp(req.params.id, resolvePublicOrigin(req));
+    return res.json({ invoice: sanitizeInvoiceForClient(out.invoice), result: out.result });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to resend invoice WhatsApp/SMS' });
+  }
+});
+
+app.post('/api/admin/invoices/:id/guest-link', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const inv = await (prisma as any).invoice.findUnique({ where: { id: req.params.id } });
+    if (!inv) return res.status(404).json({ error: 'Invoice not found.' });
+    const ttlDays = Math.max(1, Math.min(90, Number(req.body?.ttlDays || 30) || 30));
+    const minted = await issueGuestInvoiceToken(inv.id, {
+      ttlDays,
+      label: String(req.body?.label || 'ADMIN_GENERATED').slice(0, 60),
+      createdBy: req.user?.email || req.user?.id
+    });
+    const downloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, resolvePublicOrigin(req));
+    return res.status(201).json({
+      downloadUrl,
+      tokenId: minted.tokenRecord.id,
+      expiresAt: minted.expiresAt.toISOString(),
+      invoiceNumber: inv.invoiceNumber
+    });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to create guest invoice link' });
+  }
+});
+
+app.post('/api/admin/invoices/:id/revoke-tokens', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const out = await revokeInvoiceGuestTokens(req.params.id, req.user?.email || req.user?.id, req.body?.reason);
+    return res.json({ success: true, ...out });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to revoke invoice tokens' });
+  }
+});
+
+app.post('/api/admin/invoices/:id/void', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const updated = await voidInvoice(req.params.id, req.body?.reason, {
+      id: req.user?.id,
+      email: req.user?.email,
+      role: req.user?.role
+    });
+    return res.json({ invoice: sanitizeInvoiceForClient(updated) });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to void invoice' });
+  }
+});
+
+app.post('/api/admin/invoices/:id/credit-notes', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const cn = await generateCreditNoteForInvoice(req.params.id, {
+      reason: req.body?.reason || 'REFUND',
+      reasonDetails: req.body?.reasonDetails,
+      creditNoteType: req.body?.creditNoteType,
+      items: Array.isArray(req.body?.items) ? req.body.items : undefined,
+      refundAmount: req.body?.refundAmount !== undefined && req.body?.refundAmount !== '' ? Number(req.body.refundAmount) : undefined,
+      refundReference: req.body?.refundReference,
+      sendEmail: req.body?.sendEmail !== false,
+      createdBy: req.user?.email || req.user?.id
+    });
+    return res.status(201).json({ creditNote: sanitizeCreditNoteForClient(cn) });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to issue credit note' });
+  }
+});
+
+// Admin Invoice Generation Outbox / Job Queue endpoints
+app.get('/api/admin/invoice-jobs', requireAdminMiddleware, async (_req: Request, res: Response) => {
+  try {
+    const jobs = (await (prisma as any).invoiceGenerationJob.findMany({ orderBy: { createdAt: 'desc' }, take: 100 })) || [];
+    return res.json({ jobs });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to fetch invoice jobs' });
+  }
+});
+
+app.post('/api/admin/invoice-jobs/:id/retry', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const result = await retryInvoiceJob(req.params.id, req.user?.email || req.user?.id);
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to retry invoice job' });
+  }
+});
+
+app.post('/api/admin/invoice-jobs/reconcile', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const out = await recoverStaleAndReconcilePaidOrders({ publicOrigin: resolvePublicOrigin(req) });
+    return res.json(out);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to reconcile invoice jobs' });
+  }
+});
+
+app.post('/api/admin/invoice-jobs/process', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const out = await processDueInvoiceJobs({ limit: Number(req.body?.limit || 20) });
+    return res.json(out);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to process due invoice jobs' });
+  }
+});
+
+app.get('/api/admin/invoice-audit-logs', requireAdminMiddleware, async (_req: Request, res: Response) => {
+  try {
+    const logs = (await (prisma as any).invoiceAuditLog.findMany({ orderBy: { createdAt: 'desc' }, take: 150 })) || [];
+    return res.json({ logs });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load invoice audit logs' });
+  }
+});
+
+app.get('/api/admin/credit-notes', requireAdminMiddleware, async (_req: Request, res: Response) => {
+  try {
+    const list = (await (prisma as any).creditNote.findMany({
+      include: { invoice: true },
+      orderBy: { createdAt: 'desc' }
+    })) || [];
+    return res.json({
+      creditNotes: list.map((cn: any) => ({
+        ...sanitizeCreditNoteForClient(cn),
+        originalInvoiceNumber: cn.invoice?.invoiceNumber || null
+      }))
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load credit notes' });
+  }
+});
+
+app.get('/api/admin/credit-notes/:id/pdf', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const cn = await (prisma as any).creditNote.findUnique({ where: { id: req.params.id } });
+    if (!cn) return res.status(404).json({ error: 'Credit note not found.' });
+    const buffer = await getCreditNotePdfBuffer(cn);
+    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_CreditNote_${cn.creditNoteNumber}.pdf`, cn.pdfSha256);
+    Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
+    return res.send(buffer);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to download credit note PDF' });
+  }
+});
+
+// 5. Customer Invoice Viewing & Secure PDF Download (Strict ownership check)
+app.get('/api/invoices/my', requireAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const list = (await (prisma as any).invoice.findMany({
+      where: { userId: req.user.id },
+      include: { items: true, creditNotes: true },
+      orderBy: { createdAt: 'desc' }
+    })) || [];
+    return res.json({ invoices: list.map(sanitizeInvoiceForClient) });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to fetch your invoices' });
+  }
+});
+
+app.get('/api/orders/:id/invoice', requireAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const order = await prisma.order.findUnique({ where: { id: req.params.id } });
+    if (!order) return res.status(404).json({ error: 'Order not found.' });
+    if (req.user.role !== 'ADMIN' && order.userId !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    const inv = await (prisma as any).invoice.findUnique({
+      where: { orderId: order.id },
+      include: { items: true, creditNotes: true }
+    });
+    if (!inv) return res.status(404).json({ error: 'Invoice has not been issued for this order yet.' });
+    return res.json({ invoice: sanitizeInvoiceForClient(inv) });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load order invoice' });
+  }
+});
+
+app.get('/api/invoices/:id/pdf', requireAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const inv = await (prisma as any).invoice.findUnique({
+      where: { id: req.params.id },
+      include: { items: true, creditNotes: true }
+    });
+    if (!inv) return res.status(404).json({ error: 'Invoice not found.' });
+    if (req.user.role !== 'ADMIN' && inv.userId !== req.user.id) {
+      return res.status(403).json({ error: 'You are not authorized to download this invoice.' });
+    }
+    const buffer = await getInvoicePdfBuffer(inv);
+    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_Invoice_${inv.invoiceNumber}.pdf`, inv.pdfSha256);
+    Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
+    return res.send(buffer);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to download invoice PDF' });
+  }
+});
+
+app.get('/api/credit-notes/:id/pdf', requireAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const cn = await (prisma as any).creditNote.findUnique({ where: { id: req.params.id } });
+    if (!cn) return res.status(404).json({ error: 'Credit note not found.' });
+    if (req.user.role !== 'ADMIN' && cn.userId !== req.user.id) {
+      return res.status(403).json({ error: 'You are not authorized to download this credit note.' });
+    }
+    const buffer = await getCreditNotePdfBuffer(cn);
+    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_CreditNote_${cn.creditNoteNumber}.pdf`, cn.pdfSha256);
+    Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
+    return res.send(buffer);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to download credit note PDF' });
+  }
+});
+
+// 5b. Secure Guest Invoice Access (Rate-limited, SHA-256 token hash, no PII exposure, private/no-store)
+app.get('/api/guest/invoices/:token', guestInvoiceRateLimiter.middleware(), async (req: Request, res: Response) => {
+  try {
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const check = await verifyGuestInvoiceToken(req.params.token);
+    if (!check.valid || !check.invoice) {
+      return res.status(404).json({ error: check.reason || 'Invoice access link is invalid or expired.' });
+    }
+    const inv = check.invoice;
+    return res.json({
+      invoiceNumber: inv.invoiceNumber,
+      invoiceType: inv.invoiceType,
+      financialYear: inv.financialYear,
+      issueDate: inv.issueDate,
+      totalAmount: Number(inv.totalAmount || 0),
+      status: inv.status,
+      expiresAt: check.tokenRecord?.expiresAt || null
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to verify invoice link' });
+  }
+});
+
+app.get('/api/guest/invoices/:token/pdf', guestInvoiceRateLimiter.middleware(), async (req: Request, res: Response) => {
+  try {
+    const check = await verifyGuestInvoiceToken(req.params.token);
+    if (!check.valid || !check.invoice) {
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      return res.status(404).json({ error: check.reason || 'Invoice access link is invalid or expired.' });
+    }
+    const inv = check.invoice;
+    const buffer = await getInvoicePdfBuffer(inv);
+    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_${inv.invoiceNumber}.pdf`, inv.pdfSha256);
+    Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
+    return res.send(buffer);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to download invoice PDF' });
+  }
+});
+
+// 6. Admin GST Reports & Exports (Sales Register, HSN/SAC Summary, B2B/B2C, Missing HSN, CSV, Excel)
+const parseGstReportFilters = (q: any) => ({
+  fromDate: q.fromDate ? String(q.fromDate) : undefined,
+  toDate: q.toDate ? String(q.toDate) : undefined,
+  financialYear: q.financialYear && q.financialYear !== 'ALL' ? String(q.financialYear) : undefined,
+  supplyType: (['B2B', 'B2C'].includes(String(q.supplyType || '').toUpperCase()) ? String(q.supplyType).toUpperCase() : 'ALL') as 'ALL' | 'B2B' | 'B2C',
+  sourceType: (['ORDER', 'CUSTOM_ORDER'].includes(String(q.sourceType || '').toUpperCase()) ? String(q.sourceType).toUpperCase() : 'ALL') as 'ALL' | 'ORDER' | 'CUSTOM_ORDER',
+  documentType: q.documentType && q.documentType !== 'ALL' ? String(q.documentType).toUpperCase() : undefined,
+  includeCreditNotes: q.includeCreditNotes !== 'false',
+  includeVoid: q.includeVoid === 'true'
+});
+
+app.get('/api/admin/gst-reports/missing-hsn', requireAdminMiddleware, async (_req: Request, res: Response) => {
+  try {
+    return res.json(await getMissingHsnClassificationReport());
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to generate missing HSN report' });
+  }
+});
+
+app.get('/api/admin/gst-reports/sales-register', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    return res.json(await getGstSalesRegister(parseGstReportFilters(req.query)));
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to generate GST sales register' });
+  }
+});
+
+app.get('/api/admin/gst-reports/hsn-summary', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    return res.json(await getHsnSummaryReport(parseGstReportFilters(req.query)));
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to generate HSN/SAC summary report' });
+  }
+});
+
+app.get('/api/admin/gst-reports/b2b-b2c', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    return res.json(await getB2bB2cReport(parseGstReportFilters(req.query)));
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to generate B2B/B2C sales report' });
+  }
+});
+
+app.get('/api/admin/gst-reports/export/csv', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const rawType = String(req.query.type || 'sales-register').toLowerCase();
+    const reportType = (['sales-register', 'hsn-summary', 'b2b', 'b2c'].includes(rawType) ? rawType : 'sales-register') as 'sales-register' | 'hsn-summary' | 'b2b' | 'b2c';
+    const { filename, content } = await exportGstReportCsv(reportType, parseGstReportFilters(req.query));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send('\uFEFF' + content);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to export CSV report' });
+  }
+});
+
+app.get('/api/admin/gst-reports/export/excel', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const { filename, buffer } = await exportGstReportExcel(parseGstReportFilters(req.query));
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send(buffer);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to export Excel report' });
   }
 });
 

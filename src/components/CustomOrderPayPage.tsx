@@ -8,7 +8,8 @@ import {
   ShieldCheck,
   RefreshCw,
   ArrowLeft,
-  ExternalLink
+  ExternalLink,
+  Download
 } from 'lucide-react';
 
 interface CustomOrderPayPageProps {
@@ -47,6 +48,8 @@ interface CustomPaySessionData {
   environment?: 'PRODUCTION' | 'SANDBOX';
   cashfreeOrderId?: string | null;
   paymentSessionId?: string | null;
+  invoiceNumber?: string | null;
+  guestInvoiceDownloadUrl?: string | null;
 }
 
 export const CustomOrderPayPage: React.FC<CustomOrderPayPageProps> = ({
@@ -129,7 +132,15 @@ export const CustomOrderPayPage: React.FC<CustomOrderPayPageProps> = ({
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.isPaid) {
         setSession((prev) =>
-          prev ? { ...prev, paymentStatus: 'PAID', paidAt: data.paidAt || new Date().toISOString() } : prev
+          prev
+            ? {
+                ...prev,
+                paymentStatus: 'PAID',
+                paidAt: data.paidAt || new Date().toISOString(),
+                invoiceNumber: data.invoiceNumber || prev.invoiceNumber || null,
+                guestInvoiceDownloadUrl: data.guestInvoiceDownloadUrl || prev.guestInvoiceDownloadUrl || null
+              }
+            : prev
         );
         setStatusMessage('Payment confirmed via Cashfree!');
       } else if (!silent) {
@@ -297,7 +308,7 @@ export const CustomOrderPayPage: React.FC<CustomOrderPayPageProps> = ({
               )}
 
               {session.paymentStatus === 'PAID' ? (
-                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-5 text-center space-y-2">
+                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-5 text-center space-y-2.5">
                   <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto" />
                   <h2 className="text-base font-extrabold text-emerald-900">Payment Received</h2>
                   <p className="text-xs text-emerald-700">
@@ -306,6 +317,15 @@ export const CustomOrderPayPage: React.FC<CustomOrderPayPageProps> = ({
                       ? ` Settled on ${new Date(session.paidAt).toLocaleDateString('en-IN')}.`
                       : ''}
                   </p>
+                  {session.guestInvoiceDownloadUrl && (
+                    <a
+                      href={session.guestInvoiceDownloadUrl}
+                      className="inline-flex items-center gap-1.5 mt-1 px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download {session.invoiceNumber ? `Invoice (${session.invoiceNumber})` : 'Invoice PDF'}</span>
+                    </a>
+                  )}
                 </div>
               ) : session.paymentStatus === 'CANCELLED' || isExpired ? (
                 <div className="bg-rose-50 border border-rose-200 rounded-2xl p-4 text-center space-y-1.5">

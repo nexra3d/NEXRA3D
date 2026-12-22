@@ -135,6 +135,18 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
   const [resendingState, setResendingState] = useState<{ id: string; channel: 'email' | 'sms' } | null>(null);
 
   // Confirm Dialog state (replaces window.confirm / window.alert)
+  const [manualPayModal, setManualPayModal] = useState<{
+    orderId: string;
+    expectedAmount: number;
+    paymentMethod: string;
+    paymentReference: string;
+    amountReceived: string;
+    paymentDate: string;
+    reason: string;
+    evidenceReference: string;
+    submitting: boolean;
+    error: string | null;
+  } | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{
     title: string;
     message: string;
@@ -161,6 +173,10 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
   const [discountAmount, setDiscountAmount] = useState('0');
   const [gstRate, setGstRate] = useState<number>(18);
   const [gstMode, setGstMode] = useState<GstPricingMode>('EXCLUSIVE');
+  const [hsnSacCode, setHsnSacCode] = useState('');
+  const [customerBillingType, setCustomerBillingType] = useState<'B2C' | 'B2B'>('B2C');
+  const [customerLegalName, setCustomerLegalName] = useState('');
+  const [customerGstin, setCustomerGstin] = useState('');
   const [supplierState, setSupplierState] = useState<string>('Telangana');
   const [deliveryType, setDeliveryType] = useState<CustomOrderDeliveryType>('STORE_PICKUP');
 
@@ -811,6 +827,10 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
           discountAmount: Math.max(0, Number(discountAmount) || 0),
           gstRate,
           gstMode,
+          hsnSacCode: hsnSacCode.trim() || undefined,
+          customerBillingType,
+          customerLegalName: customerBillingType === 'B2B' ? customerLegalName.trim() || undefined : undefined,
+          customerGstin: customerBillingType === 'B2B' ? customerGstin.trim().toUpperCase() || undefined : undefined,
           deliveryType,
           deliveryAddressLine1: deliveryType === 'HOME_DELIVERY' ? deliveryAddressLine1.trim() : undefined,
           deliveryAddressLine2: deliveryType === 'HOME_DELIVERY' ? deliveryAddressLine2.trim() || undefined : undefined,
@@ -880,6 +900,10 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
           discountAmount: previewPayload.discountAmount,
           gstRate: previewPayload.gstRate,
           gstMode: previewPayload.gstMode,
+          hsnSacCode: hsnSacCode.trim() || undefined,
+          customerBillingType,
+          customerLegalName: customerBillingType === 'B2B' ? customerLegalName.trim() || undefined : undefined,
+          customerGstin: customerBillingType === 'B2B' ? customerGstin.trim().toUpperCase() || undefined : undefined,
           deliveryType,
           deliveryAddressLine1: deliveryType === 'HOME_DELIVERY' ? deliveryAddressLine1.trim() : undefined,
           deliveryAddressLine2: deliveryType === 'HOME_DELIVERY' ? deliveryAddressLine2.trim() || undefined : undefined,
@@ -1180,28 +1204,57 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
   };
 
   const handleMarkAsPaid = (orderId: string) => {
-    setPendingConfirm({
-      title: `Confirm Manual Payment (${orderId})`,
-      message: 'Mark this custom order as Paid? Use only if customer settled offline via cash or direct bank transfer.',
-      confirmLabel: 'Confirm Mark as Paid',
-      tone: 'success',
-      onConfirm: async () => {
-        const res = await fetch(`/api/admin/custom-orders/${encodeURIComponent(orderId)}/mark-paid`, {
-          method: 'POST',
-          headers: getAuthHeaders(),
-          credentials: 'include'
-        });
-        const data = await res.json();
-        if (res.ok && data.customOrder) {
-          recentlySavedRef.current.set(data.customOrder.id, { order: data.customOrder, timestamp: Date.now() });
-          setCustomOrders((prev) => prev.map((o) => (o.id === data.customOrder.id ? data.customOrder : o)));
-          if (activeQrOrder?.id === data.customOrder.id) setActiveQrOrder(data.customOrder);
-          setActionFeedback('Custom order marked as Paid.');
-          if (onOrderPaid) onOrderPaid();
-          if (onOrdersChange) onOrdersChange();
-        }
-      }
+    const target = customOrders.find((o) => o.id === orderId);
+    const expected = Number(target?.finalPayableAmount ?? target?.amount ?? 0);
+    setManualPayModal({
+      orderId,
+      expectedAmount: expected,
+      paymentMethod: 'UPI_OFFLINE',
+      paymentReference: '',
+      amountReceived: expected > 0 ? expected.toFixed(2) : '',
+      paymentDate: new Date().toISOString().slice(0, 10),
+      reason: '',
+      evidenceReference: '',
+      submitting: false,
+      error: null
     });
+  };
+
+  const handleSubmitManualPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualPayModal) return;
+    setManualPayModal((prev) => (prev ? { ...prev, submitting: true, error: null } : prev));
+    try {
+      const res = await fetch(`/api/admin/custom-orders/${encodeURIComponent(manualPayModal.orderId)}/mark-paid`, {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        credentials: 'include',
+        body: JSON.stringify({
+          paymentMethod: manualPayModal.paymentMethod,
+          paymentReference: manualPayModal.paymentReference.trim(),
+          amountReceived: Number(manualPayModal.amountReceived),
+          paymentDate: manualPayModal.paymentDate,
+          reason: manualPayModal.reason.trim(),
+          evidenceReference: manualPayModal.evidenceReference.trim() || undefined
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setManualPayModal((prev) => (prev ? { ...prev, submitting: false, error: data.error || 'Failed to record manual payment.' } : prev));
+        return;
+      }
+      if (data.customOrder) {
+        recentlySavedRef.current.set(data.customOrder.id, { order: data.customOrder, timestamp: Date.now() });
+        setCustomOrders((prev) => prev.map((o) => (o.id === data.customOrder.id ? data.customOrder : o)));
+        if (activeQrOrder?.id === data.customOrder.id) setActiveQrOrder(data.customOrder);
+        setActionFeedback('Manual offline payment recorded with audit log (MANUAL_OFFLINE).');
+        if (onOrderPaid) onOrderPaid();
+        if (onOrdersChange) onOrdersChange();
+      }
+      setManualPayModal(null);
+    } catch (err: any) {
+      setManualPayModal((prev) => (prev ? { ...prev, submitting: false, error: err?.message || 'Request failed.' } : prev));
+    }
   };
 
   const handleCancelOrder = (orderId: string) => {
@@ -2116,6 +2169,60 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                           className="w-full bg-white border border-slate-300 rounded-lg p-2 text-xs"
                         />
                       </div>
+                    </div>
+
+                    {/* Phase 2: HSN/SAC & B2B Customer Billing */}
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 bg-indigo-50/40 border border-indigo-100 rounded-xl p-2.5">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-600 mb-1">HSN / SAC Code</label>
+                        <input
+                          type="text"
+                          placeholder="Optional 4–8 digit"
+                          value={hsnSacCode}
+                          onChange={(e) => {
+                            setHsnSacCode(e.target.value.replace(/\D/g, '').slice(0, 8));
+                            invalidatePreview();
+                          }}
+                          className="w-full bg-white border border-slate-300 rounded-lg p-1.5 text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-600 mb-1">Billing Type</label>
+                        <select
+                          value={customerBillingType}
+                          onChange={(e) => {
+                            setCustomerBillingType(e.target.value as 'B2C' | 'B2B');
+                            invalidatePreview();
+                          }}
+                          className="w-full bg-white border border-slate-300 rounded-lg p-1.5 text-xs font-semibold"
+                        >
+                          <option value="B2C">B2C (Consumer)</option>
+                          <option value="B2B">B2B (Business / GST)</option>
+                        </select>
+                      </div>
+                      {customerBillingType === 'B2B' && (
+                        <>
+                          <div>
+                            <label className="block text-[10px] font-semibold text-slate-600 mb-1">Legal Company Name</label>
+                            <input
+                              value={customerLegalName}
+                              onChange={(e) => { setCustomerLegalName(e.target.value); invalidatePreview(); }}
+                              placeholder="Registered name"
+                              className="w-full bg-white border border-slate-300 rounded-lg p-1.5 text-xs"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-semibold text-slate-600 mb-1">Customer GSTIN</label>
+                            <input
+                              value={customerGstin}
+                              maxLength={15}
+                              onChange={(e) => { setCustomerGstin(e.target.value.toUpperCase()); invalidatePreview(); }}
+                              placeholder="15-char GSTIN"
+                              className="w-full bg-white border border-slate-300 rounded-lg p-1.5 text-xs font-mono"
+                            />
+                          </div>
+                        </>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
@@ -3476,6 +3583,113 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* AUDITED MANUAL OFFLINE PAYMENT MODAL                                  */}
+      {/* ===================================================================== */}
+      {manualPayModal && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <form onSubmit={handleSubmitManualPayment} className="bg-white border border-slate-200 rounded-2xl w-full max-w-md p-5 space-y-3.5 shadow-2xl">
+            <h3 className="text-sm font-extrabold text-slate-900">Record Manual Offline Payment ({manualPayModal.orderId})</h3>
+            <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+              This will mark the order as <strong>MANUAL_OFFLINE</strong> (distinct from Cashfree verified payments) and write an immutable audit log entry.
+            </p>
+            {manualPayModal.error && (
+              <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2.5 font-semibold">{manualPayModal.error}</div>
+            )}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Payment Method *</label>
+                <select
+                  required
+                  value={manualPayModal.paymentMethod}
+                  onChange={(e) => setManualPayModal({ ...manualPayModal, paymentMethod: e.target.value })}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 bg-white"
+                >
+                  <option value="UPI_OFFLINE">UPI (Offline)</option>
+                  <option value="CASH">Cash</option>
+                  <option value="BANK_TRANSFER">Bank Transfer</option>
+                  <option value="NEFT_RTGS_IMPS">NEFT / RTGS / IMPS</option>
+                  <option value="CARD_POS">Card (POS)</option>
+                  <option value="CHEQUE">Cheque</option>
+                  <option value="OTHER">Other</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Payment Date *</label>
+                <input
+                  required
+                  type="date"
+                  value={manualPayModal.paymentDate}
+                  onChange={(e) => setManualPayModal({ ...manualPayModal, paymentDate: e.target.value })}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Reference / UTR / Receipt *</label>
+                <input
+                  required
+                  minLength={3}
+                  value={manualPayModal.paymentReference}
+                  onChange={(e) => setManualPayModal({ ...manualPayModal, paymentReference: e.target.value })}
+                  placeholder="UTR / Receipt No"
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Exact Amount (₹) *</label>
+                <input
+                  required
+                  type="number"
+                  step="0.01"
+                  value={manualPayModal.amountReceived}
+                  onChange={(e) => setManualPayModal({ ...manualPayModal, amountReceived: e.target.value })}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 font-mono"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[10px] font-bold text-slate-600 mb-1">Reason for Manual Confirmation *</label>
+              <textarea
+                required
+                minLength={5}
+                rows={2}
+                value={manualPayModal.reason}
+                onChange={(e) => setManualPayModal({ ...manualPayModal, reason: e.target.value })}
+                placeholder="e.g., Paid in cash at Pragati Nagar studio counter"
+                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] font-bold text-slate-600 mb-1">Evidence Reference (Optional)</label>
+              <input
+                value={manualPayModal.evidenceReference}
+                onChange={(e) => setManualPayModal({ ...manualPayModal, evidenceReference: e.target.value })}
+                placeholder="e.g., Bank statement line / receipt slip photo ID"
+                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setManualPayModal(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={manualPayModal.submitting}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+              >
+                {manualPayModal.submitting ? 'Recording...' : 'Confirm Manual Payment'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

@@ -22,7 +22,9 @@ import {
   Building2,
   Home,
   Briefcase,
-  X
+  X,
+  FileText,
+  Download
 } from 'lucide-react';
 import { updateProfileSchema, changePasswordSchema } from '../lib/validation';
 import { User, Order, Address } from '../types';
@@ -121,6 +123,46 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
 
   // Orders state
   const [retryingOrderId, setRetryingOrderId] = useState<string | null>(null);
+  const [myInvoicesByOrder, setMyInvoicesByOrder] = useState<Record<string, any>>({});
+  const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    apiFetch('/api/invoices/my')
+      .then((res) => (res.ok ? res.json() : { invoices: [] }))
+      .then((data) => {
+        const map: Record<string, any> = {};
+        for (const inv of data?.invoices || []) {
+          if (inv.orderId) map[inv.orderId] = inv;
+        }
+        setMyInvoicesByOrder(map);
+      })
+      .catch(() => {});
+  }, [user?.id, currentSubSection, orders.length]);
+
+  const handleDownloadCustomerPdf = async (url: string, filename: string, docId: string) => {
+    setDownloadingDocId(docId);
+    try {
+      const res = await apiFetch(url);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Could not download PDF');
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+    } catch (e: any) {
+      console.error('Invoice download failed:', e?.message || e);
+    } finally {
+      setDownloadingDocId(null);
+    }
+  };
 
   // Addresses State
   const [userAddresses, setUserAddresses] = useState<Address[]>([]);
@@ -1172,6 +1214,45 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                                 {retryingOrderId === order.id ? 'Retrying...' : 'Retry Payment'}
                               </button>
                             )}
+
+                            {myInvoicesByOrder[order.id] && (
+                              <button
+                                onClick={() =>
+                                  handleDownloadCustomerPdf(
+                                    `/api/invoices/${myInvoicesByOrder[order.id].id}/pdf`,
+                                    `NEXRA3D_Invoice_${String(myInvoicesByOrder[order.id].invoiceNumber || order.orderNumber).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`,
+                                    myInvoicesByOrder[order.id].id
+                                  )
+                                }
+                                disabled={downloadingDocId === myInvoicesByOrder[order.id].id}
+                                className="bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 font-extrabold text-xs px-3 py-2 rounded-xl transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                                title={`Download ${myInvoicesByOrder[order.id].invoiceNumber}`}
+                              >
+                                <FileText className="w-3.5 h-3.5" />
+                                <span>{downloadingDocId === myInvoicesByOrder[order.id].id ? 'Loading...' : 'Invoice PDF'}</span>
+                                <Download className="w-3 h-3" />
+                              </button>
+                            )}
+
+                            {Array.isArray(myInvoicesByOrder[order.id]?.creditNotes) &&
+                              myInvoicesByOrder[order.id].creditNotes.map((cn: any) => (
+                                <button
+                                  key={cn.id}
+                                  onClick={() =>
+                                    handleDownloadCustomerPdf(
+                                      `/api/credit-notes/${cn.id}/pdf`,
+                                      `NEXRA3D_CreditNote_${String(cn.creditNoteNumber).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`,
+                                      cn.id
+                                    )
+                                  }
+                                  disabled={downloadingDocId === cn.id}
+                                  className="bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 font-bold text-xs px-2.5 py-2 rounded-xl transition-all cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                                  title={`Download Credit Note ${cn.creditNoteNumber}`}
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>CN</span>
+                                </button>
+                              ))}
 
                             {onSelectOrderToTrack && (
                               <button

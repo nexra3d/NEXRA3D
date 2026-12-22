@@ -53,9 +53,10 @@ import {
 } from '../types';
 
 import { AdminPrivacyTab } from './AdminPrivacyTab';
+import { AdminInvoicesTab } from './AdminInvoicesTab';
 import { CustomOrdersPanel } from './CustomOrdersPanel';
 import { OptimizedImage } from './OptimizedImage';
-import { Shield } from 'lucide-react';
+import { Shield, FileText } from 'lucide-react';
 
 interface AdminDashboardProps {
   isOpen: boolean;
@@ -77,7 +78,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onRefreshData
 }) => {
   const [activeTab, setActiveTab] = useState<
-    'overview' | 'products' | 'categories' | 'inventory' | 'orders' | 'custom-orders' | 'shipments' | 'coupons' | 'customers' | 'payments' | 'reports' | 'integrations' | 'privacy'
+    'overview' | 'products' | 'categories' | 'inventory' | 'orders' | 'custom-orders' | 'invoices' | 'shipments' | 'coupons' | 'customers' | 'payments' | 'reports' | 'integrations' | 'privacy'
   >('overview');
 
   const [analytics, setAnalytics] = useState<SalesReport | null>(null);
@@ -469,6 +470,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [prodPrice, setProdPrice] = useState('');
   const [prodMrp, setProdMrp] = useState('');
   const [prodTax, setProdTax] = useState('18');
+  const [prodHsnSacId, setProdHsnSacId] = useState('');
+  const [prodHsnSacCode, setProdHsnSacCode] = useState('');
+  const [prodGstMode, setProdGstMode] = useState('');
+  const [hsnOptions, setHsnOptions] = useState<Array<{ id: string; code: string; codeType: string; description: string; gstRate: number }>>([]);
   const [prodDiscount, setProdDiscount] = useState('0');
   const [prodCategoryId, setProdCategoryId] = useState('');
   const [prodStock, setProdStock] = useState('25');
@@ -794,6 +799,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setProdLength('');
     setProdWidth('');
     setProdHeight('');
+    setProdHsnSacId('');
+    setProdHsnSacCode('');
+    setProdGstMode('');
     setProductFormError(null);
     setProductImages([]);
     setPendingProductImages([]);
@@ -819,17 +827,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Open Add Product Modal
   const handleOpenAddProduct = () => {
     resetProductForm();
+    fetch('/api/hsn-sac/active', { headers: getAuthHeaders() })
+      .then((r) => (r.ok ? r.json() : { items: [] }))
+      .then((d) => setHsnOptions(d.items || []))
+      .catch(() => {});
     setShowProductModal(true);
   };
 
   // Open Edit Product Modal
   const handleOpenEditProduct = (p: Product) => {
     setEditingProductId(p.id);
+    if (hsnOptions.length === 0) {
+      fetch('/api/hsn-sac/active', { headers: getAuthHeaders() })
+        .then((r) => (r.ok ? r.json() : { items: [] }))
+        .then((d) => setHsnOptions(d.items || []))
+        .catch(() => {});
+    }
     setProdName(p.name || p.title || '');
     setProdSku(p.sku || '');
     setProdPrice(String(p.price || ''));
     setProdMrp(String(p.mrp || p.price || ''));
     setProdTax(String(p.taxPercentage || '18'));
+    setProdHsnSacId((p as any).hsnSacId || '');
+    setProdHsnSacCode((p as any).hsnSacCode || '');
+    setProdGstMode((p as any).gstMode || '');
     setProdDiscount(String(p.discountPercentage || '0'));
     setProdCategoryId(p.categoryId || categories[0]?.id || '');
     setProdStock(String(p.stockQuantity ?? p.stock ?? 25));
@@ -1490,6 +1511,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       price: price,
       mrp: mrp,
       taxPercentage: Number(prodTax || 0),
+      hsnSacId: prodHsnSacId || null,
+      hsnSacCode: prodHsnSacCode.trim() || null,
+      gstMode: prodGstMode === 'INCLUSIVE' || prodGstMode === 'EXCLUSIVE' ? prodGstMode : null,
       discountPercentage: Number(prodDiscount || 0),
       categoryId: categoryId,
       stockQuantity: Number(prodStock || 0),
@@ -2260,6 +2284,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </button>
 
           <button
+            onClick={() => setActiveTab('invoices')}
+            className={`px-4 py-2.5 rounded-t-xl transition-colors cursor-pointer flex items-center gap-1.5 ${
+              activeTab === 'invoices' ? 'bg-white text-indigo-600 border-t-2 border-indigo-600 shadow-xs' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
+            }`}
+          >
+            <FileText className="w-4 h-4 text-indigo-600" />
+            <span>GST &amp; Invoices</span>
+          </button>
+
+          <button
             onClick={() => setActiveTab('reports')}
             className={`px-4 py-2.5 rounded-t-xl transition-colors cursor-pointer flex items-center gap-1.5 ${
               activeTab === 'reports' ? 'bg-white text-indigo-600 border-t-2 border-indigo-600 shadow-xs' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
@@ -2317,6 +2351,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           )}
           {activeTab === 'privacy' && <AdminPrivacyTab />}
+          {activeTab === 'invoices' && <AdminInvoicesTab getAuthHeaders={getAuthHeaders} />}
           {activeTab === 'custom-orders' && (
             <CustomOrdersPanel
               getAuthHeaders={getAuthHeaders}
@@ -2652,6 +2687,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         onChange={(e) => setProdTax(e.target.value)}
                         className="w-full bg-white border border-slate-300 rounded-xl p-2.5 text-slate-800"
                       />
+                    </div>
+                  </div>
+
+                  {/* Phase 2: Product HSN/SAC & GST Mode */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-indigo-50/50 border border-indigo-100 rounded-xl p-3">
+                    <div>
+                      <label className="block text-slate-600 font-semibold mb-1">HSN / SAC Master</label>
+                      <select
+                        value={prodHsnSacId}
+                        onChange={(e) => {
+                          const id = e.target.value;
+                          setProdHsnSacId(id);
+                          const found = hsnOptions.find((h) => h.id === id);
+                          if (found) {
+                            setProdHsnSacCode(found.code);
+                            setProdTax(String(found.gstRate));
+                          }
+                        }}
+                        className="w-full bg-white border border-slate-300 rounded-xl p-2 text-xs text-slate-800"
+                      >
+                        <option value="">-- Select from Master --</option>
+                        {hsnOptions.map((h) => (
+                          <option key={h.id} value={h.id}>
+                            {h.code} ({h.codeType}) — {h.gstRate}%
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-slate-600 font-semibold mb-1">HSN/SAC Code (Override)</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. 4–8 digit code"
+                        value={prodHsnSacCode}
+                        onChange={(e) => setProdHsnSacCode(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                        className="w-full bg-white border border-slate-300 rounded-xl p-2 text-xs font-mono text-slate-800"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-600 font-semibold mb-1">Product GST Mode</label>
+                      <select
+                        value={prodGstMode}
+                        onChange={(e) => setProdGstMode(e.target.value)}
+                        className="w-full bg-white border border-slate-300 rounded-xl p-2 text-xs text-slate-800"
+                      >
+                        <option value="">Store Default</option>
+                        <option value="EXCLUSIVE">GST Exclusive</option>
+                        <option value="INCLUSIVE">GST Inclusive</option>
+                      </select>
                     </div>
                   </div>
 

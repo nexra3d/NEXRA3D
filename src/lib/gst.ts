@@ -9,6 +9,11 @@
 export type GstPricingMode = 'EXCLUSIVE' | 'INCLUSIVE';
 export type OrderDeliveryMethod = 'STORE_PICKUP' | 'HOME_DELIVERY';
 export type GstTaxType = 'CGST_SGST' | 'IGST' | 'NONE';
+export type ShippingTaxTreatment =
+  | 'COMPOSITE_PRINCIPAL'
+  | 'MIXED_HIGHEST'
+  | 'INDEPENDENT_SAC'
+  | 'EXEMPT';
 
 export const DEFAULT_SUPPLIER_STATE = 'Telangana';
 export const SUPPORTED_GST_RATES = [0, 5, 12, 18, 28] as const;
@@ -213,9 +218,14 @@ export interface GstCalculationInput {
   discountAmount?: number;
   deliveryMethod: OrderDeliveryMethod;
   deliveryCharges?: number;
+  deliveryDiscountAmount?: number;
   deliveryChargesPricingMode?: GstPricingMode;
   deliveryGstRate?: number;
+  shippingTaxTreatment?: ShippingTaxTreatment;
+  carrierInwardGstMode?: GstPricingMode;
+  carrierInwardGstRate?: number;
   supplierState?: string;
+  supplierRegistered?: boolean;
   destinationState?: string | null;
   defaultPricingMode?: GstPricingMode;
 }
@@ -223,16 +233,21 @@ export interface GstCalculationInput {
 export interface GstCalculationResult {
   deliveryMethod: OrderDeliveryMethod;
   supplierState: string;
+  supplierRegistered: boolean;
   placeOfSupplyState: string;
   isIntraState: boolean;
   taxType: GstTaxType;
   gstMode: GstPricingMode;
+  shippingTaxTreatment: ShippingTaxTreatment;
   effectiveGstRate: number;
+  highestItemGstRate: number;
   deliveryGstRate: number;
   productSubtotal: number;
   productTaxableAmount: number;
   productGstAmount: number;
   discountAmount: number;
+  deliveryGrossCharges: number;
+  deliveryDiscountAmount: number;
   deliveryCharges: number;
   deliveryTaxableAmount: number;
   deliveryGstAmount: number;
@@ -243,6 +258,7 @@ export interface GstCalculationResult {
   igstAmount: number;
   totalGstAmount: number;
   finalPayableAmount: number;
+  warnings: string[];
   paise: {
     productSubtotal: number;
     productTaxable: number;
@@ -307,11 +323,20 @@ export function calculateGstBreakdown(input: GstCalculationInput): GstCalculatio
     }
   }
 
+  const supplierRegistered = input.supplierRegistered !== false;
+  const warnings: string[] = [];
+
+  if (!supplierRegistered) {
+    warnings.push('Supplier is unregistered (or composition dealer): outward GST is forced to 0%.');
+  }
+
   let productGrossPaise = 0;
   let productTaxablePaise = 0;
   let productGstPaise = 0;
   let dominantTaxablePaise = -1;
   let dominantGstRate = 0;
+  let highestItemGstRate = 0;
+  const distinctRates = new Set<number>();
 
   const itemBreakdowns: GstLineItemBreakdown[] = safeItems.map((it, idx) => {
     const qty = Math.max(0, Math.floor(Number(it.quantity) || 0));
@@ -319,7 +344,7 @@ export function calculateGstBreakdown(input: GstCalculationInput): GstCalculatio
     const grossPaise = rawGrossPerLine[idx];
     const discountPaise = lineDiscountsPaise[idx] || 0;
     const netLinePaise = Math.max(0, grossPaise - discountPaise);
-    const rate = clampGstRate(it.gstRate);
+    const rate = supplierRegistered ? clampGstRate(it.gstRate) : 0;
     const rateBasisPoints = Math.round(rate * 100); // 18% -> 1800
     const mode: GstPricingMode = it.pricingMode === 'INCLUSIVE'
       ? 'INCLUSIVE'
@@ -327,11 +352,18 @@ export function calculateGstBreakdown(input: GstCalculationInput): GstCalculatio
       ? 'EXCLUSIVE'
       : defaultPricingMode;
 
+    if (rate > highestItemGstRate) highestItemGstRate = rate;
+    distinctRates.add(rate);
+
     let taxablePaise = 0;
     let gstPaise = 0;
     let lineTotalPaise = 0;
 
-    if (mode === 'INCLUSIVE') {
+    if (!supplierRegistered) {
+      taxablePaise = netLinePaise;
+      gstPaise = 0;
+      lineTotalPaise = netLinePaise;
+    } else if (mode === 'INCLUSIVE') {
       // Price already includes GST: extract base taxable value without double taxation
       taxablePaise =
         rateBasisPoints > 0
@@ -381,20 +413,50 @@ export function calculateGstBreakdown(input: GstCalculationInput): GstCalculatio
     };
   });
 
-  // Delivery charges & GST on delivery charges (Composite supply rule: defaults to principal supply rate)
-  const rawDeliveryPaise =
+  // Delivery charges & outward customer GST treatment (decoupled from carrier inward GST)
+  const rawGrossDeliveryPaise =
     deliveryMethod === 'STORE_PICKUP' ? 0 : Math.max(0, rupeesToPaise(input.deliveryCharges));
-  const deliveryGstRate =
-    rawDeliveryPaise === 0
+  const deliveryDiscountPaise =
+    rawGrossDeliveryPaise === 0
       ? 0
-      : input.deliveryGstRate !== undefined && input.deliveryGstRate !== null
-      ? clampGstRate(input.deliveryGstRate)
-      : dominantGstRate;
+      : Math.min(rawGrossDeliveryPaise, Math.max(0, rupeesToPaise(input.deliveryDiscountAmount)));
+  const rawDeliveryPaise = Math.max(0, rawGrossDeliveryPaise - deliveryDiscountPaise);
+
+  const requestedTreatment: ShippingTaxTreatment =
+    input.shippingTaxTreatment || 'COMPOSITE_PRINCIPAL';
+
+  if (distinctRates.size > 1 && requestedTreatment === 'COMPOSITE_PRINCIPAL' && input.deliveryGstRate === undefined && rawDeliveryPaise > 0) {
+    warnings.push(
+      'Mixed-rate cart detected with COMPOSITE_PRINCIPAL shipping treatment. Review whether supplies are naturally bundled (Sec. 8(a)) or mixed/independent (Sec. 8(b) / SAC).'
+    );
+  }
+
+  let deliveryGstRate = 0;
+  if (!supplierRegistered || rawDeliveryPaise === 0) {
+    deliveryGstRate = 0;
+  } else if (requestedTreatment === 'EXEMPT') {
+    deliveryGstRate = 0;
+  } else if (requestedTreatment === 'INDEPENDENT_SAC') {
+    deliveryGstRate =
+      input.deliveryGstRate !== undefined && input.deliveryGstRate !== null
+        ? clampGstRate(input.deliveryGstRate)
+        : 18;
+  } else if (requestedTreatment === 'MIXED_HIGHEST') {
+    deliveryGstRate =
+      input.deliveryGstRate !== undefined && input.deliveryGstRate !== null
+        ? clampGstRate(input.deliveryGstRate)
+        : highestItemGstRate;
+  } else {
+    // COMPOSITE_PRINCIPAL (default backward-compatible mode)
+    deliveryGstRate =
+      input.deliveryGstRate !== undefined && input.deliveryGstRate !== null
+        ? clampGstRate(input.deliveryGstRate)
+        : dominantGstRate;
+  }
+
   const deliveryMode: GstPricingMode =
     input.deliveryChargesPricingMode === 'INCLUSIVE'
       ? 'INCLUSIVE'
-      : input.deliveryChargesPricingMode === 'EXCLUSIVE'
-      ? 'EXCLUSIVE'
       : 'EXCLUSIVE';
 
   const deliveryRateBp = Math.round(deliveryGstRate * 100);
@@ -403,7 +465,11 @@ export function calculateGstBreakdown(input: GstCalculationInput): GstCalculatio
   let deliveryTotalPaise = 0;
 
   if (rawDeliveryPaise > 0) {
-    if (deliveryMode === 'INCLUSIVE') {
+    if (!supplierRegistered) {
+      deliveryTaxablePaise = rawDeliveryPaise;
+      deliveryGstPaise = 0;
+      deliveryTotalPaise = rawDeliveryPaise;
+    } else if (deliveryMode === 'INCLUSIVE') {
       deliveryTaxablePaise =
         deliveryRateBp > 0
           ? Math.round((rawDeliveryPaise * 10000) / (10000 + deliveryRateBp))
@@ -432,17 +498,25 @@ export function calculateGstBreakdown(input: GstCalculationInput): GstCalculatio
   return {
     deliveryMethod,
     supplierState,
+    supplierRegistered,
     placeOfSupplyState,
     isIntraState,
     taxType,
     gstMode: defaultPricingMode,
-    effectiveGstRate:
-      safeItems.length === 1 ? clampGstRate(safeItems[0].gstRate) : dominantGstRate,
+    shippingTaxTreatment: requestedTreatment,
+    effectiveGstRate: !supplierRegistered
+      ? 0
+      : safeItems.length === 1
+      ? clampGstRate(safeItems[0].gstRate)
+      : dominantGstRate,
+    highestItemGstRate: supplierRegistered ? highestItemGstRate : 0,
     deliveryGstRate,
     productSubtotal: paiseToRupees(productGrossPaise),
     productTaxableAmount: paiseToRupees(productTaxablePaise),
     productGstAmount: paiseToRupees(productGstPaise),
     discountAmount: paiseToRupees(totalDiscountPaise),
+    deliveryGrossCharges: paiseToRupees(rawGrossDeliveryPaise),
+    deliveryDiscountAmount: paiseToRupees(deliveryDiscountPaise),
     deliveryCharges: paiseToRupees(deliveryTaxablePaise),
     deliveryTaxableAmount: paiseToRupees(deliveryTaxablePaise),
     deliveryGstAmount: paiseToRupees(deliveryGstPaise),
@@ -453,6 +527,7 @@ export function calculateGstBreakdown(input: GstCalculationInput): GstCalculatio
     igstAmount: paiseToRupees(igstPaise),
     totalGstAmount: paiseToRupees(totalGstPaise),
     finalPayableAmount: paiseToRupees(finalPayablePaise),
+    warnings,
     paise: {
       productSubtotal: productGrossPaise,
       productTaxable: productTaxablePaise,

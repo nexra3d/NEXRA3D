@@ -101,7 +101,14 @@ describe('Custom Orders & Cashfree Dynamic QR REST API', () => {
   it('5. POST /api/admin/custom-orders/:id/mark-paid marks order as paid', async () => {
     const res = await request(app)
       .post(`/api/admin/custom-orders/${createdOrderId}/mark-paid`)
-      .set('Authorization', `Bearer ${adminToken}`);
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        paymentMethod: 'UPI_OFFLINE',
+        paymentReference: 'UTR1234567890',
+        amountReceived: 850,
+        paymentDate: new Date().toISOString().slice(0, 10),
+        reason: 'Customer paid at store counter via direct UPI'
+      });
 
     expect(res.status).toBe(200);
     expect(res.body.customOrder.paymentStatus).toBe('PAID');

@@ -8,6 +8,9 @@ export interface NotificationAttemptResult {
   status: DeliveryNotificationStatus;
   messageId?: string;
   provider?: string;
+  providerAccepted?: boolean;
+  deliveryConfirmed?: boolean;
+  idempotencyKey?: string;
   error?: string;
   sentAt?: string;
 }
@@ -571,4 +574,423 @@ export async function sendCustomOrderSmsOrWhatsapp(
       'SMS/WhatsApp provider is not configured (set WHATSAPP_CLOUD_ACCESS_TOKEN + WHATSAPP_CLOUD_PHONE_NUMBER_ID, TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN, or MSG91_AUTH_KEY).'
   };
 }
+
+function getInvoiceDocDisplayTitle(invoiceType?: string | null): string {
+  switch (String(invoiceType || '').toUpperCase()) {
+    case 'BILL_OF_SUPPLY':
+      return 'Bill of Supply';
+    case 'COMMERCIAL_INVOICE':
+      return 'Commercial Invoice / Sales Receipt';
+    case 'INVOICE_CUM_BILL_OF_SUPPLY':
+      return 'Invoice-cum-Bill of Supply';
+    case 'TAX_INVOICE':
+    default:
+      return 'GST Tax Invoice';
+  }
+}
+
+export async function sendInvoiceEmail(params: {
+  invoice: any;
+  pdfBuffer: Buffer;
+  recipientEmail?: string | null;
+  publicOrigin?: string;
+  guestDownloadUrl?: string | null;
+  idempotencyKey?: string | null;
+}): Promise<NotificationAttemptResult> {
+  const customerSnap: any = params.invoice?.customerSnapshot || {};
+  const email = cleanNormalizeEmail(String(params.recipientEmail || customerSnap?.email || ''));
+  const idempotencyKey = params.idempotencyKey || undefined;
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return {
+      success: false,
+      status: 'FAILED',
+      provider: 'Resend',
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      idempotencyKey,
+      error: 'Customer email address is missing or invalid.'
+    };
+  }
+
+  const cleanOrigin = (
+    params.publicOrigin ||
+    process.env.APP_URL ||
+    process.env.FRONTEND_URL ||
+    'https://nexra3d.in'
+  )
+    .trim()
+    .replace(/\/$/, '');
+  const invNo = String(params.invoice?.invoiceNumber || 'INVOICE');
+  const safeFilename = `${invNo.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+  const totalAmount = Number(params.invoice?.totalAmount || 0);
+  const taxableAmount = Number(params.invoice?.taxableAmount || 0);
+  const totalGst = Number(params.invoice?.totalGstAmount || 0);
+  const customerName = String(customerSnap?.legalName || customerSnap?.name || 'Customer').trim();
+  const docTitle = getInvoiceDocDisplayTitle(params.invoice?.invoiceType);
+  const isNonGst =
+    params.invoice?.invoiceType === 'COMMERCIAL_INVOICE' ||
+    (params.invoice?.invoiceType === 'BILL_OF_SUPPLY' && totalGst === 0);
+  const downloadUrl = params.guestDownloadUrl || `${cleanOrigin}/account`;
+  const downloadLabel = params.guestDownloadUrl
+    ? 'Download Invoice PDF (Secure Link)'
+    : 'View in NEXRA 3D Account';
+
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 620px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden;">
+      <div style="background: #0f172a; padding: 20px 24px; border-bottom: 4px solid #4f46e5;">
+        <h1 style="margin: 0; color: #fff; font-size: 18px;">NEXRA 3D — ${escapeHtml(docTitle)}</h1>
+        <p style="margin: 4px 0 0 0; color: #cbd5e1; font-size: 13px;">Document No: <strong>${escapeHtml(invNo)}</strong> • FY ${escapeHtml(params.invoice?.financialYear || '')}</p>
+      </div>
+      <div style="padding: 22px 24px; color: #1e293b; font-size: 14px; line-height: 1.55;">
+        <p>Hello <strong>${escapeHtml(customerName)}</strong>,</p>
+        <p>Thank you for your payment. Please find your <strong>${escapeHtml(docTitle)} (${escapeHtml(invNo)})</strong> attached as a PDF document.</p>
+        <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0;">
+          <tr><td style="padding: 8px 12px; color: #64748b;">${isNonGst ? 'Subtotal Value' : 'Taxable Value'}</td><td style="padding: 8px 12px; text-align: right; font-weight: 600;">${formatInr(taxableAmount)}</td></tr>
+          ${isNonGst ? '' : `<tr><td style="padding: 8px 12px; color: #64748b;">Total GST (${escapeHtml(params.invoice?.placeOfSupplyState || 'Telangana')})</td><td style="padding: 8px 12px; text-align: right; font-weight: 600;">${formatInr(totalGst)}</td></tr>`}
+          <tr style="border-top: 1px solid #cbd5e1;"><td style="padding: 10px 12px; font-weight: 800;">Document Total</td><td style="padding: 10px 12px; text-align: right; font-weight: 900; color: #4f46e5;">${formatInr(totalAmount)}</td></tr>
+        </table>
+        <div style="text-align: center; margin: 18px 0;">
+          <a href="${escapeHtml(downloadUrl)}" style="display: inline-block; background: #4f46e5; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 10px 22px; border-radius: 8px;">${escapeHtml(downloadLabel)}</a>
+        </div>
+        ${params.guestDownloadUrl ? `<p style="font-size: 11px; color: #64748b;">This secure link is specific to your invoice and expires automatically for your privacy.</p>` : `<p style="font-size: 12px; color: #64748b;">You can also access your invoice anytime from your <a href="${escapeHtml(cleanOrigin)}/account" style="color: #4f46e5;">NEXRA 3D Account</a>.</p>`}
+      </div>
+    </div>
+  `;
+
+  const res: any = await sendEmail({
+    to: email,
+    subject: `NEXRA 3D ${docTitle} ${invNo} — ${formatInr(totalAmount)}`,
+    html,
+    text: `Hello ${customerName}, your NEXRA 3D ${docTitle} ${invNo} for ${formatInr(totalAmount)} is attached. Download: ${downloadUrl}`,
+    attachments: [
+      {
+        filename: safeFilename,
+        content: params.pdfBuffer,
+        contentType: 'application/pdf'
+      }
+    ]
+  });
+
+  if (res?.success) {
+    return {
+      success: true,
+      status: 'SENT',
+      messageId: res.id || undefined,
+      provider: res.provider || 'Resend',
+      providerAccepted: true,
+      deliveryConfirmed: false,
+      idempotencyKey,
+      sentAt: new Date().toISOString()
+    };
+  }
+  return {
+    success: false,
+    status: 'FAILED',
+    provider: res?.provider || 'Resend',
+    providerAccepted: false,
+    deliveryConfirmed: false,
+    idempotencyKey,
+    error: res?.error || 'Failed to dispatch invoice email.'
+  };
+}
+
+export async function sendCreditNoteEmail(params: {
+  creditNote: any;
+  invoice: any;
+  pdfBuffer: Buffer;
+  recipientEmail?: string | null;
+}): Promise<NotificationAttemptResult> {
+  const customerSnap: any = params.creditNote?.customerSnapshot || params.invoice?.customerSnapshot || {};
+  const email = cleanNormalizeEmail(String(params.recipientEmail || customerSnap?.email || ''));
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return {
+      success: false,
+      status: 'FAILED',
+      provider: 'Resend',
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      error: 'Customer email address is missing or invalid.'
+    };
+  }
+
+  const cnNo = String(params.creditNote?.creditNoteNumber || 'CREDIT_NOTE');
+  const invNo = String(params.invoice?.invoiceNumber || '');
+  const totalAmount = Number(params.creditNote?.totalAmount || 0);
+  const isCommercialCn = params.creditNote?.creditNoteType === 'COMMERCIAL_CREDIT_NOTE' || params.creditNote?.reversesGst === false;
+  const cnLabel = isCommercialCn ? 'Commercial Credit Note' : 'GST Credit Note';
+  const safeFilename = `${cnNo.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+  const customerName = String(customerSnap?.legalName || customerSnap?.name || 'Customer').trim();
+
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 620px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden;">
+      <div style="background: ${isCommercialCn ? '#9a3412' : '#9f1239'}; padding: 20px 24px;">
+        <h1 style="margin: 0; color: #fff; font-size: 18px;">NEXRA 3D — ${escapeHtml(cnLabel)}</h1>
+        <p style="margin: 4px 0 0 0; color: #ffe4e6; font-size: 13px;">Credit Note: <strong>${escapeHtml(cnNo)}</strong> • Against Document: <strong>${escapeHtml(invNo)}</strong></p>
+      </div>
+      <div style="padding: 22px 24px; color: #1e293b; font-size: 14px; line-height: 1.55;">
+        <p>Hello <strong>${escapeHtml(customerName)}</strong>,</p>
+        <p>A ${escapeHtml(cnLabel)} (<strong>${escapeHtml(cnNo)}</strong>) has been issued against <strong>${escapeHtml(invNo)}</strong> for <strong>${formatInr(totalAmount)}</strong>. Reason: ${escapeHtml(params.creditNote?.reason || 'Refund / Cancellation')}.</p>
+        <p style="font-size: 12px; color: #64748b;">The PDF copy of your Credit Note is attached for your accounting records.${isCommercialCn ? ' This document does not reverse GST.' : ''}</p>
+      </div>
+    </div>
+  `;
+
+  const res: any = await sendEmail({
+    to: email,
+    subject: `NEXRA 3D ${cnLabel} ${cnNo} (Ref ${invNo}) — ${formatInr(totalAmount)}`,
+    html,
+    text: `Hello ${customerName}, ${cnLabel} ${cnNo} against ${invNo} for ${formatInr(totalAmount)} is attached.`,
+    attachments: [
+      {
+        filename: safeFilename,
+        content: params.pdfBuffer,
+        contentType: 'application/pdf'
+      }
+    ]
+  });
+
+  if (res?.success) {
+    return {
+      success: true,
+      status: 'SENT',
+      messageId: res.id || undefined,
+      provider: res.provider || 'Resend',
+      providerAccepted: true,
+      deliveryConfirmed: false,
+      sentAt: new Date().toISOString()
+    };
+  }
+  return {
+    success: false,
+    status: 'FAILED',
+    provider: res?.provider || 'Resend',
+    providerAccepted: false,
+    deliveryConfirmed: false,
+    error: res?.error || 'Failed to dispatch credit note email.'
+  };
+}
+
+export async function sendInvoiceWhatsappOrSms(params: {
+  invoice: any;
+  publicOrigin?: string;
+  guestDownloadUrl?: string | null;
+  idempotencyKey?: string | null;
+}): Promise<NotificationAttemptResult> {
+  const customerSnap: any = params.invoice?.customerSnapshot || {};
+  const e164Phone = formatIndianE164Phone(customerSnap?.phone);
+  const idempotencyKey = params.idempotencyKey || undefined;
+  if (!e164Phone) {
+    return {
+      success: false,
+      status: 'FAILED',
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      idempotencyKey,
+      error: 'Valid customer mobile number is missing on invoice.'
+    };
+  }
+
+  const strictProd = process.env.NODE_ENV === 'production' && !process.env.VITEST;
+  const invNo = String(params.invoice?.invoiceNumber || '');
+  const docTitle = getInvoiceDocDisplayTitle(params.invoice?.invoiceType);
+  const customerName = String(customerSnap?.legalName || customerSnap?.name || 'Customer').trim();
+  const totalAmountStr = Number(params.invoice?.totalAmount || 0).toLocaleString('en-IN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  });
+  const cleanOrigin = (
+    params.publicOrigin ||
+    process.env.APP_URL ||
+    process.env.FRONTEND_URL ||
+    'https://nexra3d.in'
+  )
+    .trim()
+    .replace(/\/$/, '');
+  const downloadHintUrl = params.guestDownloadUrl || `${cleanOrigin}/account`;
+  const messageBody = `Hello ${customerName}, your NEXRA 3D ${docTitle} ${invNo} for Rs. ${totalAmountStr} has been generated and sent to your email. Download PDF: ${downloadHintUrl}`;
+
+  const waToken = (process.env.WHATSAPP_CLOUD_ACCESS_TOKEN || '').trim();
+  const waPhoneNumberId = (process.env.WHATSAPP_CLOUD_PHONE_NUMBER_ID || '').trim();
+  const waApiVersion = (process.env.WHATSAPP_CLOUD_API_VERSION || 'v19.0').trim();
+  const waInvoiceTemplate = (
+    process.env.WHATSAPP_CLOUD_INVOICE_TEMPLATE_NAME ||
+    process.env.WHATSAPP_CLOUD_TEMPLATE_NAME ||
+    ''
+  ).trim();
+  const waTemplateLang = (process.env.WHATSAPP_CLOUD_TEMPLATE_LANG || 'en').trim();
+
+  if (waToken && waPhoneNumberId) {
+    if (strictProd && !waInvoiceTemplate && process.env.WHATSAPP_CLOUD_ALLOW_FREEFORM !== 'true') {
+      return {
+        success: false,
+        status: 'FAILED',
+        provider: 'WhatsApp Cloud API',
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: 'WHATSAPP_CLOUD_INVOICE_TEMPLATE_NAME (or WHATSAPP_CLOUD_TEMPLATE_NAME) is required in production.'
+      };
+    }
+    try {
+      const waPayload = waInvoiceTemplate
+        ? {
+            messaging_product: 'whatsapp',
+            to: e164Phone.replace(/^\+/, ''),
+            type: 'template',
+            template: {
+              name: waInvoiceTemplate,
+              language: { code: waTemplateLang },
+              components: [
+                {
+                  type: 'body',
+                  parameters: [
+                    { type: 'text', text: customerName },
+                    { type: 'text', text: invNo },
+                    { type: 'text', text: `₹${totalAmountStr}` },
+                    { type: 'text', text: downloadHintUrl }
+                  ]
+                }
+              ]
+            }
+          }
+        : {
+            messaging_product: 'whatsapp',
+            to: e164Phone.replace(/^\+/, ''),
+            type: 'text',
+            text: { preview_url: false, body: messageBody }
+          };
+
+      const res = await fetch(
+        `https://graph.facebook.com/${encodeURIComponent(waApiVersion)}/${encodeURIComponent(waPhoneNumberId)}/messages`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${waToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(waPayload),
+          signal: AbortSignal.timeout(8000)
+        }
+      );
+      const data: any = await res.json().catch(() => ({}));
+      if (res.ok && data?.messages?.[0]?.id) {
+        return {
+          success: true,
+          status: 'SENT',
+          provider: 'WhatsApp Cloud API',
+          providerAccepted: true,
+          deliveryConfirmed: false,
+          idempotencyKey,
+          messageId: String(data.messages[0].id),
+          sentAt: new Date().toISOString()
+        };
+      }
+      return {
+        success: false,
+        status: 'FAILED',
+        provider: 'WhatsApp Cloud API',
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: data?.error?.message || `WhatsApp Cloud API HTTP ${res.status}`
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        status: 'FAILED',
+        provider: 'WhatsApp Cloud API',
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: err?.message || 'WhatsApp Cloud invoice notification failed.'
+      };
+    }
+  }
+
+  const msg91Key = (process.env.MSG91_AUTH_KEY || '').trim();
+  const msg91Sender = (process.env.MSG91_SENDER_ID || 'NEXRA3').trim();
+  if (msg91Key) {
+    const templateId = (process.env.MSG91_INVOICE_TEMPLATE_ID || process.env.MSG91_TEMPLATE_ID || '').trim();
+    if (strictProd && !templateId) {
+      return {
+        success: false,
+        status: 'FAILED',
+        provider: 'MSG91 SMS',
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: 'MSG91_INVOICE_TEMPLATE_ID (DLT Flow template) is required in production.'
+      };
+    }
+    try {
+      const cleanMobile = e164Phone.replace(/^\+/, '');
+      const url = templateId
+        ? 'https://control.msg91.com/api/v5/flow/'
+        : 'https://api.msg91.com/api/v2/sendsms';
+      const bodyPayload = templateId
+        ? {
+            template_id: templateId,
+            sender: msg91Sender,
+            short_url: '0',
+            mobiles: cleanMobile,
+            var1: customerName,
+            var2: invNo,
+            var3: totalAmountStr,
+            var4: downloadHintUrl
+          }
+        : {
+            sender: msg91Sender,
+            route: '4',
+            country: '91',
+            sms: [{ message: messageBody, to: [cleanMobile.slice(-10)] }]
+          };
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { authkey: msg91Key, 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyPayload),
+        signal: AbortSignal.timeout(8000)
+      });
+      const data: any = await res.json().catch(() => ({}));
+      if (res.ok && (data?.type === 'success' || data?.request_id)) {
+        return {
+          success: true,
+          status: 'SENT',
+          provider: 'MSG91 SMS',
+          providerAccepted: true,
+          deliveryConfirmed: false,
+          idempotencyKey,
+          messageId: String(data?.request_id || data?.message || 'msg91_sent'),
+          sentAt: new Date().toISOString()
+        };
+      }
+      return {
+        success: false,
+        status: 'FAILED',
+        provider: 'MSG91 SMS',
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: data?.message || `MSG91 HTTP ${res.status}`
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        status: 'FAILED',
+        provider: 'MSG91 SMS',
+        providerAccepted: false,
+        deliveryConfirmed: false,
+        idempotencyKey,
+        error: err?.message || 'MSG91 invoice SMS failed.'
+      };
+    }
+  }
+
+  return {
+    success: false,
+    status: 'FAILED',
+    provider: 'UNCONFIGURED',
+    providerAccepted: false,
+    deliveryConfirmed: false,
+    idempotencyKey,
+    error: 'Invoice WhatsApp/SMS provider is not configured.'
+  };
+}
+
 

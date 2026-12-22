@@ -87,6 +87,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [selectedShippingOptionId, setSelectedShippingOptionId] = useState<string>('delhivery-surface');
   const [deliveryDetailsExpanded, setDeliveryDetailsExpanded] = useState<boolean>(false);
   const [gstPreview, setGstPreview] = useState<any | null>(null);
+  // Optional B2B / GST Billing Details
+  const [isB2bBilling, setIsB2bBilling] = useState(false);
+  const [billingLegalName, setBillingLegalName] = useState('');
+  const [billingGstin, setBillingGstin] = useState('');
+  const [billingGstinStatus, setBillingGstinStatus] = useState<{ valid: boolean; msg: string } | null>(null);
 
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASHFREE');
   const [isProcessingOrder, setIsProcessingOrder] = useState(false);
@@ -458,6 +463,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           courierName: deliveryMethod === 'STORE_PICKUP' ? 'Store Pickup - Pragati Nagar, Hyderabad' : (selectedShippingOption?.name || 'Delhivery Surface'),
           destinationPincode: deliveryMethod === 'STORE_PICKUP' ? '500090' : (chosenAddress?.postalCode || newPostalCode || activePincode || '500090'),
           estimatedDeliveryDate: deliveryMethod === 'STORE_PICKUP' ? 'Ready for pickup once printed' : shippingEstimate?.estimatedDeliveryDate,
+          customerBillingType: isB2bBilling && billingGstin.trim() ? 'B2B' : 'B2C',
+          customerLegalName: isB2bBilling ? billingLegalName.trim() || undefined : undefined,
+          customerGstin: isB2bBilling ? billingGstin.trim().toUpperCase() || undefined : undefined,
+          billingState: deliveryMethod === 'STORE_PICKUP' ? 'Telangana' : (chosenAddress?.state || newState || undefined),
+          billingPincode: deliveryMethod === 'STORE_PICKUP' ? '500090' : (chosenAddress?.postalCode || newPostalCode || undefined),
           createPaymentSession: paymentMethod !== 'COD',
           returnUrl: `${window.location.origin}/?cashfree_order_id={order_id}`,
           items: safeCartItems.map((ci) => ({
@@ -1078,6 +1088,79 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                           </div>
                         </div>
                       )}
+
+                      {/* Optional B2B / GST Tax Invoice Details */}
+                      <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 space-y-2.5">
+                        <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={isB2bBilling}
+                            onChange={(e) => {
+                              setIsB2bBilling(e.target.checked);
+                              setBillingGstinStatus(null);
+                            }}
+                            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                          />
+                          <span>Need a GST Tax Invoice for Business (B2B)?</span>
+                        </label>
+                        {isB2bBilling && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-600 mb-1">Business Legal Name</label>
+                              <input
+                                value={billingLegalName}
+                                onChange={(e) => setBillingLegalName(e.target.value)}
+                                placeholder="Registered company name"
+                                className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-600 mb-1">Customer GSTIN (15 chars)</label>
+                              <div className="flex gap-1.5">
+                                <input
+                                  value={billingGstin}
+                                  maxLength={15}
+                                  onChange={(e) => {
+                                    setBillingGstin(e.target.value.toUpperCase());
+                                    setBillingGstinStatus(null);
+                                  }}
+                                  placeholder="e.g. 36ABCDE1234F1Z5"
+                                  className="flex-1 px-3 py-2 text-xs font-mono rounded-xl border border-slate-300 bg-white"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    if (!billingGstin.trim()) return;
+                                    try {
+                                      const res = await fetch('/api/gst/validate-gstin', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ gstin: billingGstin.trim() })
+                                      });
+                                      const data = await res.json();
+                                      setBillingGstinStatus(
+                                        data.valid
+                                          ? { valid: true, msg: `Verified: ${data.stateName} (${data.stateCode})` }
+                                          : { valid: false, msg: data.error || 'Invalid GSTIN' }
+                                      );
+                                    } catch {
+                                      setBillingGstinStatus({ valid: false, msg: 'Could not verify GSTIN.' });
+                                    }
+                                  }}
+                                  className="px-2.5 py-2 rounded-xl bg-slate-900 text-white text-[10px] font-bold cursor-pointer shrink-0"
+                                >
+                                  Verify
+                                </button>
+                              </div>
+                              {billingGstinStatus && (
+                                <p className={`text-[10px] mt-1 font-semibold ${billingGstinStatus.valid ? 'text-emerald-700' : 'text-red-600'}`}>
+                                  {billingGstinStatus.msg}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>

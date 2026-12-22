@@ -71,7 +71,16 @@ class MemoryStore {
     securityEvent: [],
     customOrder: [],
     customOrderReview: [],
-    cashfreeWebhookEvent: []
+    cashfreeWebhookEvent: [],
+    companyGstSettings: [],
+    hsnSacMaster: [],
+    invoiceSequence: [],
+    invoice: [],
+    invoiceItem: [],
+    creditNote: [],
+    invoiceGenerationJob: [],
+    invoiceAccessToken: [],
+    invoiceAuditLog: []
   };
 
   private snapshotFilePath: string = path.resolve('.data_store/memory_db_snapshot.json');
@@ -708,6 +717,10 @@ class MemoryStore {
         if (!matchesAnd) return false;
         continue;
       }
+      if (key === 'docType_financialYear' && val && typeof val === 'object') {
+        if (!this.matchWhere(item, val)) return false;
+        continue;
+      }
 
       let itemVal = item[key];
       if (itemVal === undefined) {
@@ -887,6 +900,32 @@ class MemoryStore {
     if (include.statusHistory && modelLower === 'shipment') {
       cloned.statusHistory = this.getStore('shipmentStatusHistory').filter((sh) => sh.shipmentId === item.id);
     }
+    if (include.items && modelLower === 'invoice') {
+      cloned.items = this.getStore('invoiceItem')
+        .filter((ii) => ii.invoiceId === item.id)
+        .sort((a, b) => Number(a.sortOrder || 0) - Number(b.sortOrder || 0));
+    }
+    if (include.creditNotes && modelLower === 'invoice') {
+      cloned.creditNotes = this.getStore('creditNote').filter((cn) => cn.invoiceId === item.id);
+    }
+    if (include.accessTokens && modelLower === 'invoice') {
+      cloned.accessTokens = this.getStore('invoiceAccessToken').filter((t) => t.invoiceId === item.id);
+    }
+    if (include.invoice && (modelLower === 'order' || modelLower === 'customorder' || modelLower === 'creditnote' || modelLower === 'invoiceaccesstoken' || modelLower === 'invoicegenerationjob')) {
+      if (modelLower === 'order') {
+        const inv = this.getStore('invoice').find((i) => i.orderId === item.id) || null;
+        cloned.invoice = inv ? this.attachIncludes(inv, 'invoice', typeof include.invoice === 'object' ? (include.invoice.include || include.invoice.select) : null) : null;
+      } else if (modelLower === 'customorder') {
+        const inv = this.getStore('invoice').find((i) => i.customOrderId === item.id) || null;
+        cloned.invoice = inv ? this.attachIncludes(inv, 'invoice', typeof include.invoice === 'object' ? (include.invoice.include || include.invoice.select) : null) : null;
+      } else if (item.invoiceId) {
+        const inv = this.getStore('invoice').find((i) => i.id === item.invoiceId) || null;
+        cloned.invoice = inv ? this.attachIncludes(inv, 'invoice', typeof include.invoice === 'object' ? (include.invoice.include || include.invoice.select) : null) : null;
+      }
+    }
+    if (include.hsnSac && item.hsnSacId) {
+      cloned.hsnSac = this.getStore('hsnSacMaster').find((h) => h.id === item.hsnSacId) || null;
+    }
     if (include.user && item.userId) {
       cloned.user = this.getStore('user').find((u) => u.id === item.userId) || null;
     }
@@ -980,7 +1019,14 @@ class MemoryStore {
 
         const uniqueFieldsByModel: Record<string, string[]> = {
           customorder: ['id', 'idempotencyKey', 'cashfreeOrderId', 'cashfreeLinkId', 'cashfreePaymentId'],
-          cashfreewebhookevent: ['id', 'eventKey']
+          cashfreewebhookevent: ['id', 'eventKey'],
+          companygstsettings: ['id', 'key'],
+          hsnsacmaster: ['id', 'code'],
+          invoice: ['id', 'invoiceNumber', 'orderId', 'customOrderId'],
+          creditnote: ['id', 'creditNoteNumber'],
+          invoicegenerationjob: ['id', 'orderId', 'customOrderId'],
+          invoiceaccesstoken: ['id', 'tokenHash'],
+          invoiceauditlog: ['id']
         };
         const uniqueFields = uniqueFieldsByModel[modelName.toLowerCase()] || ['id'];
         const candidateCheck = { id, ...data };
@@ -994,6 +1040,17 @@ class MemoryStore {
               p2002.meta = { target: [field] };
               throw p2002;
             }
+          }
+        }
+        if (modelName.toLowerCase() === 'invoicesequence') {
+          const conflict = store.find(
+            (existing) => existing.docType === candidateCheck.docType && existing.financialYear === candidateCheck.financialYear
+          );
+          if (conflict) {
+            const p2002: any = new Error('Unique constraint failed on the fields: (`docType`, `financialYear`)');
+            p2002.code = 'P2002';
+            p2002.meta = { target: ['docType', 'financialYear'] };
+            throw p2002;
           }
         }
 
@@ -1045,6 +1102,17 @@ class MemoryStore {
           }
         }
 
+        if (nestedItemsToCreate.length > 0 && modelName.toLowerCase() === 'invoice') {
+          const invoiceItemStore = this.getStore('invoiceItem');
+          for (const itemData of nestedItemsToCreate) {
+            invoiceItemStore.push({
+              id: itemData.id || generateId('invitem'),
+              invoiceId: id,
+              ...itemData
+            });
+          }
+        }
+
         this.persistToSnapshot();
         return this.attachIncludes(newItem, modelName, args.include);
       },
@@ -1074,6 +1142,11 @@ class MemoryStore {
           itemIndex = store.findIndex((i) => String(i.id || '').trim().toLowerCase() === targetId);
         }
         if (itemIndex === -1) {
+          if (modelName === 'invoiceSequence') {
+            const p2025: any = new Error(`Record to update not found for ${modelName}`);
+            p2025.code = 'P2025';
+            throw p2025;
+          }
           console.warn(`[MemoryDB ${modelName}] Record not found for update, creating resilient upsert for:`, args.where);
           const updateData = this.processDataRelations(args.data || {});
           const newItem = {
