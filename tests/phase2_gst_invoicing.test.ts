@@ -273,7 +273,7 @@ describe('Phase 2: GST Invoicing, HSN/SAC, Credit Notes & Reports', () => {
     );
     const nums = results.map((r) => r.documentNumber);
     expect(new Set(nums).size).toBe(6);
-    expect(nums.every((n) => n.startsWith(`TST/${fy}/`))).toBe(true);
+    expect(nums.every((n) => new RegExp(`^TST/\\d{3,}/${fy}$`).test(n))).toBe(true);
   });
 
   // -------------------------------------------------------------------------

@@ -621,12 +621,25 @@ export async function sendInvoiceEmail(params: {
     .trim()
     .replace(/\/$/, '');
   const invNo = String(params.invoice?.invoiceNumber || 'INVOICE');
-  const safeFilename = `${invNo.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+  const safeFilename = `${invNo.replace(/\//g, '_').replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
   const totalAmount = Number(params.invoice?.totalAmount || 0);
   const taxableAmount = Number(params.invoice?.taxableAmount || 0);
   const totalGst = Number(params.invoice?.totalGstAmount || 0);
   const customerName = String(customerSnap?.legalName || customerSnap?.name || 'Customer').trim();
+  const orderRef = String(params.invoice?.orderId || params.invoice?.customOrderId || '-');
+  const rawIssueDate = params.invoice?.issueDate ? new Date(params.invoice.issueDate) : new Date();
+  const istIssue = new Date(rawIssueDate.getTime() + 5.5 * 60 * 60 * 1000);
+  const invoiceDateDdMmYyyy = !isNaN(istIssue.getTime())
+    ? `${String(istIssue.getUTCDate()).padStart(2, '0')}-${String(istIssue.getUTCMonth() + 1).padStart(2, '0')}-${istIssue.getUTCFullYear()}`
+    : '-';
+  const paymentStatusLabel = params.invoice?.paymentDate
+    ? `PAID${params.invoice?.paymentMethod ? ` (${String(params.invoice.paymentMethod)})` : ''}`
+    : 'UNPAID';
   const docTitle = getInvoiceDocDisplayTitle(params.invoice?.invoiceType);
+  const isTaxInvoice = String(params.invoice?.invoiceType || 'TAX_INVOICE').toUpperCase() === 'TAX_INVOICE';
+  const emailSubject = isTaxInvoice
+    ? `NEXRA 3D – Invoice ${invNo}`
+    : `NEXRA 3D – ${docTitle} ${invNo}`;
   const isNonGst =
     params.invoice?.invoiceType === 'COMMERCIAL_INVOICE' ||
     (params.invoice?.invoiceType === 'BILL_OF_SUPPLY' && totalGst === 0);
@@ -639,15 +652,19 @@ export async function sendInvoiceEmail(params: {
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 620px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden;">
       <div style="background: #0f172a; padding: 20px 24px; border-bottom: 4px solid #4f46e5;">
         <h1 style="margin: 0; color: #fff; font-size: 18px;">NEXRA 3D — ${escapeHtml(docTitle)}</h1>
-        <p style="margin: 4px 0 0 0; color: #cbd5e1; font-size: 13px;">Document No: <strong>${escapeHtml(invNo)}</strong> • FY ${escapeHtml(params.invoice?.financialYear || '')}</p>
+        <p style="margin: 4px 0 0 0; color: #cbd5e1; font-size: 13px;">Invoice No: <strong>${escapeHtml(invNo)}</strong> • Date: ${escapeHtml(invoiceDateDdMmYyyy)}</p>
       </div>
       <div style="padding: 22px 24px; color: #1e293b; font-size: 14px; line-height: 1.55;">
         <p>Hello <strong>${escapeHtml(customerName)}</strong>,</p>
-        <p>Thank you for your payment. Please find your <strong>${escapeHtml(docTitle)} (${escapeHtml(invNo)})</strong> attached as a PDF document.</p>
+        <p>Thank you for your business with NEXRA 3D. Please find your <strong>${escapeHtml(docTitle)} (${escapeHtml(invNo)})</strong> attached as a PDF document.</p>
         <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0;">
-          <tr><td style="padding: 8px 12px; color: #64748b;">${isNonGst ? 'Subtotal Value' : 'Taxable Value'}</td><td style="padding: 8px 12px; text-align: right; font-weight: 600;">${formatInr(taxableAmount)}</td></tr>
-          ${isNonGst ? '' : `<tr><td style="padding: 8px 12px; color: #64748b;">Total GST (${escapeHtml(params.invoice?.placeOfSupplyState || 'Telangana')})</td><td style="padding: 8px 12px; text-align: right; font-weight: 600;">${formatInr(totalGst)}</td></tr>`}
-          <tr style="border-top: 1px solid #cbd5e1;"><td style="padding: 10px 12px; font-weight: 800;">Document Total</td><td style="padding: 10px 12px; text-align: right; font-weight: 900; color: #4f46e5;">${formatInr(totalAmount)}</td></tr>
+          <tr><td style="padding: 7px 12px; color: #64748b;">Order Reference</td><td style="padding: 7px 12px; text-align: right; font-weight: 600;">${escapeHtml(orderRef)}</td></tr>
+          <tr><td style="padding: 7px 12px; color: #64748b;">Invoice Number</td><td style="padding: 7px 12px; text-align: right; font-weight: 600;">${escapeHtml(invNo)}</td></tr>
+          <tr><td style="padding: 7px 12px; color: #64748b;">Invoice Date</td><td style="padding: 7px 12px; text-align: right; font-weight: 600;">${escapeHtml(invoiceDateDdMmYyyy)}</td></tr>
+          <tr><td style="padding: 7px 12px; color: #64748b;">Payment Status</td><td style="padding: 7px 12px; text-align: right; font-weight: 700; color: ${params.invoice?.paymentDate ? '#047857' : '#b45309'};">${escapeHtml(paymentStatusLabel)}</td></tr>
+          <tr><td style="padding: 7px 12px; color: #64748b;">${isNonGst ? 'Subtotal Value' : 'Taxable Value'}</td><td style="padding: 7px 12px; text-align: right; font-weight: 600;">${formatInr(taxableAmount)}</td></tr>
+          ${isNonGst ? '' : `<tr><td style="padding: 7px 12px; color: #64748b;">Total GST (${escapeHtml(params.invoice?.placeOfSupplyState || 'Telangana')})</td><td style="padding: 7px 12px; text-align: right; font-weight: 600;">${formatInr(totalGst)}</td></tr>`}
+          <tr style="border-top: 1px solid #cbd5e1;"><td style="padding: 10px 12px; font-weight: 800;">Total Amount</td><td style="padding: 10px 12px; text-align: right; font-weight: 900; color: #4f46e5;">${formatInr(totalAmount)}</td></tr>
         </table>
         <div style="text-align: center; margin: 18px 0;">
           <a href="${escapeHtml(downloadUrl)}" style="display: inline-block; background: #4f46e5; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 10px 22px; border-radius: 8px;">${escapeHtml(downloadLabel)}</a>
@@ -659,9 +676,9 @@ export async function sendInvoiceEmail(params: {
 
   const res: any = await sendEmail({
     to: email,
-    subject: `NEXRA 3D ${docTitle} ${invNo} — ${formatInr(totalAmount)}`,
+    subject: emailSubject,
     html,
-    text: `Hello ${customerName}, your NEXRA 3D ${docTitle} ${invNo} for ${formatInr(totalAmount)} is attached. Download: ${downloadUrl}`,
+    text: `Hello ${customerName}, your NEXRA 3D ${docTitle} ${invNo} (Date: ${invoiceDateDdMmYyyy}, Order: ${orderRef}, Status: ${paymentStatusLabel}) for ${formatInr(totalAmount)} is attached. Download: ${downloadUrl}`,
     attachments: [
       {
         filename: safeFilename,
@@ -772,6 +789,7 @@ export async function sendCreditNoteEmail(params: {
 
 export async function sendInvoiceWhatsappOrSms(params: {
   invoice: any;
+  pdfBuffer?: Buffer | null;
   publicOrigin?: string;
   guestDownloadUrl?: string | null;
   idempotencyKey?: string | null;
@@ -832,6 +850,55 @@ export async function sendInvoiceWhatsappOrSms(params: {
       };
     }
     try {
+      const safeFilename = `${invNo.replace(/\//g, '_').replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+      const wantPdfDoc = Boolean(params.pdfBuffer && process.env.WHATSAPP_CLOUD_INVOICE_PDF_HEADER === 'true');
+      let uploadedMediaId: string | null = null;
+      if (wantPdfDoc && params.pdfBuffer) {
+        try {
+          const form = new FormData();
+          form.append('messaging_product', 'whatsapp');
+          form.append('type', 'application/pdf');
+          form.append('file', new Blob([new Uint8Array(params.pdfBuffer)], { type: 'application/pdf' }), safeFilename);
+          const mediaRes = await fetch(
+            `https://graph.facebook.com/${encodeURIComponent(waApiVersion)}/${encodeURIComponent(waPhoneNumberId)}/media`,
+            {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${waToken}` },
+              body: form,
+              signal: AbortSignal.timeout(12000)
+            }
+          );
+          const mediaData: any = await mediaRes.json().catch(() => ({}));
+          if (mediaRes.ok && mediaData?.id) {
+            uploadedMediaId = String(mediaData.id);
+          }
+        } catch {
+          uploadedMediaId = null;
+        }
+      }
+
+      const templateComponents: any[] = [];
+      if (uploadedMediaId) {
+        templateComponents.push({
+          type: 'header',
+          parameters: [
+            {
+              type: 'document',
+              document: { id: uploadedMediaId, filename: safeFilename }
+            }
+          ]
+        });
+      }
+      templateComponents.push({
+        type: 'body',
+        parameters: [
+          { type: 'text', text: customerName },
+          { type: 'text', text: invNo },
+          { type: 'text', text: `₹${totalAmountStr}` },
+          { type: 'text', text: downloadHintUrl }
+        ]
+      });
+
       const waPayload = waInvoiceTemplate
         ? {
             messaging_product: 'whatsapp',
@@ -840,17 +907,18 @@ export async function sendInvoiceWhatsappOrSms(params: {
             template: {
               name: waInvoiceTemplate,
               language: { code: waTemplateLang },
-              components: [
-                {
-                  type: 'body',
-                  parameters: [
-                    { type: 'text', text: customerName },
-                    { type: 'text', text: invNo },
-                    { type: 'text', text: `₹${totalAmountStr}` },
-                    { type: 'text', text: downloadHintUrl }
-                  ]
-                }
-              ]
+              components: templateComponents
+            }
+          }
+        : uploadedMediaId
+        ? {
+            messaging_product: 'whatsapp',
+            to: e164Phone.replace(/^\+/, ''),
+            type: 'document',
+            document: {
+              id: uploadedMediaId,
+              filename: safeFilename,
+              caption: messageBody
             }
           }
         : {

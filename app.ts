@@ -125,7 +125,10 @@ import {
   verifyGuestInvoiceToken,
   revokeInvoiceGuestTokens,
   voidInvoice,
-  recordInvoiceAuditLog
+  recordInvoiceAuditLog,
+  getInvoiceSequenceOverview,
+  setNextInvoiceSequence,
+  formatInvoiceAttachmentFilename
 } from './src/lib/invoices.js';
 import {
   enqueueAndAttemptInvoiceJob,
@@ -13599,11 +13602,48 @@ app.get('/api/admin/invoices/:id/pdf', requireAdminMiddleware, async (req: Reque
     });
     if (!inv) return res.status(404).json({ error: 'Invoice not found.' });
     const buffer = await getInvoicePdfBuffer(inv);
-    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_Invoice_${inv.invoiceNumber}.pdf`, inv.pdfSha256);
+    const inline = req.query.inline === '1' || req.query.inline === 'true';
+    const headers = buildSecurePdfDownloadHeaders(
+      formatInvoiceAttachmentFilename(inv.invoiceNumber),
+      inv.pdfSha256,
+      { inline }
+    );
     Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
     return res.send(buffer);
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to download invoice PDF' });
+  }
+});
+
+app.get('/api/admin/invoice-sequences', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const fy = req.query.financialYear ? String(req.query.financialYear).trim() : undefined;
+    return res.json(await getInvoiceSequenceOverview(fy));
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load invoice sequences' });
+  }
+});
+
+app.put('/api/admin/invoice-sequences', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const docType = String(req.body?.docType || 'INVOICE').toUpperCase() as
+      | 'INVOICE'
+      | 'BILL_OF_SUPPLY'
+      | 'COMMERCIAL_INVOICE'
+      | 'CREDIT_NOTE';
+    if (!['INVOICE', 'BILL_OF_SUPPLY', 'COMMERCIAL_INVOICE', 'CREDIT_NOTE'].includes(docType)) {
+      return res.status(400).json({ error: 'Invalid docType.' });
+    }
+    const updated = await setNextInvoiceSequence({
+      docType,
+      financialYear: req.body?.financialYear ? String(req.body.financialYear).trim() : undefined,
+      nextSequenceNumber: Number(req.body?.nextSequenceNumber),
+      prefix: req.body?.prefix ? String(req.body.prefix).trim() : undefined,
+      actorEmail: req.user?.email || req.user?.id
+    });
+    return res.json({ success: true, ...updated });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to update invoice sequence' });
   }
 });
 
@@ -13795,7 +13835,12 @@ app.get('/api/admin/credit-notes/:id/pdf', requireAdminMiddleware, async (req: R
     const cn = await (prisma as any).creditNote.findUnique({ where: { id: req.params.id } });
     if (!cn) return res.status(404).json({ error: 'Credit note not found.' });
     const buffer = await getCreditNotePdfBuffer(cn);
-    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_CreditNote_${cn.creditNoteNumber}.pdf`, cn.pdfSha256);
+    const inline = req.query.inline === '1' || req.query.inline === 'true';
+    const headers = buildSecurePdfDownloadHeaders(
+      formatInvoiceAttachmentFilename(cn.creditNoteNumber),
+      cn.pdfSha256,
+      { inline }
+    );
     Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
     return res.send(buffer);
   } catch (err: any) {
@@ -13846,7 +13891,12 @@ app.get('/api/invoices/:id/pdf', requireAuthMiddleware, async (req: Authenticate
       return res.status(403).json({ error: 'You are not authorized to download this invoice.' });
     }
     const buffer = await getInvoicePdfBuffer(inv);
-    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_Invoice_${inv.invoiceNumber}.pdf`, inv.pdfSha256);
+    const inline = req.query.inline === '1' || req.query.inline === 'true';
+    const headers = buildSecurePdfDownloadHeaders(
+      formatInvoiceAttachmentFilename(inv.invoiceNumber),
+      inv.pdfSha256,
+      { inline }
+    );
     Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
     return res.send(buffer);
   } catch (err: any) {
@@ -13862,7 +13912,10 @@ app.get('/api/credit-notes/:id/pdf', requireAuthMiddleware, async (req: Authenti
       return res.status(403).json({ error: 'You are not authorized to download this credit note.' });
     }
     const buffer = await getCreditNotePdfBuffer(cn);
-    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_CreditNote_${cn.creditNoteNumber}.pdf`, cn.pdfSha256);
+    const headers = buildSecurePdfDownloadHeaders(
+      formatInvoiceAttachmentFilename(cn.creditNoteNumber),
+      cn.pdfSha256
+    );
     Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
     return res.send(buffer);
   } catch (err: any) {
@@ -13903,7 +13956,10 @@ app.get('/api/guest/invoices/:token/pdf', guestInvoiceRateLimiter.middleware(), 
     }
     const inv = check.invoice;
     const buffer = await getInvoicePdfBuffer(inv);
-    const headers = buildSecurePdfDownloadHeaders(`NEXRA3D_${inv.invoiceNumber}.pdf`, inv.pdfSha256);
+    const headers = buildSecurePdfDownloadHeaders(
+      formatInvoiceAttachmentFilename(inv.invoiceNumber),
+      inv.pdfSha256
+    );
     Object.entries(headers).forEach(([k, v]) => res.setHeader(k, v));
     return res.send(buffer);
   } catch (err: any) {

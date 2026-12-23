@@ -26,7 +26,10 @@ import {
   classifyInvoiceDocument,
   evaluateEInvoiceApplicability,
   formatCompliantDocumentNumber,
+  formatDisplayPaymentMethod,
+  formatInvoiceAttachmentFilename,
   getGstStateCode,
+  getIndianFinancialYear,
   numberToIndianCurrencyWords,
   resolvePlaceOfSupplyRule,
   resolveSupplierRegistrationType,
@@ -134,8 +137,287 @@ export async function recordInvoiceAuditLog(params: {
   }
 }
 
+export const CURRENT_INVOICE_TEMPLATE_VERSION = 'NEXRA_REF_V1';
+
+export interface InvoiceTemplateConfig {
+  defaultInvoiceNotes: string;
+  signatureImageUrl: string | null;
+  companyBannerTitle: string | null;
+  signatoryCompanyLine: string | null;
+  signatoryBrandLine: string | null;
+}
+
+const DEFAULT_TEMPLATE_CONFIG: InvoiceTemplateConfig = {
+  defaultInvoiceNotes: 'Thanks for your business.',
+  signatureImageUrl: null,
+  companyBannerTitle: null,
+  signatoryCompanyLine: null,
+  signatoryBrandLine: null
+};
+
+export async function getInvoiceTemplateConfig(): Promise<InvoiceTemplateConfig> {
+  try {
+    const row = await prisma.siteSetting.findUnique({ where: { key: 'invoice_template_config' } });
+    const val = (row?.value && typeof row.value === 'object' ? row.value : {}) as Record<string, any>;
+    return {
+      defaultInvoiceNotes:
+        typeof val.defaultInvoiceNotes === 'string' && val.defaultInvoiceNotes.trim()
+          ? val.defaultInvoiceNotes.trim()
+          : DEFAULT_TEMPLATE_CONFIG.defaultInvoiceNotes,
+      signatureImageUrl:
+        typeof val.signatureImageUrl === 'string' && val.signatureImageUrl.trim()
+          ? val.signatureImageUrl.trim()
+          : null,
+      companyBannerTitle:
+        typeof val.companyBannerTitle === 'string' && val.companyBannerTitle.trim()
+          ? val.companyBannerTitle.trim()
+          : null,
+      signatoryCompanyLine:
+        typeof val.signatoryCompanyLine === 'string' && val.signatoryCompanyLine.trim()
+          ? val.signatoryCompanyLine.trim()
+          : null,
+      signatoryBrandLine:
+        typeof val.signatoryBrandLine === 'string' && val.signatoryBrandLine.trim()
+          ? val.signatoryBrandLine.trim()
+          : null
+    };
+  } catch {
+    return { ...DEFAULT_TEMPLATE_CONFIG };
+  }
+}
+
+export async function updateInvoiceTemplateConfig(
+  input: Partial<InvoiceTemplateConfig>,
+  adminIdentifier?: string
+): Promise<InvoiceTemplateConfig> {
+  const existing = await getInvoiceTemplateConfig();
+  const next: InvoiceTemplateConfig = {
+    defaultInvoiceNotes:
+      input.defaultInvoiceNotes !== undefined
+        ? String(input.defaultInvoiceNotes || '').trim() || 'Thanks for your business.'
+        : existing.defaultInvoiceNotes,
+    signatureImageUrl:
+      input.signatureImageUrl !== undefined
+        ? String(input.signatureImageUrl || '').trim() || null
+        : existing.signatureImageUrl,
+    companyBannerTitle:
+      input.companyBannerTitle !== undefined
+        ? String(input.companyBannerTitle || '').trim() || null
+        : existing.companyBannerTitle,
+    signatoryCompanyLine:
+      input.signatoryCompanyLine !== undefined
+        ? String(input.signatoryCompanyLine || '').trim() || null
+        : existing.signatoryCompanyLine,
+    signatoryBrandLine:
+      input.signatoryBrandLine !== undefined
+        ? String(input.signatoryBrandLine || '').trim() || null
+        : existing.signatoryBrandLine
+  };
+  await prisma.siteSetting.upsert({
+    where: { key: 'invoice_template_config' },
+    create: { key: 'invoice_template_config', value: next as any },
+    update: { value: next as any }
+  });
+  await recordInvoiceAuditLog({
+    entityType: 'GST_SETTINGS',
+    entityId: 'invoice_template_config',
+    action: 'TEMPLATE_CONFIG_UPDATED',
+    actorEmail: adminIdentifier || null,
+    afterJson: {
+      defaultInvoiceNotes: next.defaultInvoiceNotes,
+      hasSignatureImage: Boolean(next.signatureImageUrl),
+      companyBannerTitle: next.companyBannerTitle
+    }
+  });
+  return next;
+}
+
+export async function getInvoiceSequenceOverview(financialYear?: string) {
+  const fy = financialYear || getIndianFinancialYear();
+  const sequences =
+    (await (prisma as any).invoiceSequence
+      .findMany({ where: { financialYear: fy } })
+      .catch(() => [])) || [];
+  const invoices =
+    (await (prisma as any).invoice
+      .findMany({ where: { financialYear: fy }, select: { sequenceNumber: true, invoiceType: true } })
+      .catch(() => [])) || [];
+  const maxIssuedBySeries: Record<string, number> = {
+    INVOICE: 0,
+    BILL_OF_SUPPLY: 0,
+    COMMERCIAL_INVOICE: 0,
+    CREDIT_NOTE: 0
+  };
+  for (const inv of invoices) {
+    const series =
+      inv.invoiceType === 'BILL_OF_SUPPLY'
+        ? 'BILL_OF_SUPPLY'
+        : inv.invoiceType === 'COMMERCIAL_INVOICE'
+        ? 'COMMERCIAL_INVOICE'
+        : 'INVOICE';
+    maxIssuedBySeries[series] = Math.max(maxIssuedBySeries[series] || 0, Number(inv.sequenceNumber || 0));
+  }
+  const byType: Record<string, { lastNumber: number; nextNumber: number; maxIssued: number; prefix: string }> = {};
+  for (const s of sequences) {
+    const last = Number(s.lastNumber || 0);
+    byType[s.docType] = {
+      lastNumber: last,
+      nextNumber: last + 1,
+      maxIssued: maxIssuedBySeries[s.docType] || 0,
+      prefix: s.prefix || 'N3D'
+    };
+  }
+  return { financialYear: fy, sequences: byType, maxIssuedBySeries };
+}
+
+export async function setNextInvoiceSequence(params: {
+  docType: SequenceDocType;
+  financialYear?: string;
+  nextSequenceNumber: number;
+  prefix?: string;
+  actorEmail?: string;
+}) {
+  const fy = params.financialYear || getIndianFinancialYear();
+  const nextNum = Math.floor(Number(params.nextSequenceNumber));
+  if (!Number.isFinite(nextNum) || nextNum < 1) {
+    throw new Error('Next invoice sequence number must be at least 1.');
+  }
+  const overview = await getInvoiceSequenceOverview(fy);
+  const maxIssued = overview.maxIssuedBySeries[params.docType] || 0;
+  if (nextNum <= maxIssued) {
+    throw new Error(
+      `Cannot set next ${params.docType} sequence to ${nextNum} because sequence #${maxIssued} has already been issued for FY ${fy}.`
+    );
+  }
+  const settings = await getCompanyGstSettings();
+  const defaultPrefix =
+    params.docType === 'CREDIT_NOTE'
+      ? settings.creditNotePrefix || 'CN'
+      : params.docType === 'BILL_OF_SUPPLY'
+      ? `${settings.invoicePrefix || 'N3D'}B`
+      : params.docType === 'COMMERCIAL_INVOICE'
+      ? `${settings.invoicePrefix || 'N3D'}C`
+      : settings.invoicePrefix || 'N3D';
+  const cleanPrefix = sanitizeDocumentPrefix(params.prefix || defaultPrefix, defaultPrefix, 6);
+  const targetLast = nextNum - 1;
+
+  const existing = await (prisma as any).invoiceSequence
+    .findUnique({ where: { docType_financialYear: { docType: params.docType, financialYear: fy } } })
+    .catch(() => null);
+
+  const saved = existing
+    ? await (prisma as any).invoiceSequence.update({
+        where: { docType_financialYear: { docType: params.docType, financialYear: fy } },
+        data: { prefix: cleanPrefix, lastNumber: targetLast }
+      })
+    : await (prisma as any).invoiceSequence.create({
+        data: { docType: params.docType, financialYear: fy, prefix: cleanPrefix, lastNumber: targetLast }
+      });
+
+  await recordInvoiceAuditLog({
+    entityType: 'INVOICE_SEQUENCE',
+    entityId: `${params.docType}:${fy}`,
+    action: 'SEQUENCE_UPDATED',
+    actorEmail: params.actorEmail || null,
+    beforeJson: existing ? { lastNumber: existing.lastNumber, prefix: existing.prefix } : null,
+    afterJson: { lastNumber: saved.lastNumber, nextSequenceNumber: nextNum, prefix: cleanPrefix }
+  });
+
+  return {
+    financialYear: fy,
+    docType: params.docType,
+    prefix: cleanPrefix,
+    lastNumber: saved.lastNumber,
+    nextSequenceNumber: nextNum,
+    previewNextNumber: formatCompliantDocumentNumber(cleanPrefix, new Date(), nextNum).documentNumber
+  };
+}
+
+function extractMethodFromCashfreePayload(payload: any): string | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const paymentObj = payload?.data?.payment || payload?.payment || payload;
+  if (paymentObj?.payment_group && typeof paymentObj.payment_group === 'string') {
+    return formatDisplayPaymentMethod(paymentObj.payment_group);
+  }
+  const pm = paymentObj?.payment_method;
+  if (pm && typeof pm === 'object') {
+    const keys = Object.keys(pm);
+    if (keys.length > 0) return formatDisplayPaymentMethod(keys[0]);
+  }
+  if (typeof pm === 'string' && pm.trim()) {
+    return formatDisplayPaymentMethod(pm);
+  }
+  return null;
+}
+
+async function resolveActualPaymentDetails(params: {
+  orderId?: string | null;
+  customOrderId?: string | null;
+  cfPaymentId?: string | null;
+  paymentRecord?: any;
+  fallbackMethod?: string | null;
+  manualPaymentMethod?: string | null;
+}): Promise<{ method: string; paymentDate: Date | null }> {
+  if (params.manualPaymentMethod && String(params.manualPaymentMethod).trim()) {
+    return { method: formatDisplayPaymentMethod(params.manualPaymentMethod), paymentDate: null };
+  }
+
+  // 1. Try Payment table rawResponse / paymentMethod
+  if (params.paymentRecord) {
+    const fromRaw = extractMethodFromCashfreePayload(params.paymentRecord.rawResponse);
+    if (fromRaw && fromRaw !== 'Cashfree') {
+      return {
+        method: fromRaw,
+        paymentDate: params.paymentRecord.paidAt ? new Date(params.paymentRecord.paidAt) : null
+      };
+    }
+    const pm = String(params.paymentRecord.paymentMethod || '').trim();
+    if (pm && pm.toUpperCase() !== 'CASHFREE' && pm.toUpperCase() !== 'RAZORPAY' && pm.toUpperCase() !== 'ONLINE') {
+      return {
+        method: formatDisplayPaymentMethod(pm),
+        paymentDate: params.paymentRecord.paidAt ? new Date(params.paymentRecord.paidAt) : null
+      };
+    }
+  }
+
+  // 2. Try CashfreeWebhookEvent payload matching orderId / customOrderId / cfPaymentId
+  try {
+    const whereOr: any[] = [];
+    if (params.cfPaymentId) whereOr.push({ cfPaymentId: String(params.cfPaymentId) });
+    if (params.orderId) whereOr.push({ orderId: String(params.orderId) });
+    if (params.customOrderId) whereOr.push({ customOrderId: String(params.customOrderId) });
+    if (whereOr.length > 0 && (prisma as any).cashfreeWebhookEvent) {
+      const evt = await (prisma as any).cashfreeWebhookEvent
+        .findFirst({
+          where: { OR: whereOr },
+          orderBy: { processedAt: 'desc' }
+        })
+        .catch(() => null);
+      if (evt?.payload) {
+        const fromEvt = extractMethodFromCashfreePayload(evt.payload);
+        if (fromEvt) {
+          const rawTime = (evt.payload as any)?.data?.payment?.payment_time;
+          return {
+            method: fromEvt,
+            paymentDate: rawTime ? new Date(rawTime) : evt.processedAt ? new Date(evt.processedAt) : null
+          };
+        }
+      }
+    }
+  } catch {
+    // non-fatal lookup
+  }
+
+  // 3. Fallback to recorded method without fabricating UPI
+  if (params.fallbackMethod && String(params.fallbackMethod).trim()) {
+    return { method: formatDisplayPaymentMethod(params.fallbackMethod), paymentDate: null };
+  }
+  return { method: 'Cashfree', paymentDate: null };
+}
+
 export async function getCompanyGstSettings() {
   const existing = await (prisma as any).companyGstSettings.findUnique({ where: { key: 'default' } }).catch(() => null);
+  const tpl = await getInvoiceTemplateConfig();
   if (existing) {
     return {
       ...DEFAULT_COMPANY_SETTINGS,
@@ -144,10 +426,22 @@ export async function getCompanyGstSettings() {
       defaultDeliveryGstRate: Number(existing.defaultDeliveryGstRate ?? 18),
       aggregateAnnualTurnoverInr: Number(existing.aggregateAnnualTurnoverInr ?? 0),
       eInvoiceThresholdInr: Number(existing.eInvoiceThresholdInr ?? 50000000),
-      eWayBillThresholdInr: Number(existing.eWayBillThresholdInr ?? 50000)
+      eWayBillThresholdInr: Number(existing.eWayBillThresholdInr ?? 50000),
+      defaultInvoiceNotes: tpl.defaultInvoiceNotes,
+      signatureImageUrl: tpl.signatureImageUrl,
+      companyBannerTitle: tpl.companyBannerTitle,
+      signatoryCompanyLine: tpl.signatoryCompanyLine,
+      signatoryBrandLine: tpl.signatoryBrandLine
     };
   }
-  return { ...DEFAULT_COMPANY_SETTINGS };
+  return {
+    ...DEFAULT_COMPANY_SETTINGS,
+    defaultInvoiceNotes: tpl.defaultInvoiceNotes,
+    signatureImageUrl: tpl.signatureImageUrl,
+    companyBannerTitle: tpl.companyBannerTitle,
+    signatoryCompanyLine: tpl.signatoryCompanyLine,
+    signatoryBrandLine: tpl.signatoryBrandLine
+  };
 }
 
 function normalizeShippingTaxTreatment(raw?: string | null): ShippingTaxTreatment {
@@ -272,6 +566,27 @@ export async function updateCompanyGstSettings(input: Record<string, any>, admin
     update: payload
   });
 
+  if (
+    input.defaultInvoiceNotes !== undefined ||
+    input.signatureImageUrl !== undefined ||
+    input.companyBannerTitle !== undefined ||
+    input.signatoryCompanyLine !== undefined ||
+    input.signatoryBrandLine !== undefined
+  ) {
+    await updateInvoiceTemplateConfig(
+      {
+        defaultInvoiceNotes: input.defaultInvoiceNotes,
+        signatureImageUrl: input.signatureImageUrl,
+        companyBannerTitle: input.companyBannerTitle,
+        signatoryCompanyLine: input.signatoryCompanyLine,
+        signatoryBrandLine: input.signatoryBrandLine
+      },
+      adminIdentifier
+    );
+  }
+
+  const tpl = await getInvoiceTemplateConfig();
+
   await recordInvoiceAuditLog({
     entityType: 'GST_SETTINGS',
     entityId: 'default',
@@ -291,7 +606,14 @@ export async function updateCompanyGstSettings(input: Record<string, any>, admin
     }
   });
 
-  return saved;
+  return {
+    ...saved,
+    defaultInvoiceNotes: tpl.defaultInvoiceNotes,
+    signatureImageUrl: tpl.signatureImageUrl,
+    companyBannerTitle: tpl.companyBannerTitle,
+    signatoryCompanyLine: tpl.signatoryCompanyLine,
+    signatoryBrandLine: tpl.signatoryBrandLine
+  };
 }
 
 /**
@@ -622,7 +944,12 @@ function buildSupplierSnapshot(settings: any): PdfSupplierInfo {
     termsAndConditions: settings.termsAndConditions || null,
     declarationText: settings.declarationText || null,
     authorizedSignatoryName: settings.authorizedSignatoryName || null,
-    signatoryDesignation: settings.signatoryDesignation || null
+    signatoryDesignation: settings.signatoryDesignation || null,
+    signatureImageUrl: settings.signatureImageUrl || null,
+    companyBannerTitle: settings.companyBannerTitle || null,
+    signatoryCompanyLine: settings.signatoryCompanyLine || null,
+    signatoryBrandLine: settings.signatoryBrandLine || null,
+    templateVersion: CURRENT_INVOICE_TEMPLATE_VERSION
   };
 }
 
@@ -668,9 +995,10 @@ function mapInvoiceRecordToPdfData(invoice: any): GstPdfDocumentData {
     issueDate: invoice.issueDate,
     referenceOrderNumber: invoice.orderId || invoice.customOrderId || null,
     paymentReference: invoice.paymentReference || null,
-    paymentMethod: invoice.paymentMethod || 'CASHFREE',
+    paymentMethod: invoice.paymentMethod || null,
     paymentVerificationSource: invoice.paymentVerificationSource || 'CASHFREE_VERIFIED',
     paymentDate: invoice.paymentDate || null,
+    paymentStatus: invoice.paymentDate ? 'PAID' : 'UNPAID',
     supplyType: invoice.supplyType === 'B2B' ? 'B2B' : 'B2C',
     reverseCharge: Boolean(invoice.reverseCharge),
     placeOfSupplyState: invoice.placeOfSupplyState || 'Telangana',
@@ -699,7 +1027,7 @@ function mapInvoiceRecordToPdfData(invoice: any): GstPdfDocumentData {
     roundOffAmount: Number(invoice.roundOffAmount || 0),
     totalAmount: Number(invoice.totalAmount || 0),
     amountInWords: invoice.amountInWords || numberToIndianCurrencyWords(Number(invoice.totalAmount || 0)),
-    notes: invoice.notes || null
+    notes: invoice.notes || 'Thanks for your business.'
   };
 }
 
@@ -877,7 +1205,7 @@ export async function generateInvoiceForOrder(
 
   const order = await prisma.order.findUnique({
     where: { id: orderId },
-    include: { items: { include: { product: true } }, user: true }
+    include: { items: { include: { product: true } }, user: true, payment: true }
   });
   if (!order) {
     throw new Error(`Order '${orderId}' not found.`);
@@ -1061,16 +1389,30 @@ export async function generateInvoiceForOrder(
     shippingState: deliveryMethod === 'STORE_PICKUP' ? supplierState : shipAddr?.state || placeOfSupplyState
   };
 
+  const actualPayment = await resolveActualPaymentDetails({
+    orderId: order.id,
+    cfPaymentId: options.paymentReference || order.razorpayPaymentId || null,
+    paymentRecord: (order as any).payment || null,
+    fallbackMethod: order.paymentMethod || null
+  });
+  const isOrderPaid = order.paymentStatus === 'PAID';
+  const effectivePaymentDate = isOrderPaid
+    ? actualPayment.paymentDate || ((order as any).payment?.paidAt ? new Date((order as any).payment.paidAt) : new Date())
+    : null;
+  const orderNotes = String(settings.defaultInvoiceNotes || 'Thanks for your business.').trim() || 'Thanks for your business.';
+
   const pdfData: GstPdfDocumentData = {
     documentKind: classification.documentType,
     documentNumber,
     financialYear,
     issueDate,
     referenceOrderNumber: order.orderNumber || order.id,
+    referenceQuotationNo: order.orderNumber || '-',
     paymentReference: options.paymentReference || order.razorpayPaymentId || order.razorpayOrderId || null,
-    paymentMethod: order.paymentMethod || 'CASHFREE',
+    paymentMethod: actualPayment.method,
     paymentVerificationSource: 'CASHFREE_VERIFIED',
-    paymentDate: order.paymentStatus === 'PAID' ? new Date() : null,
+    paymentDate: effectivePaymentDate,
+    paymentStatus: isOrderPaid ? 'PAID' : 'UNPAID',
     supplyType: isB2B ? 'B2B' : 'B2C',
     reverseCharge: false,
     placeOfSupplyState,
@@ -1098,7 +1440,8 @@ export async function generateInvoiceForOrder(
     totalGstAmount: gstCalc.totalGstAmount,
     roundOffAmount,
     totalAmount: finalTotal,
-    amountInWords
+    amountInWords,
+    notes: orderNotes
   };
 
   const pdfResult = await generateGstDocumentPdf(pdfData);
@@ -1124,10 +1467,11 @@ export async function generateInvoiceForOrder(
         supplyType: isB2B ? 'B2B' : 'B2C',
         reverseCharge: false,
         issueDate,
-        paymentDate: order.paymentStatus === 'PAID' ? new Date() : null,
+        paymentDate: effectivePaymentDate,
         paymentReference: pdfData.paymentReference,
-        paymentMethod: order.paymentMethod || 'CASHFREE',
+        paymentMethod: actualPayment.method,
         paymentVerificationSource: 'CASHFREE_VERIFIED',
+        notes: orderNotes,
         supplierSnapshot,
         customerSnapshot,
         placeOfSupplyState,
@@ -1429,7 +1773,18 @@ export async function generateInvoiceForCustomOrder(
   });
 
   const paymentVerificationSource = co.paymentVerificationSource || (co.manualPaymentReference ? 'MANUAL_OFFLINE' : 'CASHFREE_VERIFIED');
-  const paymentMethod = co.manualPaymentMethod || 'CASHFREE';
+  const resolvedCoPayment = await resolveActualPaymentDetails({
+    customOrderId: co.id,
+    cfPaymentId: options.paymentReference || co.cashfreePaymentId || null,
+    manualPaymentMethod: co.manualPaymentMethod || null,
+    fallbackMethod: co.paymentMethod || null
+  });
+  const paymentMethod = resolvedCoPayment.method;
+  const isCoPaid = co.paymentStatus === 'PAID';
+  const effectiveCoPayDate = isCoPaid
+    ? (co.manualPaymentDate ? new Date(co.manualPaymentDate) : co.paidAt ? new Date(co.paidAt) : resolvedCoPayment.paymentDate || new Date())
+    : null;
+  const customNotes = String(co.notes || settings.defaultInvoiceNotes || 'Thanks for your business.').trim() || 'Thanks for your business.';
 
   const supplierSnapshot = buildSupplierSnapshot(settings);
   const shippingAddrStr = isHomeDelivery
@@ -1466,6 +1821,7 @@ export async function generateInvoiceForCustomOrder(
     financialYear,
     issueDate,
     referenceOrderNumber: co.id,
+    referenceQuotationNo: co.id ? String(co.id).slice(0, 18) : '-',
     paymentReference:
       options.paymentReference ||
       co.manualPaymentReference ||
@@ -1475,7 +1831,8 @@ export async function generateInvoiceForCustomOrder(
       null,
     paymentMethod,
     paymentVerificationSource,
-    paymentDate: co.paidAt ? new Date(co.paidAt) : new Date(),
+    paymentDate: effectiveCoPayDate,
+    paymentStatus: isCoPaid ? 'PAID' : 'UNPAID',
     supplyType: isB2B ? 'B2B' : 'B2C',
     reverseCharge: false,
     placeOfSupplyState,
@@ -1503,7 +1860,8 @@ export async function generateInvoiceForCustomOrder(
     totalGstAmount: gstCalc.totalGstAmount,
     roundOffAmount,
     totalAmount: finalTotal,
-    amountInWords
+    amountInWords,
+    notes: customNotes
   };
 
   const pdfResult = await generateGstDocumentPdf(pdfData);
@@ -1529,10 +1887,11 @@ export async function generateInvoiceForCustomOrder(
         supplyType: isB2B ? 'B2B' : 'B2C',
         reverseCharge: false,
         issueDate,
-        paymentDate: co.paidAt ? new Date(co.paidAt) : new Date(),
+        paymentDate: effectiveCoPayDate,
         paymentReference: pdfData.paymentReference,
         paymentMethod,
         paymentVerificationSource,
+        notes: customNotes,
         supplierSnapshot,
         customerSnapshot,
         placeOfSupplyState,
@@ -1666,7 +2025,7 @@ async function dispatchInvoiceNotifications(
         )
       : Promise.resolve(null),
     shouldSendWhatsapp
-      ? sendInvoiceWhatsappOrSms({ invoice, publicOrigin, guestDownloadUrl, idempotencyKey: waKey }).catch(
+      ? sendInvoiceWhatsappOrSms({ invoice, pdfBuffer, publicOrigin, guestDownloadUrl, idempotencyKey: waKey }).catch(
           (e: any) => ({
             success: false,
             status: 'FAILED' as const,
@@ -1752,6 +2111,7 @@ export async function resendInvoiceWhatsapp(invoiceId: string, publicOrigin?: st
     include: { items: true, creditNotes: true }
   });
   if (!invoice) throw new Error('Invoice not found.');
+  const pdfBuffer = await getInvoicePdfBuffer(invoice);
   let guestDownloadUrl: string | null = null;
   try {
     const minted = await issueGuestInvoiceToken(invoice.id, { label: 'WHATSAPP_RESEND' });
@@ -1762,6 +2122,7 @@ export async function resendInvoiceWhatsapp(invoiceId: string, publicOrigin?: st
   const attemptNum = Number(invoice.whatsappAttempts || 0) + 1;
   const res = await sendInvoiceWhatsappOrSms({
     invoice,
+    pdfBuffer,
     publicOrigin,
     guestDownloadUrl,
     idempotencyKey: `inv-wa-${invoice.invoiceNumber}-r${attemptNum}`
@@ -2211,11 +2572,16 @@ export async function voidInvoice(invoiceId: string, reason: string, actor?: { i
   return updated;
 }
 
-export function buildSecurePdfDownloadHeaders(filename: string, sha256?: string | null) {
-  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+export function buildSecurePdfDownloadHeaders(
+  filename: string,
+  sha256?: string | null,
+  options?: { inline?: boolean }
+) {
+  const safeName = filename.replace(/\//g, '_').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const disposition = options?.inline ? 'inline' : 'attachment';
   const headers: Record<string, string> = {
     'Content-Type': 'application/pdf',
-    'Content-Disposition': `attachment; filename="${safeName}"`,
+    'Content-Disposition': `${disposition}; filename="${safeName}"`,
     'Cache-Control': 'private, no-store, max-age=0',
     'Pragma': 'no-cache',
     'X-Content-Type-Options': 'nosniff'
@@ -2223,5 +2589,7 @@ export function buildSecurePdfDownloadHeaders(filename: string, sha256?: string 
   if (sha256) headers['X-Document-SHA256'] = sha256;
   return headers;
 }
+
+export { formatInvoiceAttachmentFilename, formatDisplayPaymentMethod };
 
 export { crypto };

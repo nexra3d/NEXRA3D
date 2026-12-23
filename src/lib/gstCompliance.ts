@@ -276,8 +276,8 @@ export function validateInvoiceNumberFormat(docNumber: string): { valid: boolean
 
 /**
  * Format a consecutive document number strictly <= 16 chars (CGST Rule 46(b)).
- * Preserves full FY (e.g. N3D/2026-27/0001 = 16 chars) when it fits, and automatically
- * switches to compact FY (e.g. N3DCN/26-27/0001 = 16 chars) when prefix or sequence is longer.
+ * Uses exact NEXRA 3D reference format: PREFIX/001/2026-27 (min 3 digits, full FY YYYY-YY).
+ * Automatically switches to compact FY (YY-YY) if prefix or sequence would exceed 16 chars.
  */
 export function formatCompliantDocumentNumber(
   prefix: string,
@@ -288,14 +288,14 @@ export function formatCompliantDocumentNumber(
   const financialYear = getIndianFinancialYear(issueDate, false);
   const compactFy = getIndianFinancialYear(issueDate, true);
   const cleanPrefix = sanitizeDocumentPrefix(prefix, fallbackPrefix, 6);
-  const paddedSeq = String(Math.max(1, Math.floor(sequenceNumber))).padStart(4, '0');
+  const paddedSeq = String(Math.max(1, Math.floor(sequenceNumber))).padStart(3, '0');
 
-  const fullCandidate = `${cleanPrefix}/${financialYear}/${paddedSeq}`;
+  const fullCandidate = `${cleanPrefix}/${paddedSeq}/${financialYear}`;
   if (fullCandidate.length <= 16) {
     return { documentNumber: fullCandidate, financialYear };
   }
 
-  const compactCandidate = `${cleanPrefix}/${compactFy}/${paddedSeq}`;
+  const compactCandidate = `${cleanPrefix}/${paddedSeq}/${compactFy}`;
   if (compactCandidate.length <= 16) {
     return { documentNumber: compactCandidate, financialYear };
   }
@@ -303,7 +303,65 @@ export function formatCompliantDocumentNumber(
   // Last-resort trim of prefix while preserving FY & sequence uniqueness
   const maxPrefixLen = Math.max(1, 16 - (compactFy.length + paddedSeq.length + 2));
   const trimmedPrefix = cleanPrefix.slice(0, maxPrefixLen);
-  return { documentNumber: `${trimmedPrefix}/${compactFy}/${paddedSeq}`, financialYear };
+  return { documentNumber: `${trimmedPrefix}/${paddedSeq}/${compactFy}`, financialYear };
+}
+
+/**
+ * Convert an invoice number like "N3D/001/2026-27" into a safe PDF filename "N3D_001_2026-27.pdf".
+ */
+export function formatInvoiceAttachmentFilename(documentNumber?: string | null): string {
+  const base = String(documentNumber || 'INVOICE')
+    .trim()
+    .replace(/\//g, '_')
+    .replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `${base || 'INVOICE'}.pdf`;
+}
+
+/**
+ * Normalize verified Cashfree / offline payment methods into exact display labels.
+ * Never fabricates UPI for non-UPI payments.
+ */
+export function formatDisplayPaymentMethod(raw?: string | null): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return 'Not Recorded';
+  const upper = clean.toUpperCase().replace(/[\s-]+/g, '_');
+  const map: Record<string, string> = {
+    UPI: 'UPI',
+    UPI_OFFLINE: 'UPI',
+    UPI_QR: 'UPI',
+    CREDIT_CARD: 'Credit Card',
+    CC: 'Credit Card',
+    DEBIT_CARD: 'Debit Card',
+    DC: 'Debit Card',
+    CARD: 'Card',
+    CARD_POS: 'Card (POS)',
+    PREPAID_CARD: 'Prepaid Card',
+    NET_BANKING: 'Net Banking',
+    NETBANKING: 'Net Banking',
+    NB: 'Net Banking',
+    APP: 'Wallet',
+    WALLET: 'Wallet',
+    PAY_LATER: 'Pay Later',
+    PAYLATER: 'Pay Later',
+    EMI: 'EMI',
+    BANK_TRANSFER: 'Bank Transfer',
+    NEFT_RTGS_IMPS: 'Bank Transfer',
+    CASH: 'Cash',
+    CHEQUE: 'Cheque',
+    COD: 'Cash on Delivery',
+    CASH_ON_DELIVERY: 'Cash on Delivery',
+    CASHFREE: 'Cashfree',
+    ONLINE: 'Online',
+    RAZORPAY: 'Razorpay',
+    OTHER: 'Other'
+  };
+  if (map[upper]) return map[upper];
+  // Title-case unknown method strings gracefully
+  return upper
+    .split('_')
+    .filter(Boolean)
+    .map((w) => w.charAt(0) + w.slice(1).toLowerCase())
+    .join(' ');
 }
 
 export type SupplierRegistrationType = 'REGULAR' | 'COMPOSITION' | 'UNREGISTERED' | 'SEZ';

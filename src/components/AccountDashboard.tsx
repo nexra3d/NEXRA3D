@@ -1220,7 +1220,7 @@ export const AccountDashboard: React.FC<AccountDashboardProps> = ({
                                 onClick={() =>
                                   handleDownloadCustomerPdf(
                                     `/api/invoices/${myInvoicesByOrder[order.id].id}/pdf`,
-                                    `NEXRA3D_Invoice_${String(myInvoicesByOrder[order.id].invoiceNumber || order.orderNumber).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`,
+                                    `${String(myInvoicesByOrder[order.id].invoiceNumber || order.orderNumber).replace(/\//g, '_').replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`,
                                     myInvoicesByOrder[order.id].id
                                   )
                                 }

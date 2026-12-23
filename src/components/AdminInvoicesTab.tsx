@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   FileText,
   Download,
@@ -21,7 +21,10 @@ import {
   ShieldOff,
   Ban,
   Activity,
-  Copy
+  Copy,
+  Eye,
+  Printer,
+  Hash
 } from 'lucide-react';
 import { INDIAN_STATES } from '../lib/pincode';
 
@@ -61,6 +64,15 @@ export const AdminInvoicesTab: React.FC<AdminInvoicesTabProps> = ({ getAuthHeade
   const [voidModalInvoice, setVoidModalInvoice] = useState<any | null>(null);
   const [voidReason, setVoidReason] = useState('');
   const [voidSubmitting, setVoidSubmitting] = useState(false);
+
+  // Invoice PDF Preview Modal state
+  const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [previewModal, setPreviewModal] = useState<{
+    invoice: any;
+    blobUrl: string | null;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
 
   // Credit Note Modal state
   const [creditModalInvoice, setCreditModalInvoice] = useState<any | null>(null);
@@ -133,11 +145,24 @@ export const AdminInvoicesTab: React.FC<AdminInvoicesTabProps> = ({ getAuthHeade
     termsAndConditions: '',
     declarationText: '',
     authorizedSignatoryName: '',
-    signatoryDesignation: ''
+    signatoryDesignation: '',
+    defaultInvoiceNotes: 'Thanks for your business.',
+    companyBannerTitle: '',
+    signatoryCompanyLine: '',
+    signatoryBrandLine: '',
+    signatureImageUrl: ''
   });
   const [loadingSettings, setLoadingSettings] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [gstinVerifyResult, setGstinVerifyResult] = useState<{ valid: boolean; message: string } | null>(null);
+
+  // Invoice sequence manager state
+  const [seqOverview, setSeqOverview] = useState<any | null>(null);
+  const [seqLoading, setSeqLoading] = useState(false);
+  const [seqDocType, setSeqDocType] = useState<'INVOICE' | 'BILL_OF_SUPPLY' | 'COMMERCIAL_INVOICE' | 'CREDIT_NOTE'>('INVOICE');
+  const [seqNextNumber, setSeqNextNumber] = useState('');
+  const [seqPrefix, setSeqPrefix] = useState('');
+  const [seqSaving, setSeqSaving] = useState(false);
 
   // Reports state
   const [reportView, setReportView] = useState<'sales-register' | 'hsn-summary' | 'b2b-b2c'>('sales-register');
@@ -181,6 +206,51 @@ export const AdminInvoicesTab: React.FC<AdminInvoicesTabProps> = ({ getAuthHeade
       showToast('success', `Downloaded ${filename}`);
     } catch (e: any) {
       showToast('error', e?.message || 'Download failed');
+    }
+  };
+
+  const toSafePdfFilename = (docNumber: string, fallback = 'invoice.pdf') => {
+    const clean = String(docNumber || '').trim().replace(/[/\\:*?"<>|]+/g, '_').replace(/\s+/g, '_');
+    return clean ? (clean.toLowerCase().endsWith('.pdf') ? clean : `${clean}.pdf`) : fallback;
+  };
+
+  const openInvoicePreview = async (inv: any) => {
+    if (previewModal?.blobUrl) {
+      URL.revokeObjectURL(previewModal.blobUrl);
+    }
+    setPreviewModal({ invoice: inv, blobUrl: null, loading: true, error: null });
+    try {
+      const res = await fetch(`/api/admin/invoices/${inv.id}/pdf?inline=1`, { headers: getAuthHeaders() });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.error || `Preview failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      setPreviewModal({ invoice: inv, blobUrl, loading: false, error: null });
+    } catch (e: any) {
+      setPreviewModal({ invoice: inv, blobUrl: null, loading: false, error: e?.message || 'Failed to load PDF preview' });
+    }
+  };
+
+  const closeInvoicePreview = () => {
+    if (previewModal?.blobUrl) {
+      URL.revokeObjectURL(previewModal.blobUrl);
+    }
+    setPreviewModal(null);
+  };
+
+  const handlePrintPreview = () => {
+    const win = previewIframeRef.current?.contentWindow;
+    if (win) {
+      win.focus();
+      win.print();
+    } else if (previewModal?.blobUrl) {
+      const a = document.createElement('a');
+      a.href = previewModal.blobUrl;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.click();
     }
   };
 
@@ -256,6 +326,98 @@ export const AdminInvoicesTab: React.FC<AdminInvoicesTabProps> = ({ getAuthHeade
     }
   }, []);
 
+  const fetchSequences = useCallback(async () => {
+    setSeqLoading(true);
+    try {
+      const res = await fetch('/api/admin/invoice-sequences', { headers: getAuthHeaders() });
+      const data = await res.json();
+      if (res.ok) {
+        setSeqOverview(data);
+        const current = data.sequences?.[seqDocType];
+        if (current) {
+          setSeqNextNumber(String(current.nextNumber ?? 1));
+          setSeqPrefix(String(current.prefix ?? ''));
+        }
+      }
+    } catch (e: any) {
+      showToast('error', e?.message || 'Failed to load invoice sequences');
+    } finally {
+      setSeqLoading(false);
+    }
+  }, [seqDocType]);
+
+  const handleSaveSequence = async () => {
+    const parsed = Math.floor(Number(seqNextNumber));
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      showToast('error', 'Next sequence number must be at least 1.');
+      return;
+    }
+    setSeqSaving(true);
+    try {
+      const res = await fetch('/api/admin/invoice-sequences', {
+        method: 'PUT',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          docType: seqDocType,
+          financialYear: seqOverview?.financialYear,
+          nextSequenceNumber: parsed,
+          prefix: seqPrefix.trim() || undefined
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to update sequence');
+      showToast('success', `Next ${seqDocType} number set to ${data.previewNextNumber}.`);
+      fetchSequences();
+    } catch (err: any) {
+      showToast('error', err?.message || 'Failed to update sequence');
+    } finally {
+      setSeqSaving(false);
+    }
+  };
+
+  const handlePopulateReferenceDetails = () => {
+    setSettings((prev: any) => ({
+      ...prev,
+      legalName: 'VL AEROSPACE PRIVATE LIMITED',
+      tradeName: 'NEXRA 3D',
+      registrationType: 'REGULAR',
+      gstin: '36AAMCV9555G1ZO',
+      state: 'Telangana',
+      stateCode: '36',
+      addressLine1: 'Flat No: 202, Floor No – 2, Plot No 271, Pragati Nagar Road, Pragati Nagar',
+      city: 'Hyderabad',
+      pincode: '500090',
+      email: 'sales@vlaerospace.in',
+      invoicePrefix: 'N3D',
+      defaultInvoiceNotes: 'Thanks for your business.',
+      companyBannerTitle: 'NEXRA 3D (A BRAND OF VL AEROSPACE PRIVATE LIMITED )',
+      signatoryCompanyLine: 'For NEXRA 3D',
+      signatoryBrandLine: '(A Brand of VL AEROSPACE PVT LTD)'
+    }));
+    setGstinVerifyResult(null);
+    showToast('success', 'Populated reference invoice details into the form. Review and click Save to apply.');
+  };
+
+  const handleSignatureFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/jpg'].includes(file.type)) {
+      showToast('error', 'Upload a PNG or JPG signature image.');
+      return;
+    }
+    if (file.size > 512 * 1024) {
+      showToast('error', 'Signature image must be under 512 KB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setSettings((prev: any) => ({ ...prev, signatureImageUrl: reader.result }));
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
   const fetchJobsAndAudit = useCallback(async () => {
     setLoadingJobs(true);
     try {
@@ -309,7 +471,7 @@ export const AdminInvoicesTab: React.FC<AdminInvoicesTabProps> = ({ getAuthHeade
     if (subTab === 'invoices') fetchInvoices();
     else if (subTab === 'credit-notes') fetchCreditNotes();
     else if (subTab === 'hsn-sac') fetchHsn();
-    else if (subTab === 'settings') fetchSettings();
+    else if (subTab === 'settings') { fetchSettings(); fetchSequences(); }
     else if (subTab === 'reports') fetchReports();
     else if (subTab === 'jobs') fetchJobsAndAudit();
   }, [subTab]);
@@ -844,8 +1006,15 @@ export const AdminInvoicesTab: React.FC<AdminInvoicesTabProps> = ({ getAuthHeade
                       <td className="p-3">
                         <div className="flex items-center justify-end gap-1">
                           <button
+                            title="Preview Stored PDF"
+                            onClick={() => openInvoicePreview(inv)}
+                            className="p-1.5 rounded-lg border border-slate-200 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                          </button>
+                          <button
                             title="Download PDF"
-                            onClick={() => downloadAuthenticatedFile(`/api/admin/invoices/${inv.id}/pdf`, `Invoice_${inv.invoiceNumber}.pdf`)}
+                            onClick={() => downloadAuthenticatedFile(`/api/admin/invoices/${inv.id}/pdf`, toSafePdfFilename(inv.invoiceNumber))}
                             className="p-1.5 rounded-lg border border-slate-200 hover:bg-indigo-50 text-indigo-700 cursor-pointer"
                           >
                             <Download className="w-3.5 h-3.5" />
@@ -964,7 +1133,7 @@ export const AdminInvoicesTab: React.FC<AdminInvoicesTabProps> = ({ getAuthHeade
                   <td className="p-3 text-right font-mono font-bold text-red-700">{fmtInr(cn.totalAmount)}</td>
                   <td className="p-3 text-right">
                     <button
-                      onClick={() => downloadAuthenticatedFile(`/api/admin/credit-notes/${cn.id}/pdf`, `CreditNote_${cn.creditNoteNumber}.pdf`)}
+                      onClick={() => downloadAuthenticatedFile(`/api/admin/credit-notes/${cn.id}/pdf`, toSafePdfFilename(cn.creditNoteNumber))}
                       className="p-1.5 rounded-lg border border-slate-200 hover:bg-indigo-50 text-indigo-700 cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />
@@ -1165,8 +1334,17 @@ export const AdminInvoicesTab: React.FC<AdminInvoicesTabProps> = ({ getAuthHeade
         <form onSubmit={handleSaveSettings} className="bg-white border border-slate-200 rounded-2xl p-5 space-y-5">
           {loadingSettings && <div className="text-xs text-slate-500">Loading company GST settings...</div>}
 
-          <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900">
-            Enter your actual GST registration details below. Unregistered suppliers issue a <strong>Commercial Invoice / Sales Receipt</strong> with zero GST (never a GST Bill of Supply). Format/checksum validation does <strong>not</strong> verify active GST portal status.
+          <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+            <span className="flex-1 min-w-[240px]">
+              Enter your actual GST registration details below. Unregistered suppliers issue a <strong>Commercial Invoice / Sales Receipt</strong> with zero GST (never a GST Bill of Supply). Format/checksum validation does <strong>not</strong> verify active GST portal status.
+            </span>
+            <button
+              type="button"
+              onClick={handlePopulateReferenceDetails}
+              className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+            >
+              Populate Reference Invoice Details (N3D/001/2026-27)
+            </button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -1352,10 +1530,165 @@ export const AdminInvoicesTab: React.FC<AdminInvoicesTabProps> = ({ getAuthHeade
             </div>
           </div>
 
+          {/* Exact Reference Invoice Template Branding & Notes */}
+          <div className="border-t border-slate-200 pt-4 space-y-4">
+            <div className="text-xs font-black text-slate-800">Invoice PDF Template Details (N3D/001/2026-27 Layout)</div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="md:col-span-2">
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Company Banner Title (Below Logo)</label>
+                <input
+                  value={settings.companyBannerTitle || ''}
+                  onChange={(e) => setSettings({ ...settings, companyBannerTitle: e.target.value })}
+                  placeholder="e.g. NEXRA 3D (A BRAND OF VL AEROSPACE PRIVATE LIMITED )"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Default Invoice Notes</label>
+                <input
+                  value={settings.defaultInvoiceNotes || ''}
+                  onChange={(e) => setSettings({ ...settings, defaultInvoiceNotes: e.target.value })}
+                  placeholder="Thanks for your business."
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Signatory Line 1</label>
+                <input
+                  value={settings.signatoryCompanyLine || ''}
+                  onChange={(e) => setSettings({ ...settings, signatoryCompanyLine: e.target.value })}
+                  placeholder="For NEXRA 3D"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Signatory Line 2</label>
+                <input
+                  value={settings.signatoryBrandLine || ''}
+                  onChange={(e) => setSettings({ ...settings, signatoryBrandLine: e.target.value })}
+                  placeholder="(A Brand of VL AEROSPACE PVT LTD)"
+                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Authorised Signatory Image (Optional PNG/JPG)</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg"
+                    onChange={handleSignatureFileChange}
+                    className="flex-1 text-[11px] text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-100 file:text-xs file:font-bold file:text-slate-700 hover:file:bg-slate-200 cursor-pointer"
+                  />
+                  {settings.signatureImageUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setSettings({ ...settings, signatureImageUrl: '' })}
+                      className="px-2.5 py-1.5 rounded-lg border border-red-200 text-red-700 text-[11px] font-bold hover:bg-red-50 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                {settings.signatureImageUrl && (
+                  <img
+                    src={settings.signatureImageUrl}
+                    alt="Configured signature preview"
+                    className="mt-2 h-10 object-contain border border-slate-200 rounded bg-white px-2 py-1"
+                  />
+                )}
+              </div>
+            </div>
+          </div>
+
           <div className="flex justify-end">
             <button type="submit" disabled={savingSettings} className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer">
               {savingSettings ? 'Saving...' : 'Save Company GST Settings'}
             </button>
+          </div>
+
+          {/* Current FY Invoice Sequence Manager */}
+          <div className="border-t border-slate-200 pt-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-black text-slate-800">
+                <Hash className="w-4 h-4 text-indigo-600" />
+                Current FY Invoice Sequence Manager {seqOverview?.financialYear ? `(FY ${seqOverview.financialYear})` : ''}
+              </div>
+              <button
+                type="button"
+                onClick={fetchSequences}
+                className="px-2.5 py-1 rounded-lg border border-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${seqLoading ? 'animate-spin' : ''}`} /> Refresh
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Format: <strong className="font-mono">PREFIX/001/YYYY-YY</strong> (CGST Rule 46(b) max 16 chars). Existing issued numbers are protected and cannot be reused or reset below the highest issued sequence.
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Series</label>
+                <select
+                  value={seqDocType}
+                  onChange={(e) => {
+                    const nextType = e.target.value as 'INVOICE' | 'BILL_OF_SUPPLY' | 'COMMERCIAL_INVOICE' | 'CREDIT_NOTE';
+                    setSeqDocType(nextType);
+                    const info = seqOverview?.sequences?.[nextType];
+                    setSeqNextNumber(String(info?.nextNumber ?? 1));
+                    setSeqPrefix(String(info?.prefix ?? ''));
+                  }}
+                  className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 bg-white"
+                >
+                  <option value="INVOICE">Tax Invoice (INVOICE)</option>
+                  <option value="BILL_OF_SUPPLY">Bill of Supply</option>
+                  <option value="COMMERCIAL_INVOICE">Commercial Invoice</option>
+                  <option value="CREDIT_NOTE">Credit Note</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Prefix</label>
+                <input
+                  value={seqPrefix}
+                  onChange={(e) => setSeqPrefix(e.target.value.toUpperCase())}
+                  placeholder="N3D"
+                  maxLength={6}
+                  className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 bg-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                  Next Sequence No (min {(seqOverview?.maxIssuedBySeries?.[seqDocType] || 0) + 1})
+                </label>
+                <input
+                  type="number"
+                  min={(seqOverview?.maxIssuedBySeries?.[seqDocType] || 0) + 1}
+                  value={seqNextNumber}
+                  onChange={(e) => setSeqNextNumber(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 bg-white"
+                />
+              </div>
+              <div className="flex items-end">
+                <button
+                  type="button"
+                  disabled={seqSaving}
+                  onClick={handleSaveSequence}
+                  className="w-full px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                >
+                  {seqSaving ? 'Updating...' : 'Set Next Sequence'}
+                </button>
+              </div>
+            </div>
+            {seqOverview && (
+              <div className="text-[11px] text-slate-600 flex flex-wrap gap-4">
+                <span>Last Issued: <strong className="font-mono">{seqOverview.sequences?.[seqDocType]?.lastNumber ?? 0}</strong></span>
+                <span>Max Issued in DB: <strong className="font-mono">{seqOverview.maxIssuedBySeries?.[seqDocType] ?? 0}</strong></span>
+                <span>
+                  Preview Next:{' '}
+                  <strong className="font-mono text-indigo-700">
+                    {(seqPrefix || seqOverview.sequences?.[seqDocType]?.prefix || 'N3D')}/{String(Math.max(1, Number(seqNextNumber || 1))).padStart(3, '0')}/{seqOverview.financialYear}
+                  </strong>
+                </span>
+              </div>
+            )}
           </div>
         </form>
       )}
@@ -1829,6 +2162,83 @@ export const AdminInvoicesTab: React.FC<AdminInvoicesTabProps> = ({ getAuthHeade
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* ACTUAL STORED PDF PREVIEW MODAL */}
+      {previewModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-5xl h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-black text-slate-900">
+                  Invoice Preview — {previewModal.invoice.invoiceNumber}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Showing exact stored PDF bytes ({toSafePdfFilename(previewModal.invoice.invoiceNumber)})
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={!previewModal.blobUrl}
+                  onClick={handlePrintPreview}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" /> Print
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadAuthenticatedFile(`/api/admin/invoices/${previewModal.invoice.id}/pdf`, toSafePdfFilename(previewModal.invoice.invoiceNumber))}
+                  className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> Download PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleResend(previewModal.invoice.id, 'email')}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Mail className="w-3.5 h-3.5" /> Resend Email
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleResend(previewModal.invoice.id, 'whatsapp')}
+                  className="px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" /> Resend WA/SMS
+                </button>
+                <button
+                  type="button"
+                  onClick={closeInvoicePreview}
+                  className="p-1.5 rounded-lg hover:bg-slate-200 text-slate-600 cursor-pointer"
+                  aria-label="Close Preview"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 bg-slate-200 flex items-center justify-center overflow-hidden">
+              {previewModal.loading && (
+                <div className="text-xs font-semibold text-slate-700 flex items-center gap-2">
+                  <RefreshCw className="w-4 h-4 animate-spin" /> Loading stored invoice PDF...
+                </div>
+              )}
+              {previewModal.error && (
+                <div className="bg-red-50 border border-red-200 text-red-800 rounded-xl p-4 text-xs max-w-md text-center">
+                  {previewModal.error}
+                </div>
+              )}
+              {previewModal.blobUrl && !previewModal.loading && (
+                <iframe
+                  ref={previewIframeRef}
+                  src={previewModal.blobUrl}
+                  title={`Invoice PDF ${previewModal.invoice.invoiceNumber}`}
+                  className="w-full h-full border-0 bg-white"
+                />
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>
