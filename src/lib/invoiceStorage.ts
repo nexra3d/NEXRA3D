@@ -38,7 +38,7 @@ export function getSafeLocalStorageBaseDir(): string {
   return path.resolve(process.env.INVOICE_STORAGE_DIR || '.data_store/invoices');
 }
 
-function sanitizeStorageKey(subdir: 'invoices' | 'credit-notes', documentNumber: string): string {
+function sanitizeStorageKey(subdir: 'invoices' | 'credit-notes' | 'receipts', documentNumber: string): string {
   const safeBase = String(documentNumber || 'document').replace(/[^a-zA-Z0-9_-]/g, '_');
   return `${subdir}/${safeBase}.pdf`;
 }
@@ -86,7 +86,7 @@ function readFromLocalDisk(storageKey: string): Buffer | null {
 }
 
 export async function storePrivateInvoicePdf(params: {
-  subdir: 'invoices' | 'credit-notes';
+  subdir: 'invoices' | 'credit-notes' | 'receipts';
   documentNumber: string;
   buffer: Buffer;
   sha256?: string;

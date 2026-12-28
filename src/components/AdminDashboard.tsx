@@ -2427,41 +2427,79 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
                   <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl space-y-1">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase">Total Collected</span>
+                    <span className="text-[10px] font-bold text-slate-500 uppercase">Total Booked Value</span>
+                    <div className="text-xl font-black text-slate-900">
+                      ₹{Number(analytics?.customOrdersBreakdown?.totalCustomOrderValue ?? 0).toLocaleString('en-IN')}
+                    </div>
+                    <span className="text-[10px] text-slate-500">
+                      {analytics?.totalCustomOrders ?? 0} orders ({analytics?.customOrdersBreakdown?.partiallyPaidOrdersCount ?? 0} partial • {analytics?.customOrdersBreakdown?.successfulPaymentsCount ?? analytics?.customOrdersPaidCount ?? 0} paid)
+                    </span>
+                  </div>
+
+                  <div className="bg-amber-50/70 border border-amber-200 p-3.5 rounded-xl space-y-1">
+                    <span className="text-[10px] font-bold text-amber-800 uppercase">Advance Received</span>
+                    <div className="text-xl font-black text-amber-700">
+                      ₹{Number(analytics?.customOrdersBreakdown?.advancePaymentsReceived ?? 0).toLocaleString('en-IN')}
+                    </div>
+                    <span className="text-[10px] text-amber-700/80">
+                      Deposits collected on custom orders
+                    </span>
+                  </div>
+
+                  <div className="bg-emerald-50/70 border border-emerald-200 p-3.5 rounded-xl space-y-1">
+                    <span className="text-[10px] font-bold text-emerald-800 uppercase">Total Collected</span>
                     <div className="text-xl font-black text-emerald-600">
                       ₹{Number(analytics?.customOrdersBreakdown?.totalCollected ?? analytics?.customOrdersRevenue ?? 0).toLocaleString('en-IN')}
                     </div>
-                    <span className="text-[10px] text-emerald-600">
-                      {analytics?.customOrdersBreakdown?.successfulPaymentsCount ?? analytics?.customOrdersPaidCount ?? 0} successful payments
+                    <span className="text-[10px] text-emerald-700">
+                      {analytics?.customOrdersBreakdown?.totalRefunded > 0
+                        ? `Refunded: ₹${Number(analytics?.customOrdersBreakdown?.totalRefunded).toLocaleString('en-IN')}`
+                        : `${analytics?.customOrdersBreakdown?.successfulPaymentsCount ?? analytics?.customOrdersPaidCount ?? 0} fully paid orders`}
                     </span>
                   </div>
 
-                  <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl space-y-1">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase">Product Revenue</span>
-                    <div className="text-xl font-black text-indigo-600">
-                      ₹{Number(analytics?.customOrdersBreakdown?.productRevenue ?? 0).toLocaleString('en-IN')}
+                  <div className="bg-rose-50/70 border border-rose-200 p-3.5 rounded-xl space-y-1">
+                    <span className="text-[10px] font-bold text-rose-800 uppercase">Outstanding Balance</span>
+                    <div className="text-xl font-black text-rose-600">
+                      ₹{Number(analytics?.customOrdersBreakdown?.outstandingBalance ?? analytics?.customOrdersBreakdown?.pendingPaymentsAmount ?? 0).toLocaleString('en-IN')}
                     </div>
-                    <span className="text-[10px] text-slate-500">Taxable product value (paid)</span>
+                    <span className="text-[10px] text-rose-700 font-semibold">
+                      {analytics?.customOrdersBreakdown?.partiallyPaidOrdersCount ?? 0} partial • {analytics?.customOrdersBreakdown?.pendingPaymentsCount ?? analytics?.customOrdersAwaitingCount ?? 0} awaiting
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="bg-slate-50 border border-slate-200 p-3 rounded-xl flex items-center justify-between">
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-500 uppercase block">Product Revenue (Paid)</span>
+                      <span className="text-sm font-black text-indigo-600">
+                        ₹{Number(analytics?.customOrdersBreakdown?.productRevenue ?? 0).toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-slate-400">Taxable value</span>
                   </div>
 
-                  <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl space-y-1">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase">GST Collected</span>
-                    <div className="text-xl font-black text-purple-600">
-                      ₹{Number(analytics?.customOrdersBreakdown?.gstCollected ?? 0).toLocaleString('en-IN')}
+                  <div className="bg-slate-50 border border-slate-200 p-3 rounded-xl flex items-center justify-between">
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-500 uppercase block">GST Collected</span>
+                      <span className="text-sm font-black text-purple-600">
+                        ₹{Number(analytics?.customOrdersBreakdown?.gstCollected ?? 0).toLocaleString('en-IN')}
+                      </span>
                     </div>
-                    <span className="text-[10px] text-slate-500">
-                      CGST ₹{Number(analytics?.customOrdersBreakdown?.cgstCollected ?? 0).toLocaleString('en-IN')} • SGST ₹{Number(analytics?.customOrdersBreakdown?.sgstCollected ?? 0).toLocaleString('en-IN')} • IGST ₹{Number(analytics?.customOrdersBreakdown?.igstCollected ?? 0).toLocaleString('en-IN')}
+                    <span className="text-[10px] text-slate-500 text-right">
+                      C ₹{Number(analytics?.customOrdersBreakdown?.cgstCollected ?? 0).toLocaleString('en-IN')} • S ₹{Number(analytics?.customOrdersBreakdown?.sgstCollected ?? 0).toLocaleString('en-IN')} • I ₹{Number(analytics?.customOrdersBreakdown?.igstCollected ?? 0).toLocaleString('en-IN')}
                     </span>
                   </div>
 
-                  <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl space-y-1">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase">Shipping Collected</span>
-                    <div className="text-xl font-black text-cyan-700">
-                      ₹{Number(analytics?.customOrdersBreakdown?.shippingCollected ?? 0).toLocaleString('en-IN')}
+                  <div className="bg-slate-50 border border-slate-200 p-3 rounded-xl flex items-center justify-between">
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-500 uppercase block">Shipping Collected</span>
+                      <span className="text-sm font-black text-cyan-700">
+                        ₹{Number(analytics?.customOrdersBreakdown?.shippingCollected ?? 0).toLocaleString('en-IN')}
+                      </span>
                     </div>
-                    <span className="text-[10px] text-amber-600 font-semibold">
-                      Pending: ₹{Number(analytics?.customOrdersBreakdown?.pendingPaymentsAmount ?? 0).toLocaleString('en-IN')} ({analytics?.customOrdersBreakdown?.pendingPaymentsCount ?? analytics?.customOrdersAwaitingCount ?? 0})
-                    </span>
+                    <span className="text-[10px] text-slate-400">Delhivery / Delivery</span>
                   </div>
                 </div>
               </div>

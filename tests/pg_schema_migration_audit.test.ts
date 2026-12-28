@@ -5,11 +5,12 @@ import { execSync } from 'child_process';
 import { PGlite } from '@electric-sql/pglite';
 
 const MIGRATIONS_DIR = path.resolve('prisma/migrations');
-const PENDING_FOUR_MIGRATIONS = [
+const PENDING_MIGRATIONS = [
   '20261218000000_custom_orders_gst_delhivery_notifications',
   '20261218010000_db_idempotency_unique_constraints',
   '20261222000000_phase2_gst_invoicing_hsn_credit_notes',
-  '20261222010000_phase2_gst_compliance_hardening'
+  '20261222010000_phase2_gst_compliance_hardening',
+  '20261228000000_custom_order_advance_balance_payments'
 ];
 
 const ALL_MIGRATIONS = fs
@@ -35,6 +36,7 @@ async function buildPreMigrationBaseline(pg: PGlite, canonicalSql: string) {
   await pg.exec(canonicalSql);
 
   const tablesCreatedByMigrations = [
+    'custom_order_payments',
     'invoice_audit_logs',
     'invoice_access_tokens',
     'invoice_generation_jobs',
@@ -83,7 +85,8 @@ async function buildPreMigrationBaseline(pg: PGlite, canonicalSql: string) {
 }
 
 describe('PostgreSQL Schema & Prisma Migration Chain Audit (PGlite)', () => {
-  it('reproduces the missing quantity column error before pending migrations and fixes all 45 tables / 786 columns / 39 FKs after migration', async () => {
+  it('applies all 12 migrations in order with 100% catalog parity, preserves historical data, and idempotently backfills custom_order_payments', async () => {
+    expect(ALL_MIGRATIONS.length).toBe(12);
     const canonicalSql = generateCanonicalPrismaSql();
 
     // Reference DB directly from prisma/schema.prisma
@@ -95,7 +98,7 @@ describe('PostgreSQL Schema & Prisma Migration Chain Audit (PGlite)', () => {
     await buildPreMigrationBaseline(migDb, canonicalSql);
 
     // Apply only pre-2026-12-18 migrations first (simulating current production state)
-    const olderMigrations = ALL_MIGRATIONS.filter((m) => !PENDING_FOUR_MIGRATIONS.includes(m));
+    const olderMigrations = ALL_MIGRATIONS.filter((m) => !PENDING_MIGRATIONS.includes(m));
     for (const folder of olderMigrations) {
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, folder, 'migration.sql'), 'utf8');
       await migDb.exec(sql);
@@ -127,37 +130,82 @@ describe('PostgreSQL Schema & Prisma Migration Chain Audit (PGlite)', () => {
     await expect(
       migDb.query(`
         INSERT INTO "custom_orders" ("id","customerName","phone","amount","quantity")
-        VALUES ('N3D-CO-FAIL-1','Fail Test','9876543212',500.00,2)
+        VALUES ('N3D-CO-FAIL-1','Fail Test','9876500002',500.00,2)
       `)
     ).rejects.toThrow(/quantity.*does not exist/i);
 
-    // 2. Apply all 4 pending migrations in order (non-destructive)
-    for (const folder of PENDING_FOUR_MIGRATIONS) {
+    // 2. Apply first 4 pending migrations (simulating Phase 2 production state BEFORE extension)
+    for (const folder of PENDING_MIGRATIONS.slice(0, 4)) {
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, folder, 'migration.sql'), 'utf8');
       await migDb.exec(sql);
     }
 
-    // 3. Verify idempotency: re-running all 4 pending migrations succeeds without error
-    for (const folder of PENDING_FOUR_MIGRATIONS) {
-      const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, folder, 'migration.sql'), 'utf8');
-      await migDb.exec(sql);
-    }
-
-    // 4. Verify historical records are 100% preserved
-    const histRows = await migDb.query<any>(`
-      SELECT "id","amount","quantity","unitPrice","razorpayOrderId","razorpayQrId","paymentStatus","cashfreeOrderId","idempotencyKey"
-      FROM "custom_orders" ORDER BY "id"
+    // Seed pre-extension Cashfree PAID and Manual PAID orders to test historical backfill
+    await migDb.exec(`
+      INSERT INTO "custom_orders" (
+        "id","customerName","phone","amount","finalPayableAmount","paymentStatus",
+        "cashfreeOrderId","cashfreeLinkId","cashfreePaymentId","paymentVerificationSource","paidAt"
+      ) VALUES
+      ('N3D-CO-HIST-03','Cashfree Buyer','9876543213',3200.00,3200.00,'PAID','cf_hist_003','cf_link_003','cf_pay_003','WEBHOOK',CURRENT_TIMESTAMP),
+      ('N3D-CO-HIST-04','Manual Buyer','9876543214',4100.00,4100.00,'PAID',NULL,NULL,NULL,'MANUAL_OFFLINE',CURRENT_TIMESTAMP);
     `);
-    expect(histRows.rows).toHaveLength(2);
+
+    // 3. Apply 12th additive migration (advance & balance payments)
+    const extSql = fs.readFileSync(path.join(MIGRATIONS_DIR, PENDING_MIGRATIONS[4], 'migration.sql'), 'utf8');
+    await migDb.exec(extSql);
+
+    // 4. Verify idempotency: re-running all 5 pending migrations succeeds without error or duplicate backfill rows
+    for (const folder of PENDING_MIGRATIONS) {
+      const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, folder, 'migration.sql'), 'utf8');
+      await migDb.exec(sql);
+    }
+
+    // 5. Verify historical records are 100% preserved & backfilled idempotently into custom_order_payments
+    const histRows = await migDb.query<any>(`
+      SELECT "id","amount","quantity","unitPrice","razorpayOrderId","razorpayQrId","paymentStatus","cashfreeOrderId","idempotencyKey","totalReceivedAmount","outstandingBalance"
+      FROM "custom_orders" WHERE "id" IN ('N3D-CO-HIST-01','N3D-CO-HIST-02','N3D-CO-HIST-03','N3D-CO-HIST-04') ORDER BY "id"
+    `);
+    expect(histRows.rows).toHaveLength(4);
     expect(histRows.rows[0].razorpayOrderId).toBe('order_rzp_001');
     expect(histRows.rows[0].razorpayQrId).toBe('qr_rzp_001');
     expect(Number(histRows.rows[0].amount)).toBe(1500);
+    expect(Number(histRows.rows[0].totalReceivedAmount)).toBe(1500);
+    expect(Number(histRows.rows[0].outstandingBalance)).toBe(0);
     expect(Number(histRows.rows[0].quantity)).toBe(1);
     expect(histRows.rows[0].unitPrice).toBeNull();
     expect(histRows.rows[0].cashfreeOrderId).toBeNull();
     expect(histRows.rows[1].razorpayOrderId).toBe('order_rzp_002');
-    expect(Number(histRows.rows[1].quantity)).toBe(1);
+    expect(Number(histRows.rows[1].totalReceivedAmount)).toBe(0);
+    expect(Number(histRows.rows[1].outstandingBalance)).toBe(2499);
     expect(histRows.rows[1].idempotencyKey).toBeNull();
+
+    const backfilledLedger = await migDb.query<any>(`
+      SELECT "customOrderId","purpose","receivedAmount","paymentProvider","paymentMethod","status","cashfreePaymentId","verificationSource","adminRemarks","qrGeneratedAt","verifiedAt"
+      FROM "custom_order_payments" ORDER BY "customOrderId"
+    `);
+    // Only the 3 PAID historical orders get backfilled SUCCESS rows (unpaid stays without fake payment)
+    expect(backfilledLedger.rows).toHaveLength(3);
+    expect(backfilledLedger.rows[0].customOrderId).toBe('N3D-CO-HIST-01');
+    expect(backfilledLedger.rows[0].paymentProvider).toBe('RAZORPAY');
+    expect(backfilledLedger.rows[0].paymentMethod).toBeNull();
+    expect(backfilledLedger.rows[0].qrGeneratedAt).toBeNull();
+    expect(backfilledLedger.rows[0].verificationSource).toBe('HISTORICAL_RECONCILIATION_REQUIRED');
+    expect(backfilledLedger.rows[0].adminRemarks).toContain('RECONCILIATION_REQUIRED');
+    expect(Number(backfilledLedger.rows[0].receivedAmount)).toBe(1500);
+    expect(backfilledLedger.rows[1].customOrderId).toBe('N3D-CO-HIST-03');
+    expect(backfilledLedger.rows[1].paymentProvider).toBe('CASHFREE');
+    expect(backfilledLedger.rows[1].cashfreePaymentId).toBe('cf_pay_003');
+    expect(backfilledLedger.rows[1].verificationSource).toBe('HISTORICAL_RECONCILIATION_REQUIRED');
+    expect(Number(backfilledLedger.rows[1].receivedAmount)).toBe(3200);
+    expect(backfilledLedger.rows[2].customOrderId).toBe('N3D-CO-HIST-04');
+    expect(backfilledLedger.rows[2].paymentProvider).toBe('MANUAL');
+    expect(backfilledLedger.rows[2].verificationSource).toBe('HISTORICAL_RECONCILIATION_REQUIRED');
+    expect(Number(backfilledLedger.rows[2].receivedAmount)).toBe(4100);
+
+    // Verify ON DELETE RESTRICT prevents deleting a custom order with ledger payment history
+    await expect(
+      migDb.query(`DELETE FROM "custom_orders" WHERE "id" = 'N3D-CO-HIST-03'`)
+    ).rejects.toThrow();
 
     // Verify historical product, user, and site_settings untouched
     expect((await migDb.query(`SELECT "sku" FROM "products" WHERE "id"='prod-hist-1'`)).rows[0]).toEqual({ sku: 'SKU-HIST-1' });

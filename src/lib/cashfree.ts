@@ -458,6 +458,9 @@ export async function generateCashfreeCustomOrderQr(params: {
   deliveryType: string;
   validityMinutes?: number;
   publicOrigin?: string;
+  paymentAttemptId?: string | null;
+  paymentPurpose?: string | null;
+  attemptRef?: string | null;
 }): Promise<CreateCustomOrderCashfreeResult> {
   const {
     orderDbId,
@@ -468,7 +471,10 @@ export async function generateCashfreeCustomOrderQr(params: {
     amount,
     deliveryType,
     validityMinutes = 60,
-    publicOrigin
+    publicOrigin,
+    paymentAttemptId,
+    paymentPurpose,
+    attemptRef
   } = params;
 
   const cfg = getCashfreeConfig();
@@ -477,6 +483,8 @@ export async function generateCashfreeCustomOrderQr(params: {
   const cleanAmount = Number(Number(amount).toFixed(2));
   const cleanPhone = sanitizeCustomerPhone(phone);
   const cleanEmail = isValidEmail(email) ? String(email).trim() : undefined;
+  const uniqueRef = String(attemptRef || paymentAttemptId || orderDbId).trim();
+  const cleanPurpose = String(paymentPurpose || 'FULL').trim().toUpperCase().slice(0, 24);
   const cleanOrigin = (publicOrigin || process.env.APP_URL || process.env.FRONTEND_URL || '')
     .trim()
     .replace(/\/$/, '');
@@ -509,8 +517,8 @@ export async function generateCashfreeCustomOrderQr(params: {
   // Tier 1: PG Order + S2S UPI QR / Intent via POST /pg/orders/sessions (2023-08-01)
   try {
     pgOrderResult = await createCashfreeOrder({
-      dbOrderId: orderDbId,
-      orderNumber: orderDbId,
+      dbOrderId: uniqueRef,
+      orderNumber: uniqueRef,
       amount: cleanAmount,
       customerId: `cust_${cleanPhone}`,
       customerName,
@@ -521,9 +529,11 @@ export async function generateCashfreeCustomOrderQr(params: {
       expiryTime: expiresAt,
       orderTags: {
         custom_order_id: orderDbId,
-        delivery_type: deliveryType
+        delivery_type: deliveryType,
+        payment_purpose: cleanPurpose,
+        ...(paymentAttemptId ? { custom_order_payment_id: String(paymentAttemptId) } : {})
       },
-      note: description || `Custom Order ${orderDbId}`
+      note: description || `Custom Order ${orderDbId} (${cleanPurpose})`
     });
 
     if (pgOrderResult && pgOrderResult.paymentSessionId) {
@@ -622,7 +632,7 @@ export async function generateCashfreeCustomOrderQr(params: {
 
   // Tier 2: Cashfree Payment Links API (POST /pg/links)
   try {
-    const linkId = sanitizeCashfreeId(orderDbId, 'cflink');
+    const linkId = sanitizeCashfreeId(uniqueRef, 'cflink');
     const now = Date.now();
     const linkMaxMs = now + 179 * 24 * 60 * 60 * 1000;
     const linkMinMs = now + 16 * 60 * 1000;
@@ -634,7 +644,7 @@ export async function generateCashfreeCustomOrderQr(params: {
       link_id: linkId,
       link_amount: cleanAmount,
       link_currency: 'INR',
-      link_purpose: (description || `NEXRA 3D Custom Order ${orderDbId}`).slice(0, 100),
+      link_purpose: (description || `NEXRA 3D Custom Order ${orderDbId} (${cleanPurpose})`).slice(0, 100),
       customer_details: {
         customer_name: customerName.slice(0, 90),
         customer_phone: cleanPhone,
@@ -647,7 +657,9 @@ export async function generateCashfreeCustomOrderQr(params: {
       },
       link_notes: {
         custom_order_id: orderDbId,
-        delivery_type: deliveryType
+        delivery_type: deliveryType,
+        payment_purpose: cleanPurpose,
+        ...(paymentAttemptId ? { custom_order_payment_id: String(paymentAttemptId) } : {})
       }
     };
 

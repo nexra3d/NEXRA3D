@@ -553,6 +553,27 @@ export function normalizeCustomOrder(row: any): any {
     manualPaymentEvidence: row.manualPaymentEvidence ?? row.manual_payment_evidence ?? null,
     manualConfirmedBy: row.manualConfirmedBy ?? row.manual_confirmed_by ?? null,
     manualConfirmedAt: row.manualConfirmedAt ?? row.manual_confirmed_at ?? null,
+    paymentCollectionType: String(row.paymentCollectionType ?? row.payment_collection_type ?? 'FULL').toUpperCase(),
+    advanceType: row.advanceType ?? row.advance_type ?? null,
+    advancePercentage: row.advancePercentage !== undefined && row.advancePercentage !== null ? Number(row.advancePercentage) : null,
+    requestedAdvanceAmount: row.requestedAdvanceAmount !== undefined && row.requestedAdvanceAmount !== null ? Number(row.requestedAdvanceAmount) : null,
+    totalReceivedAmount: row.totalReceivedAmount !== undefined && row.totalReceivedAmount !== null ? Number(row.totalReceivedAmount) : 0,
+    totalRefundedAmount: row.totalRefundedAmount !== undefined && row.totalRefundedAmount !== null ? Number(row.totalRefundedAmount) : 0,
+    netReceivedAmount: row.netReceivedAmount !== undefined && row.netReceivedAmount !== null ? Number(row.netReceivedAmount) : 0,
+    outstandingBalance:
+      row.outstandingBalance !== undefined && row.outstandingBalance !== null
+        ? Number(row.outstandingBalance)
+        : paymentStatus === 'PAID'
+          ? 0
+          : finalPayableAmount,
+    overpaymentAmount: row.overpaymentAmount !== undefined && row.overpaymentAmount !== null ? Number(row.overpaymentAmount) : 0,
+    fullyPaidAt: row.fullyPaidAt ?? row.fully_paid_at ?? null,
+    manufacturingStatus: row.manufacturingStatus ?? row.manufacturing_status ?? null,
+    amendedAt: row.amendedAt ?? row.amended_at ?? null,
+    amendmentReason: row.amendmentReason ?? row.amendment_reason ?? null,
+    amendmentHistoryJson: row.amendmentHistoryJson ?? row.amendment_history_json ?? null,
+    ...(row.payments !== undefined ? { payments: row.payments } : {}),
+    ...(row.invoice !== undefined ? { invoice: row.invoice } : {}),
     expiresAt,
     paidAt,
     createdAt,
@@ -701,6 +722,20 @@ const VALID_PRISMA_CUSTOM_ORDER_KEYS = new Set([
   'manualPaymentEvidence',
   'manualConfirmedBy',
   'manualConfirmedAt',
+  'paymentCollectionType',
+  'advanceType',
+  'advancePercentage',
+  'requestedAdvanceAmount',
+  'totalReceivedAmount',
+  'totalRefundedAmount',
+  'netReceivedAmount',
+  'outstandingBalance',
+  'overpaymentAmount',
+  'fullyPaidAt',
+  'manufacturingStatus',
+  'amendedAt',
+  'amendmentReason',
+  'amendmentHistoryJson',
   'expiresAt',
   'paidAt',
   'createdAt',
@@ -717,7 +752,9 @@ const DATE_KEYS = new Set([
   'emailSentAt',
   'smsSentAt',
   'manualPaymentDate',
-  'manualConfirmedAt'
+  'manualConfirmedAt',
+  'fullyPaidAt',
+  'amendedAt'
 ]);
 
 export function cleanPrismaCustomOrderData(data: any): any {

@@ -455,11 +455,125 @@ export async function getMissingHsnClassificationReport() {
   };
 }
 
+export async function getCustomOrderPaymentLedgerReport(filters: GstReportFilters = {}) {
+  const fromDt = filters.fromDate ? new Date(filters.fromDate) : null;
+  const toDt = filters.toDate ? new Date(filters.toDate) : null;
+
+  const [orders, payments]: [any[], any[]] = await Promise.all([
+    (prisma as any).customOrder.findMany({
+      include: { invoice: true },
+      orderBy: { createdAt: 'desc' }
+    }),
+    (prisma as any).customOrderPayment.findMany({
+      orderBy: { createdAt: 'desc' }
+    })
+  ]);
+
+  const orderMap = new Map<string, any>();
+  for (const o of orders) orderMap.set(o.id, o);
+
+  const filteredPayments = payments.filter((p) => {
+    const refDt = p.verifiedAt ? new Date(p.verifiedAt) : p.createdAt ? new Date(p.createdAt) : null;
+    if (fromDt && !isNaN(fromDt.getTime()) && refDt && refDt < fromDt) return false;
+    if (toDt && !isNaN(toDt.getTime()) && refDt && refDt > toDt) return false;
+    return true;
+  });
+
+  const rows = filteredPayments.map((p) => {
+    const o = orderMap.get(p.customOrderId);
+    const totalOrder = Number(o?.finalPayableAmount ?? o?.amount ?? 0);
+    const received = p.status === 'SUCCESS' ? Number(p.receivedAmount || 0) : 0;
+    const refunded = p.status === 'SUCCESS' ? Number(p.refundAmount || 0) : 0;
+    const netReceived = Math.max(0, received - refunded);
+    return {
+      paymentId: p.id,
+      customOrderId: p.customOrderId,
+      customerName: o?.customerName || 'Customer',
+      customerGstin: o?.customerGstin || '',
+      purpose: p.purpose || 'FULL',
+      status: p.status || 'CREATED',
+      paymentProvider: p.paymentProvider || 'CASHFREE',
+      paymentMethod: p.paymentMethod || '',
+      transactionReference: p.transactionReference || p.cashfreePaymentId || p.cashfreeOrderId || '',
+      receiptNumber: p.receiptNumber || '',
+      finalInvoiceNumber: o?.invoice?.invoiceNumber || '',
+      verificationSource: p.verificationSource || 'PENDING',
+      requestedAmount: Number(p.requestedAmount || 0),
+      receivedAmount: received,
+      refundAmount: refunded,
+      netReceivedAmount: netReceived,
+      orderTotalAmount: totalOrder,
+      orderOutstandingBalance: Number(o?.outstandingBalance ?? Math.max(0, totalOrder - Number(o?.netReceivedAmount || 0))),
+      orderPaymentStatus: o?.paymentStatus || 'AWAITING_PAYMENT',
+      verifiedAt: p.verifiedAt ? new Date(p.verifiedAt).toISOString() : '',
+      createdAt: p.createdAt ? new Date(p.createdAt).toISOString() : ''
+    };
+  });
+
+  const totalBookedValue = orders
+    .filter((o) => o.paymentStatus !== 'CANCELLED')
+    .reduce((s, o) => s + Number(o.finalPayableAmount ?? o.amount ?? 0), 0);
+  const advanceCollected = rows
+    .filter((r) => r.status === 'SUCCESS' && r.purpose === 'ADVANCE')
+    .reduce((s, r) => s + r.netReceivedAmount, 0);
+  const totalCollected = rows
+    .filter((r) => r.status === 'SUCCESS')
+    .reduce((s, r) => s + r.netReceivedAmount, 0);
+  const totalRefunded = rows
+    .filter((r) => r.status === 'SUCCESS')
+    .reduce((s, r) => s + r.refundAmount, 0);
+  const totalOutstanding = orders
+    .filter((o) => o.paymentStatus !== 'CANCELLED' && o.paymentStatus !== 'REFUNDED')
+    .reduce((s, o) => s + Number(o.outstandingBalance ?? 0), 0);
+  const partiallyPaidCount = orders.filter((o) => o.paymentStatus === 'PARTIALLY_PAID').length;
+  const fullyPaidCount = orders.filter((o) => o.paymentStatus === 'PAID').length;
+
+  return {
+    rows,
+    summary: {
+      totalBookedValue: Number(totalBookedValue.toFixed(2)),
+      advanceCollected: Number(advanceCollected.toFixed(2)),
+      totalCollected: Number(totalCollected.toFixed(2)),
+      totalRefunded: Number(totalRefunded.toFixed(2)),
+      totalOutstanding: Number(totalOutstanding.toFixed(2)),
+      partiallyPaidCount,
+      fullyPaidCount,
+      note: 'Cash collections & advances are reported separately from invoiced GST sales to prevent double counting.'
+    }
+  };
+}
+
 export async function exportGstReportCsv(
-  reportType: 'sales-register' | 'hsn-summary' | 'b2b' | 'b2c',
+  reportType: 'sales-register' | 'hsn-summary' | 'b2b' | 'b2c' | 'custom-order-payments',
   filters: GstReportFilters = {}
 ): Promise<{ filename: string; content: string }> {
   const stamp = new Date().toISOString().slice(0, 10);
+
+  if (reportType === 'custom-order-payments') {
+    const ledger = await getCustomOrderPaymentLedgerReport(filters);
+    const headers = [
+      'Payment ID', 'Custom Order ID', 'Customer', 'GSTIN', 'Purpose', 'Attempt Status',
+      'Provider', 'Method', 'Transaction Ref', 'Receipt No (Not Tax Inv)', 'Final Invoice No',
+      'Order Total', 'Requested Amt', 'Received Amt', 'Refunded Amt', 'Net Received',
+      'Order Outstanding', 'Order Status', 'Verified At'
+    ];
+    const lines = [
+      csvEscapeCell('NOTE: Payment ledger reports cash collections separately from invoiced GST sales — do not double count advances and final invoices.'),
+      headers.map(csvEscapeCell).join(','),
+      ...ledger.rows.map((r) =>
+        [
+          r.paymentId, r.customOrderId, r.customerName, r.customerGstin, r.purpose, r.status,
+          r.paymentProvider, r.paymentMethod, r.transactionReference, r.receiptNumber, r.finalInvoiceNumber,
+          r.orderTotalAmount.toFixed(2), r.requestedAmount.toFixed(2), r.receivedAmount.toFixed(2),
+          r.refundAmount.toFixed(2), r.netReceivedAmount.toFixed(2), r.orderOutstandingBalance.toFixed(2),
+          r.orderPaymentStatus, r.verifiedAt ? r.verifiedAt.slice(0, 10) : ''
+        ]
+          .map(csvEscapeCell)
+          .join(',')
+      )
+    ];
+    return { filename: `nexra3d_custom_order_payments_${stamp}.csv`, content: lines.join('\r\n') };
+  }
 
   if (reportType === 'hsn-summary') {
     const data = await getHsnSummaryReport(filters);
@@ -531,10 +645,11 @@ function styleHeaderRow(sheet: ExcelJS.Worksheet, colorHex = 'FF0F172A') {
 }
 
 export async function exportGstReportExcel(filters: GstReportFilters = {}): Promise<{ filename: string; buffer: Buffer }> {
-  const [salesReg, hsnReport, splitReport] = await Promise.all([
+  const [salesReg, hsnReport, splitReport, coLedger] = await Promise.all([
     getGstSalesRegister(filters),
     getHsnSummaryReport(filters),
-    getB2bB2cReport(filters)
+    getB2bB2cReport(filters),
+    getCustomOrderPaymentLedgerReport(filters)
   ]);
 
   const workbook = new ExcelJS.Workbook();
@@ -664,7 +779,45 @@ export async function exportGstReportExcel(filters: GstReportFilters = {}): Prom
     wsB2c.addRow({ ...r, issueDate: r.issueDate.slice(0, 10) });
   }
 
-  // Sheet 5: Compliance Notes
+  // Sheet 5: Custom Order Payment Ledger (Collections & Receivables — distinct from Invoiced Sales)
+  const wsCoPay = workbook.addWorksheet('Custom Order Payments');
+  wsCoPay.columns = [
+    { header: 'Custom Order ID', key: 'customOrderId', width: 22 },
+    { header: 'Customer', key: 'customerName', width: 24 },
+    { header: 'Purpose', key: 'purpose', width: 13 },
+    { header: 'Status', key: 'status', width: 13 },
+    { header: 'Provider', key: 'paymentProvider', width: 12 },
+    { header: 'Method', key: 'paymentMethod', width: 15 },
+    { header: 'Transaction Ref', key: 'transactionReference', width: 22 },
+    { header: 'Receipt No', key: 'receiptNumber', width: 18 },
+    { header: 'Final Invoice No', key: 'finalInvoiceNumber', width: 18 },
+    { header: 'Order Total', key: 'orderTotalAmount', width: 14 },
+    { header: 'Received', key: 'receivedAmount', width: 13 },
+    { header: 'Refunded', key: 'refundAmount', width: 13 },
+    { header: 'Net Received', key: 'netReceivedAmount', width: 14 },
+    { header: 'Order Outstanding', key: 'orderOutstandingBalance', width: 16 },
+    { header: 'Order Status', key: 'orderPaymentStatus', width: 18 },
+    { header: 'Verified Date', key: 'verifiedDate', width: 14 }
+  ];
+  styleHeaderRow(wsCoPay, 'FF0E7490');
+  for (const r of coLedger.rows) {
+    wsCoPay.addRow({
+      ...r,
+      verifiedDate: r.verifiedAt ? r.verifiedAt.slice(0, 10) : ''
+    });
+  }
+  const coSummaryRow = wsCoPay.addRow({
+    customOrderId: 'COLLECTIONS SUMMARY',
+    orderTotalAmount: coLedger.summary.totalBookedValue,
+    receivedAmount: coLedger.summary.totalCollected + coLedger.summary.totalRefunded,
+    refundAmount: coLedger.summary.totalRefunded,
+    netReceivedAmount: coLedger.summary.totalCollected,
+    orderOutstandingBalance: coLedger.summary.totalOutstanding
+  });
+  coSummaryRow.font = { bold: true };
+  coSummaryRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFCFFAFE' } };
+
+  // Sheet 6: Compliance Notes
   const wsNotes = workbook.addWorksheet('Compliance Notes');
   wsNotes.columns = [
     { header: 'Topic', key: 'topic', width: 26 },
@@ -672,6 +825,7 @@ export async function exportGstReportExcel(filters: GstReportFilters = {}): Prom
   ];
   styleHeaderRow(wsNotes, 'FF475569');
   wsNotes.addRow({ topic: 'Statutory Disclaimer', details: GST_REPORT_DISCLAIMER });
+  wsNotes.addRow({ topic: 'Advance & Balance Accounting', details: coLedger.summary.note });
   wsNotes.addRow({ topic: 'Generated At (ISO)', details: new Date().toISOString() });
   wsNotes.addRow({ topic: 'Applied Filters', details: JSON.stringify(filters) });
   wsNotes.addRow({

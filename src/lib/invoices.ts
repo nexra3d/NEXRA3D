@@ -57,7 +57,12 @@ import {
 } from './notifications.js';
 
 export type InvoiceIssuanceTiming = 'ON_PAYMENT' | 'ON_DISPATCH' | 'MANUAL_ADMIN';
-export type SequenceDocType = 'INVOICE' | 'BILL_OF_SUPPLY' | 'COMMERCIAL_INVOICE' | 'CREDIT_NOTE';
+export type SequenceDocType =
+  | 'INVOICE'
+  | 'BILL_OF_SUPPLY'
+  | 'COMMERCIAL_INVOICE'
+  | 'CREDIT_NOTE'
+  | 'PAYMENT_RECEIPT';
 
 const DEFAULT_COMPANY_SETTINGS = {
   id: 'default',
@@ -633,6 +638,8 @@ export async function allocateNextDocumentNumber(
       ? 'BS'
       : docType === 'COMMERCIAL_INVOICE'
       ? 'CM'
+      : docType === 'PAYMENT_RECEIPT'
+      ? 'RCP'
       : 'N3D';
   const cleanPrefix = sanitizeDocumentPrefix(prefix, defaultFallback, 6);
   const { financialYear } = formatCompliantDocumentNumber(cleanPrefix, issueDate, 1, defaultFallback);
@@ -1773,6 +1780,21 @@ export async function generateInvoiceForCustomOrder(
   });
 
   const paymentVerificationSource = co.paymentVerificationSource || (co.manualPaymentReference ? 'MANUAL_OFFLINE' : 'CASHFREE_VERIFIED');
+  const ledgerRows: any[] = await (prisma as any).customOrderPayment
+    .findMany({
+      where: { customOrderId: co.id, status: 'SUCCESS' },
+      orderBy: [{ verifiedAt: 'asc' }, { createdAt: 'asc' }]
+    })
+    .catch(() => []);
+
+  const formatPurposeTag = (p: any): string => {
+    const u = String(p || 'FULL').toUpperCase();
+    if (u === 'ADVANCE') return 'Advance';
+    if (u === 'BALANCE') return 'Balance';
+    if (u === 'INSTALLMENT') return 'Installment';
+    return '';
+  };
+
   const resolvedCoPayment = await resolveActualPaymentDetails({
     customOrderId: co.id,
     cfPaymentId: options.paymentReference || co.cashfreePaymentId || null,
@@ -1780,9 +1802,46 @@ export async function generateInvoiceForCustomOrder(
     fallbackMethod: co.paymentMethod || null
   });
   const paymentMethod = resolvedCoPayment.method;
-  const isCoPaid = co.paymentStatus === 'PAID';
+
+  const ledgerPaymentEntries = ledgerRows
+    .filter((row) => Number(row.receivedAmount || 0) > 0)
+    .map((row) => {
+      const baseMethod = row.paymentMethod
+        ? formatDisplayPaymentMethod(row.paymentMethod)
+        : row.paymentProvider === 'CASHFREE'
+        ? 'Cashfree'
+        : row.paymentProvider === 'MANUAL'
+        ? 'Direct Payment'
+        : row.paymentProvider || 'Verified';
+      const purposeTag = formatPurposeTag(row.purpose);
+      const label = purposeTag && ledgerRows.length > 1 ? `${baseMethod} – ${purposeTag}` : baseMethod;
+      return {
+        date: row.verifiedAt ? new Date(row.verifiedAt) : row.createdAt ? new Date(row.createdAt) : new Date(),
+        method: label,
+        amount: Number(row.receivedAmount || 0),
+        reference: row.transactionReference || row.cashfreePaymentId || row.cashfreeOrderId || null
+      };
+    });
+
+  const ledgerTotalReceived = ledgerRows.reduce(
+    (sum, r) => sum + Math.max(0, Number(r.receivedAmount || 0) - Number(r.refundAmount || 0)),
+    0
+  );
+  const effectiveReceivedTotal = ledgerRows.length > 0 ? ledgerTotalReceived : co.paymentStatus === 'PAID' ? Number(co.finalPayableAmount ?? co.amount ?? 0) : 0;
+  const effectiveBalanceDue = Math.max(0, Number(co.finalPayableAmount ?? co.amount ?? 0) - effectiveReceivedTotal);
+
+  const isCoPaid = co.paymentStatus === 'PAID' || (ledgerRows.length > 0 && effectiveBalanceDue <= 0.005);
+  const isCoPartial = !isCoPaid && effectiveReceivedTotal > 0.005;
   const effectiveCoPayDate = isCoPaid
-    ? (co.manualPaymentDate ? new Date(co.manualPaymentDate) : co.paidAt ? new Date(co.paidAt) : resolvedCoPayment.paymentDate || new Date())
+    ? (co.fullyPaidAt
+        ? new Date(co.fullyPaidAt)
+        : co.manualPaymentDate
+        ? new Date(co.manualPaymentDate)
+        : co.paidAt
+        ? new Date(co.paidAt)
+        : resolvedCoPayment.paymentDate || new Date())
+    : ledgerPaymentEntries.length > 0
+    ? ledgerPaymentEntries[ledgerPaymentEntries.length - 1].date
     : null;
   const customNotes = String(co.notes || settings.defaultInvoiceNotes || 'Thanks for your business.').trim() || 'Thanks for your business.';
 
@@ -1832,7 +1891,14 @@ export async function generateInvoiceForCustomOrder(
     paymentMethod,
     paymentVerificationSource,
     paymentDate: effectiveCoPayDate,
-    paymentStatus: isCoPaid ? 'PAID' : 'UNPAID',
+    paymentStatus: isCoPaid ? 'PAID' : isCoPartial ? 'PARTIAL' : 'UNPAID',
+    ...(ledgerPaymentEntries.length > 0
+      ? {
+          paymentEntries: ledgerPaymentEntries,
+          totalReceivedAmount: paiseToRupees(rupeesToPaise(effectiveReceivedTotal)),
+          balanceDueAmount: paiseToRupees(rupeesToPaise(effectiveBalanceDue))
+        }
+      : {}),
     supplyType: isB2B ? 'B2B' : 'B2C',
     reverseCharge: false,
     placeOfSupplyState,

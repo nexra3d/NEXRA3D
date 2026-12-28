@@ -70,6 +70,7 @@ class MemoryStore {
     privacyRequest: [],
     securityEvent: [],
     customOrder: [],
+    customOrderPayment: [],
     customOrderReview: [],
     cashfreeWebhookEvent: [],
     companyGstSettings: [],
@@ -923,6 +924,17 @@ class MemoryStore {
         cloned.invoice = inv ? this.attachIncludes(inv, 'invoice', typeof include.invoice === 'object' ? (include.invoice.include || include.invoice.select) : null) : null;
       }
     }
+    if (include.payments && modelLower === 'customorder') {
+      cloned.payments = this.getStore('customOrderPayment')
+        .filter((p) => p.customOrderId === item.id)
+        .sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
+    }
+    if (include.customOrder && modelLower === 'customorderpayment' && item.customOrderId) {
+      const co = this.getStore('customOrder').find((c) => c.id === item.customOrderId) || null;
+      cloned.customOrder = co
+        ? this.attachIncludes(co, 'customOrder', typeof include.customOrder === 'object' ? (include.customOrder.include || include.customOrder.select) : null)
+        : null;
+    }
     if (include.hsnSac && item.hsnSacId) {
       cloned.hsnSac = this.getStore('hsnSacMaster').find((h) => h.id === item.hsnSacId) || null;
     }
@@ -1019,6 +1031,7 @@ class MemoryStore {
 
         const uniqueFieldsByModel: Record<string, string[]> = {
           customorder: ['id', 'idempotencyKey', 'cashfreeOrderId', 'cashfreeLinkId', 'cashfreePaymentId'],
+          customorderpayment: ['id', 'idempotencyKey', 'cashfreeOrderId', 'cashfreeLinkId', 'cashfreePaymentId', 'receiptNumber'],
           cashfreewebhookevent: ['id', 'eventKey'],
           companygstsettings: ['id', 'key'],
           hsnsacmaster: ['id', 'code'],

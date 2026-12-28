@@ -34,12 +34,20 @@ import {
   Send,
   MessageSquare,
   RotateCcw,
-  FileText
+  FileText,
+  History,
+  Wallet,
+  Scale
 } from 'lucide-react';
 import {
   CustomOrder,
   CustomOrderDeliveryType,
   CustomOrderPaymentStatus,
+  CustomOrderPaymentCollectionType,
+  CustomOrderAdvanceType,
+  CustomOrderPaymentPurpose,
+  CustomOrderManufacturingStatus,
+  CustomOrderPaymentRecord,
   AdminCustomOrderReview
 } from '../types';
 import { OptimizedImage } from './OptimizedImage';
@@ -134,10 +142,50 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
   const [isRegeneratingId, setIsRegeneratingId] = useState<string | null>(null);
   const [resendingState, setResendingState] = useState<{ id: string; channel: 'email' | 'sms' } | null>(null);
 
+  // Advance / Partial Payment & Ledger Modals
+  const [paymentCollectionType, setPaymentCollectionType] = useState<CustomOrderPaymentCollectionType>('FULL');
+  const [advanceType, setAdvanceType] = useState<CustomOrderAdvanceType>('PERCENTAGE');
+  const [advancePercentage, setAdvancePercentage] = useState<string>('50');
+  const [fixedAdvanceAmount, setFixedAdvanceAmount] = useState<string>('');
+  const [ledgerModal, setLedgerModal] = useState<{
+    order: CustomOrder;
+    payments: CustomOrderPaymentRecord[];
+    invoice: CustomOrder['invoice'];
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+  const [requestPayModal, setRequestPayModal] = useState<{
+    order: CustomOrder;
+    purpose: CustomOrderPaymentPurpose;
+    amount: string;
+    notifyCustomer: boolean;
+    submitting: boolean;
+    error: string | null;
+  } | null>(null);
+  const [refundModal, setRefundModal] = useState<{
+    orderId: string;
+    payment: CustomOrderPaymentRecord;
+    refundAmount: string;
+    refundReference: string;
+    refundReason: string;
+    submitting: boolean;
+    error: string | null;
+  } | null>(null);
+  const [amendModal, setAmendModal] = useState<{
+    order: CustomOrder;
+    newTotal: string;
+    reason: string;
+    submitting: boolean;
+    error: string | null;
+  } | null>(null);
+  const [updatingMfgId, setUpdatingMfgId] = useState<string | null>(null);
+
   // Confirm Dialog state (replaces window.confirm / window.alert)
   const [manualPayModal, setManualPayModal] = useState<{
     orderId: string;
-    expectedAmount: number;
+    totalOrderValue: number;
+    outstandingBalance: number;
+    purpose: CustomOrderPaymentPurpose;
     paymentMethod: string;
     paymentReference: string;
     amountReceived: string;
@@ -626,6 +674,67 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
     });
   }, [quantity, unitPrice, discountAmount, gstRate, gstMode, deliveryType, shippingQuote, supplierState, deliveryState, productName, description]);
 
+  // Live integer-paise advance / balance breakdown mirroring server logic
+  const liveAdvanceBreakdown = useMemo(() => {
+    const totalPaise = Math.max(0, Math.round(Number(liveGst.finalPayableAmount || 0) * 100));
+    if (paymentCollectionType !== 'ADVANCE' || totalPaise <= 0) {
+      return {
+        isAdvance: false,
+        initialPayablePaise: totalPaise,
+        remainingBalancePaise: 0,
+        effectivePercent: 100,
+        error: null as string | null
+      };
+    }
+    if (advanceType === 'PERCENTAGE') {
+      const pct = Number(advancePercentage);
+      if (!Number.isFinite(pct) || pct <= 0 || pct >= 100) {
+        return {
+          isAdvance: true,
+          initialPayablePaise: 0,
+          remainingBalancePaise: totalPaise,
+          effectivePercent: 0,
+          error: 'Advance percentage must be greater than 0% and less than 100%.'
+        };
+      }
+      const advPaise = Math.round((totalPaise * pct) / 100);
+      if (advPaise <= 0 || advPaise >= totalPaise) {
+        return {
+          isAdvance: true,
+          initialPayablePaise: 0,
+          remainingBalancePaise: totalPaise,
+          effectivePercent: 0,
+          error: 'Advance amount must be between ₹0.01 and less than total order value.'
+        };
+      }
+      return {
+        isAdvance: true,
+        initialPayablePaise: advPaise,
+        remainingBalancePaise: totalPaise - advPaise,
+        effectivePercent: pct,
+        error: null
+      };
+    }
+    const fixedAmt = Number(fixedAdvanceAmount);
+    const fixedPaise = Math.round((Number.isFinite(fixedAmt) ? fixedAmt : 0) * 100);
+    if (fixedPaise <= 0 || fixedPaise >= totalPaise) {
+      return {
+        isAdvance: true,
+        initialPayablePaise: 0,
+        remainingBalancePaise: totalPaise,
+        effectivePercent: 0,
+        error: `Fixed advance must be between ₹0.01 and ₹${((totalPaise - 1) / 100).toFixed(2)}.`
+      };
+    }
+    return {
+      isAdvance: true,
+      initialPayablePaise: fixedPaise,
+      remainingBalancePaise: totalPaise - fixedPaise,
+      effectivePercent: Number(((fixedPaise / totalPaise) * 100).toFixed(2)),
+      error: null
+    };
+  }, [liveGst.finalPayableAmount, paymentCollectionType, advanceType, advancePercentage, fixedAdvanceAmount]);
+
   const saveCustomerDetails = (customer: SavedCustomCustomer) => {
     try {
       const cleanP = customer.phone.replace(/\D/g, '').slice(0, 10);
@@ -842,7 +951,17 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
           packageWidthCm: deliveryType === 'HOME_DELIVERY' ? Number(packageWidthCm) : undefined,
           packageHeightCm: deliveryType === 'HOME_DELIVERY' ? Number(packageHeightCm) : undefined,
           actualWeightKg: deliveryType === 'HOME_DELIVERY' ? Number(actualWeightKg) : undefined,
-          delhiveryServiceType: deliveryType === 'HOME_DELIVERY' ? delhiveryServiceType : undefined
+          delhiveryServiceType: deliveryType === 'HOME_DELIVERY' ? delhiveryServiceType : undefined,
+          paymentCollectionType,
+          advanceType: paymentCollectionType === 'ADVANCE' ? advanceType : undefined,
+          advancePercentage:
+            paymentCollectionType === 'ADVANCE' && advanceType === 'PERCENTAGE'
+              ? Number(advancePercentage)
+              : undefined,
+          fixedAdvanceAmount:
+            paymentCollectionType === 'ADVANCE' && advanceType === 'FIXED'
+              ? Number(fixedAdvanceAmount)
+              : undefined
         })
       });
 
@@ -916,6 +1035,16 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
           packageHeightCm: deliveryType === 'HOME_DELIVERY' ? Number(packageHeightCm) : undefined,
           actualWeightKg: deliveryType === 'HOME_DELIVERY' ? Number(actualWeightKg) : undefined,
           delhiveryServiceType: deliveryType === 'HOME_DELIVERY' ? delhiveryServiceType : undefined,
+          paymentCollectionType,
+          advanceType: paymentCollectionType === 'ADVANCE' ? advanceType : undefined,
+          advancePercentage:
+            paymentCollectionType === 'ADVANCE' && advanceType === 'PERCENTAGE'
+              ? Number(advancePercentage)
+              : undefined,
+          fixedAdvanceAmount:
+            paymentCollectionType === 'ADVANCE' && advanceType === 'FIXED'
+              ? Number(fixedAdvanceAmount)
+              : undefined,
           notes: notes.trim() || undefined,
           imageUrl: createImageUrl.trim() || undefined,
           isPublic: createIsPublic,
@@ -1205,13 +1334,30 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
 
   const handleMarkAsPaid = (orderId: string) => {
     const target = customOrders.find((o) => o.id === orderId);
-    const expected = Number(target?.finalPayableAmount ?? target?.amount ?? 0);
+    const totalVal = Number(target?.finalPayableAmount ?? target?.amount ?? 0);
+    const outstanding =
+      target?.outstandingBalance != null
+        ? Number(target.outstandingBalance)
+        : Math.max(0, totalVal - Number(target?.netReceivedAmount ?? target?.totalReceivedAmount ?? 0));
+    const hasPrior = Number(target?.netReceivedAmount ?? target?.totalReceivedAmount ?? 0) > 0;
+    const defaultPurpose: CustomOrderPaymentPurpose = hasPrior
+      ? 'BALANCE'
+      : target?.paymentCollectionType === 'ADVANCE'
+        ? 'ADVANCE'
+        : 'FULL';
+    const prefill =
+      defaultPurpose === 'ADVANCE' && Number(target?.requestedAdvanceAmount || 0) > 0
+        ? Math.min(Number(target?.requestedAdvanceAmount), outstanding)
+        : outstanding;
+
     setManualPayModal({
       orderId,
-      expectedAmount: expected,
+      totalOrderValue: totalVal,
+      outstandingBalance: outstanding,
+      purpose: defaultPurpose,
       paymentMethod: 'UPI_OFFLINE',
       paymentReference: '',
-      amountReceived: expected > 0 ? expected.toFixed(2) : '',
+      amountReceived: prefill > 0 ? prefill.toFixed(2) : '',
       paymentDate: new Date().toISOString().slice(0, 10),
       reason: '',
       evidenceReference: '',
@@ -1230,6 +1376,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         credentials: 'include',
         body: JSON.stringify({
+          purpose: manualPayModal.purpose,
           paymentMethod: manualPayModal.paymentMethod,
           paymentReference: manualPayModal.paymentReference.trim(),
           amountReceived: Number(manualPayModal.amountReceived),
@@ -1247,13 +1394,237 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
         recentlySavedRef.current.set(data.customOrder.id, { order: data.customOrder, timestamp: Date.now() });
         setCustomOrders((prev) => prev.map((o) => (o.id === data.customOrder.id ? data.customOrder : o)));
         if (activeQrOrder?.id === data.customOrder.id) setActiveQrOrder(data.customOrder);
-        setActionFeedback('Manual offline payment recorded with audit log (MANUAL_OFFLINE).');
+        if (ledgerModal?.order.id === data.customOrder.id) {
+          setLedgerModal((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  order: data.customOrder,
+                  payments: data.customOrder.payments || prev.payments,
+                  invoice: data.customOrder.invoice || prev.invoice
+                }
+              : prev
+          );
+        }
+        setActionFeedback(data.message || 'Manual offline payment recorded with audit log (MANUAL_OFFLINE).');
         if (onOrderPaid) onOrderPaid();
         if (onOrdersChange) onOrdersChange();
       }
       setManualPayModal(null);
     } catch (err: any) {
       setManualPayModal((prev) => (prev ? { ...prev, submitting: false, error: err?.message || 'Request failed.' } : prev));
+    }
+  };
+
+  const handleOpenLedger = async (order: CustomOrder) => {
+    setLedgerModal({
+      order,
+      payments: order.payments || [],
+      invoice: order.invoice || null,
+      loading: true,
+      error: null
+    });
+    try {
+      const res = await fetch(`/api/admin/custom-orders/${encodeURIComponent(order.id)}/payments`, {
+        headers: getAuthHeaders(),
+        credentials: 'include'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setLedgerModal((prev) => (prev ? { ...prev, loading: false, error: data?.error || 'Failed to load ledger.' } : prev));
+        return;
+      }
+      setLedgerModal({
+        order: data.order ? { ...data.order, payments: data.payments, paymentSummary: data.paymentSummary, invoice: data.invoice } : order,
+        payments: Array.isArray(data.payments) ? data.payments : [],
+        invoice: data.invoice || null,
+        loading: false,
+        error: null
+      });
+    } catch (err: any) {
+      setLedgerModal((prev) => (prev ? { ...prev, loading: false, error: err?.message || 'Network error.' } : prev));
+    }
+  };
+
+  const handleOpenRequestPaymentModal = (order: CustomOrder) => {
+    const totalVal = Number(order.finalPayableAmount ?? order.amount ?? 0);
+    const outstanding =
+      order.outstandingBalance != null
+        ? Number(order.outstandingBalance)
+        : Math.max(0, totalVal - Number(order.netReceivedAmount ?? order.totalReceivedAmount ?? 0));
+    const hasPrior = Number(order.netReceivedAmount ?? order.totalReceivedAmount ?? 0) > 0;
+    setRequestPayModal({
+      order,
+      purpose: hasPrior ? 'BALANCE' : order.paymentCollectionType === 'ADVANCE' ? 'ADVANCE' : 'BALANCE',
+      amount: outstanding > 0 ? outstanding.toFixed(2) : '',
+      notifyCustomer: true,
+      submitting: false,
+      error: null
+    });
+  };
+
+  const handleSubmitRequestPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!requestPayModal) return;
+    setRequestPayModal((prev) => (prev ? { ...prev, submitting: true, error: null } : prev));
+    try {
+      const res = await fetch(`/api/admin/custom-orders/${encodeURIComponent(requestPayModal.order.id)}/request-payment`, {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        credentials: 'include',
+        body: JSON.stringify({
+          purpose: requestPayModal.purpose,
+          amount: Number(requestPayModal.amount),
+          notifyCustomer: requestPayModal.notifyCustomer
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setRequestPayModal((prev) => (prev ? { ...prev, submitting: false, error: data?.error || 'Could not generate payment QR.' } : prev));
+        return;
+      }
+      if (data.customOrder) {
+        recentlySavedRef.current.set(data.customOrder.id, { order: data.customOrder, timestamp: Date.now() });
+        setCustomOrders((prev) => prev.map((o) => (o.id === data.customOrder.id ? data.customOrder : o)));
+        setActiveQrOrder(data.customOrder);
+        if (ledgerModal?.order.id === data.customOrder.id) {
+          setLedgerModal((prev) =>
+            prev ? { ...prev, order: data.customOrder, payments: data.customOrder.payments || prev.payments } : prev
+          );
+        }
+        setActionFeedback(data.message || `New ${requestPayModal.purpose} QR generated.`);
+        if (onOrdersChange) onOrdersChange();
+      }
+      setRequestPayModal(null);
+    } catch (err: any) {
+      setRequestPayModal((prev) => (prev ? { ...prev, submitting: false, error: err?.message || 'Request failed.' } : prev));
+    }
+  };
+
+  const handleSubmitRefund = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!refundModal) return;
+    setRefundModal((prev) => (prev ? { ...prev, submitting: true, error: null } : prev));
+    try {
+      const res = await fetch(
+        `/api/admin/custom-orders/${encodeURIComponent(refundModal.orderId)}/payments/${encodeURIComponent(refundModal.payment.id)}/refund`,
+        {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          credentials: 'include',
+          body: JSON.stringify({
+            refundAmount: Number(refundModal.refundAmount),
+            refundReference: refundModal.refundReference.trim(),
+            refundReason: refundModal.refundReason.trim()
+          })
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setRefundModal((prev) => (prev ? { ...prev, submitting: false, error: data?.error || 'Refund recording failed.' } : prev));
+        return;
+      }
+      if (data.customOrder) {
+        recentlySavedRef.current.set(data.customOrder.id, { order: data.customOrder, timestamp: Date.now() });
+        setCustomOrders((prev) => prev.map((o) => (o.id === data.customOrder.id ? data.customOrder : o)));
+        if (ledgerModal?.order.id === data.customOrder.id) {
+          setLedgerModal((prev) =>
+            prev ? { ...prev, order: data.customOrder, payments: data.customOrder.payments || prev.payments } : prev
+          );
+        }
+        setActionFeedback(data.message || 'Refund recorded with audit trail.');
+        if (onOrdersChange) onOrdersChange();
+      }
+      setRefundModal(null);
+    } catch (err: any) {
+      setRefundModal((prev) => (prev ? { ...prev, submitting: false, error: err?.message || 'Network error.' } : prev));
+    }
+  };
+
+  const handleSubmitAmendTotal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!amendModal) return;
+    setAmendModal((prev) => (prev ? { ...prev, submitting: true, error: null } : prev));
+    try {
+      const res = await fetch(`/api/admin/custom-orders/${encodeURIComponent(amendModal.order.id)}/amend-total`, {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        credentials: 'include',
+        body: JSON.stringify({
+          newTotal: Number(amendModal.newTotal),
+          reason: amendModal.reason.trim()
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAmendModal((prev) => (prev ? { ...prev, submitting: false, error: data?.error || 'Failed to amend order total.' } : prev));
+        return;
+      }
+      if (data.customOrder) {
+        recentlySavedRef.current.set(data.customOrder.id, { order: data.customOrder, timestamp: Date.now() });
+        setCustomOrders((prev) => prev.map((o) => (o.id === data.customOrder.id ? data.customOrder : o)));
+        if (ledgerModal?.order.id === data.customOrder.id) {
+          setLedgerModal((prev) =>
+            prev ? { ...prev, order: data.customOrder, payments: data.customOrder.payments || prev.payments } : prev
+          );
+        }
+        setActionFeedback(data.message || 'Order total amended and balance recalculated.');
+        if (onOrdersChange) onOrdersChange();
+      }
+      setAmendModal(null);
+    } catch (err: any) {
+      setAmendModal((prev) => (prev ? { ...prev, submitting: false, error: err?.message || 'Network error.' } : prev));
+    }
+  };
+
+  const handleUpdateManufacturingStatus = async (orderId: string, manufacturingStatus: CustomOrderManufacturingStatus) => {
+    setUpdatingMfgId(orderId);
+    try {
+      const res = await fetch(`/api/admin/custom-orders/${encodeURIComponent(orderId)}/manufacturing-status`, {
+        method: 'PATCH',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        credentials: 'include',
+        body: JSON.stringify({ manufacturingStatus })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionFeedback(data?.error || 'Could not update manufacturing status.');
+        return;
+      }
+      if (data.customOrder) {
+        recentlySavedRef.current.set(data.customOrder.id, { order: data.customOrder, timestamp: Date.now() });
+        setCustomOrders((prev) => prev.map((o) => (o.id === data.customOrder.id ? { ...o, ...data.customOrder } : o)));
+        if (ledgerModal?.order.id === data.customOrder.id) {
+          setLedgerModal((prev) => (prev ? { ...prev, order: { ...prev.order, ...data.customOrder } } : prev));
+        }
+        setActionFeedback(`Manufacturing status updated to ${manufacturingStatus.replace(/_/g, ' ')}.`);
+      }
+    } catch (err: any) {
+      setActionFeedback('Failed to update manufacturing status: ' + (err?.message || 'Network error'));
+    } finally {
+      setUpdatingMfgId(null);
+    }
+  };
+
+  const handleDownloadAuthenticatedPdf = async (url: string, filename: string) => {
+    try {
+      const res = await fetch(url, { headers: getAuthHeaders(), credentials: 'include' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setActionFeedback(err?.error || 'Failed to download PDF.');
+        return;
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 3000);
+    } catch (err: any) {
+      setActionFeedback('PDF download failed: ' + (err?.message || 'Network error'));
     }
   };
 
@@ -1392,9 +1763,27 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
 
   const totalOrders = customOrders.length;
   const awaitingCount = customOrders.filter((o) => o.paymentStatus === 'AWAITING_PAYMENT').length;
+  const partiallyPaidCount = customOrders.filter((o) => o.paymentStatus === 'PARTIALLY_PAID').length;
   const paidOrders = customOrders.filter((o) => o.paymentStatus === 'PAID');
   const paidCount = paidOrders.length;
-  const totalSettled = paidOrders.reduce((sum, o) => sum + Number(o.finalPayableAmount ?? o.amount ?? 0), 0);
+  const activeBookedOrders = customOrders.filter((o) => o.paymentStatus !== 'CANCELLED');
+  const totalBookedValue = activeBookedOrders.reduce((sum, o) => sum + Number(o.finalPayableAmount ?? o.amount ?? 0), 0);
+  const totalAdvanceReceived = customOrders.reduce((sum, o) => {
+    const advSum = (o.payments || [])
+      .filter((p) => p.status === 'SUCCESS' && p.purpose === 'ADVANCE')
+      .reduce((s, p) => s + Math.max(0, Number(p.receivedAmount || 0) - Number(p.refundedAmount || 0)), 0);
+    return sum + advSum;
+  }, 0);
+  const totalReceivedAll = customOrders.reduce((sum, o) => {
+    if (o.netReceivedAmount != null) return sum + Number(o.netReceivedAmount);
+    if (o.paymentStatus === 'PAID') return sum + Number(o.finalPayableAmount ?? o.amount ?? 0);
+    return sum;
+  }, 0);
+  const totalOutstandingAll = activeBookedOrders.reduce((sum, o) => {
+    if (o.outstandingBalance != null) return sum + Number(o.outstandingBalance);
+    if (o.paymentStatus === 'PAID') return sum;
+    return sum + Math.max(0, Number(o.finalPayableAmount ?? o.amount ?? 0) - Number(o.netReceivedAmount ?? 0));
+  }, 0);
 
   return (
     <div className="space-y-5 text-xs text-slate-800">
@@ -1527,32 +1916,41 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
       {activeTab === 'ORDERS' ? (
         <>
           {/* Stat Cards */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="bg-white border border-slate-200 p-3.5 rounded-2xl space-y-1 shadow-xs">
-              <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Total Custom Orders</span>
-              <div className="text-xl font-extrabold text-slate-900">{totalOrders}</div>
-              <span className="text-[10px] text-slate-500">All bespoke orders</span>
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <div className="bg-white border border-slate-200 p-3 rounded-2xl space-y-0.5 shadow-xs">
+              <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Booked Value</span>
+              <div className="text-lg font-extrabold text-slate-900">₹{totalBookedValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
+              <span className="text-[10px] text-slate-500">{totalOrders} orders</span>
             </div>
 
-            <div className="bg-white border border-slate-200 p-3.5 rounded-2xl space-y-1 shadow-xs">
-              <span className="text-[10px] font-bold text-amber-600 uppercase tracking-wider block">Awaiting Payment</span>
-              <div className="text-xl font-extrabold text-amber-600 flex items-center gap-1.5">
-                <span>{awaitingCount}</span>
-                {awaitingCount > 0 && <span className="w-2 h-2 rounded-full bg-amber-500 animate-ping" />}
-              </div>
-              <span className="text-[10px] text-slate-500">Active 1-hour QRs</span>
+            <div className="bg-amber-50/70 border border-amber-200 p-3 rounded-2xl space-y-0.5 shadow-xs">
+              <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block">Advance Received</span>
+              <div className="text-lg font-extrabold text-amber-700">₹{totalAdvanceReceived.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
+              <span className="text-[10px] text-amber-700/80">Deposits collected</span>
             </div>
 
-            <div className="bg-white border border-slate-200 p-3.5 rounded-2xl space-y-1 shadow-xs">
-              <span className="text-[10px] font-bold text-emerald-600 uppercase tracking-wider block">Paid & Settled</span>
-              <div className="text-xl font-extrabold text-emerald-600">{paidCount}</div>
-              <span className="text-[10px] text-slate-500">Verified Cashfree settlements</span>
+            <div className="bg-emerald-50/70 border border-emerald-200 p-3 rounded-2xl space-y-0.5 shadow-xs">
+              <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider block">Total Received</span>
+              <div className="text-lg font-extrabold text-emerald-700">₹{totalReceivedAll.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
+              <span className="text-[10px] text-emerald-700/80">Net of refunds</span>
             </div>
 
-            <div className="bg-white border border-slate-200 p-3.5 rounded-2xl space-y-1 shadow-xs">
-              <span className="text-[10px] font-bold text-indigo-600 uppercase tracking-wider block">Total Collected</span>
-              <div className="text-xl font-extrabold text-indigo-600">₹{totalSettled.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
-              <span className="text-[10px] text-slate-500">Paid orders inclusive of GST & shipping</span>
+            <div className="bg-rose-50/70 border border-rose-200 p-3 rounded-2xl space-y-0.5 shadow-xs">
+              <span className="text-[10px] font-bold text-rose-800 uppercase tracking-wider block">Outstanding</span>
+              <div className="text-lg font-extrabold text-rose-700">₹{totalOutstandingAll.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
+              <span className="text-[10px] text-rose-700/80">{awaitingCount} awaiting</span>
+            </div>
+
+            <div className="bg-sky-50/70 border border-sky-200 p-3 rounded-2xl space-y-0.5 shadow-xs">
+              <span className="text-[10px] font-bold text-sky-800 uppercase tracking-wider block">Partially Paid</span>
+              <div className="text-lg font-extrabold text-sky-700">{partiallyPaidCount}</div>
+              <span className="text-[10px] text-sky-700/80">Balance due</span>
+            </div>
+
+            <div className="bg-indigo-50/70 border border-indigo-200 p-3 rounded-2xl space-y-0.5 shadow-xs">
+              <span className="text-[10px] font-bold text-indigo-800 uppercase tracking-wider block">Fully Paid</span>
+              <div className="text-lg font-extrabold text-indigo-700">{paidCount}</div>
+              <span className="text-[10px] text-indigo-700/80">Settled orders</span>
             </div>
           </div>
 
@@ -1570,13 +1968,13 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
-              {(['ALL', 'AWAITING_PAYMENT', 'PAID', 'EXPIRED', 'CANCELLED'] as const).map((status) => {
+              {(['ALL', 'AWAITING_PAYMENT', 'PARTIALLY_PAID', 'PAID', 'EXPIRED', 'PARTIALLY_REFUNDED', 'REFUNDED', 'CANCELLED'] as const).map((status) => {
                 const isActive = statusFilter === status;
                 return (
                   <button
                     key={status}
                     onClick={() => setStatusFilter(status)}
-                    className={`px-3 py-1.5 rounded-xl font-semibold text-[11px] whitespace-nowrap cursor-pointer ${
+                    className={`px-2.5 py-1.5 rounded-xl font-semibold text-[11px] whitespace-nowrap cursor-pointer ${
                       isActive
                         ? 'bg-indigo-600 text-white shadow-xs'
                         : 'bg-slate-100 text-slate-600 hover:bg-slate-200 border border-slate-200'
@@ -1584,8 +1982,11 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   >
                     {status === 'ALL' && `All (${customOrders.length})`}
                     {status === 'AWAITING_PAYMENT' && `Awaiting (${awaitingCount})`}
+                    {status === 'PARTIALLY_PAID' && `Partial (${partiallyPaidCount})`}
                     {status === 'PAID' && `Paid (${paidCount})`}
                     {status === 'EXPIRED' && `Expired (${customOrders.filter((o) => o.paymentStatus === 'EXPIRED').length})`}
+                    {status === 'PARTIALLY_REFUNDED' && `Part Refund (${customOrders.filter((o) => o.paymentStatus === 'PARTIALLY_REFUNDED').length})`}
+                    {status === 'REFUNDED' && `Refunded (${customOrders.filter((o) => o.paymentStatus === 'REFUNDED').length})`}
                     {status === 'CANCELLED' && `Cancelled (${customOrders.filter((o) => o.paymentStatus === 'CANCELLED').length})`}
                   </button>
                 );
@@ -1624,12 +2025,19 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   ) : (
                     filteredOrders.map((order) => {
                       const isPaid = order.paymentStatus === 'PAID';
+                      const isPartiallyPaid = order.paymentStatus === 'PARTIALLY_PAID';
+                      const isPartiallyRefunded = order.paymentStatus === 'PARTIALLY_REFUNDED';
+                      const isRefunded = order.paymentStatus === 'REFUNDED';
                       const isPastExpiry = Boolean(order.expiresAt && new Date(order.expiresAt).getTime() <= Date.now());
                       const isExpired = order.paymentStatus === 'EXPIRED' || (order.paymentStatus === 'AWAITING_PAYMENT' && isPastExpiry);
                       const isCancelled = order.paymentStatus === 'CANCELLED';
                       const isAwaiting = order.paymentStatus === 'AWAITING_PAYMENT' && !isPastExpiry;
-                      const canBeDeleted = isCancelled || isExpired;
                       const payableAmount = Number(order.finalPayableAmount ?? order.amount ?? 0);
+                      const netReceived = Number(order.netReceivedAmount ?? (isPaid ? payableAmount : 0));
+                      const outstanding = order.outstandingBalance != null
+                        ? Number(order.outstandingBalance)
+                        : Math.max(0, payableAmount - netReceived);
+                      const canBeDeleted = (isCancelled || isExpired) && netReceived <= 0;
 
                       return (
                         <tr key={order.id} className="hover:bg-slate-50/80 transition-colors align-top">
@@ -1643,10 +2051,22 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                                 minute: '2-digit'
                               })}
                             </div>
+                            {order.paymentCollectionType === 'ADVANCE' && (
+                              <span className="inline-block mt-1 mr-1 text-[9px] font-bold bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded">
+                                Advance{order.advancePercentage ? ` ${order.advancePercentage}%` : ''}
+                              </span>
+                            )}
                             {Number(order.qrRegeneratedCount || 0) > 0 && (
                               <span className="inline-block mt-1 text-[9px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 px-1.5 py-0.5 rounded">
-                                QR Renewed ×{order.qrRegeneratedCount}
+                                QR ×{order.qrRegeneratedCount}
                               </span>
+                            )}
+                            {order.invoice?.invoiceNumber && (
+                              <div className="mt-1">
+                                <span className="inline-block text-[9px] font-mono font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded">
+                                  {order.invoice.invoiceNumber}
+                                </span>
+                              </div>
                             )}
                           </td>
 
@@ -1675,10 +2095,41 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                                 </span>
                               )}
                             </div>
+                            <div className="mt-1">
+                              <select
+                                value={order.manufacturingStatus || (isPaid ? 'CONFIRMED' : isPartiallyPaid ? 'IN_PRODUCTION' : 'PENDING_CONFIRMATION')}
+                                disabled={updatingMfgId === order.id}
+                                onChange={(e) => handleUpdateManufacturingStatus(order.id, e.target.value as CustomOrderManufacturingStatus)}
+                                className="text-[9px] font-semibold bg-slate-50 border border-slate-200 rounded px-1.5 py-0.5 text-slate-700 cursor-pointer"
+                                title="Independent Manufacturing Status"
+                              >
+                                <option value="PENDING_CONFIRMATION">Pending Confirmation</option>
+                                <option value="AWAITING_ADVANCE">Awaiting Advance</option>
+                                <option value="CONFIRMED">Confirmed</option>
+                                <option value="IN_PRODUCTION">In Production</option>
+                                <option value="QUALITY_CHECK">Quality Check</option>
+                                <option value="READY_FOR_PICKUP">Ready for Pickup</option>
+                                <option value="READY_FOR_DISPATCH">Ready for Dispatch</option>
+                                <option value="DISPATCHED">Dispatched</option>
+                                <option value="DELIVERED">Delivered</option>
+                                <option value="ON_HOLD">On Hold</option>
+                                <option value="CANCELLED">Cancelled</option>
+                              </select>
+                            </div>
                           </td>
 
                           <td className="py-2.5 px-2.5 whitespace-nowrap">
                             <div className="text-xs font-black text-slate-900">{formatInr(payableAmount)}</div>
+                            {(netReceived > 0 || isPartiallyPaid) && (
+                              <div className="text-[10px] text-emerald-700 font-semibold">
+                                Recd: {formatInr(netReceived)}
+                              </div>
+                            )}
+                            {outstanding > 0 && !isCancelled && !isRefunded && (
+                              <div className="text-[10px] text-rose-700 font-bold">
+                                Bal: {formatInr(outstanding)}
+                              </div>
+                            )}
                             {Number(order.deliveryCharges || 0) > 0 && (
                               <div className="text-[10px] text-slate-500">
                                 Ship: ₹{Number(order.deliveryCharges).toFixed(0)}
@@ -1725,6 +2176,31 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                                 <span>Paid</span>
                               </span>
                             )}
+                            {isPartiallyPaid && (
+                              <div className="space-y-0.5">
+                                <span className="inline-flex items-center gap-1 bg-sky-50 text-sky-800 border border-sky-200 px-2 py-0.5 rounded-full text-[10px] font-bold">
+                                  <Wallet className="w-3 h-3 text-sky-600 shrink-0" />
+                                  <span>Partially Paid</span>
+                                </span>
+                                {order.expiresAt && new Date(order.expiresAt).getTime() > Date.now() && (
+                                  <div className="text-[9px] text-amber-700 font-mono">
+                                    Active QR exp {new Date(order.expiresAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {isPartiallyRefunded && (
+                              <span className="inline-flex items-center gap-1 bg-purple-50 text-purple-800 border border-purple-200 px-2 py-0.5 rounded-full text-[10px] font-bold">
+                                <RotateCcw className="w-3 h-3 text-purple-600 shrink-0" />
+                                <span>Part Refunded</span>
+                              </span>
+                            )}
+                            {isRefunded && (
+                              <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 border border-slate-300 px-2 py-0.5 rounded-full text-[10px] font-bold">
+                                <RotateCcw className="w-3 h-3 text-slate-500 shrink-0" />
+                                <span>Refunded</span>
+                              </span>
+                            )}
                             {isAwaiting && (
                               <div className="space-y-0.5">
                                 <span className="inline-flex items-center gap-1 bg-amber-50 text-amber-700 border border-amber-200 px-2 py-0.5 rounded-full text-[10px] font-bold">
@@ -1755,6 +2231,15 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                           <td className="py-2.5 px-3 text-right">
                             <div className="flex flex-wrap items-center justify-end gap-1">
                               <button
+                                onClick={() => handleOpenLedger(order)}
+                                className="p-1 px-1.5 bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 rounded-md cursor-pointer flex items-center gap-0.5 text-[10px] font-bold"
+                                title="View Payment Ledger, Receipts & Refunds"
+                              >
+                                <History className="w-3 h-3" />
+                                <span>Ledger</span>
+                              </button>
+
+                              <button
                                 onClick={() => setDetailModalOrder(order)}
                                 className="p-1 px-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-md cursor-pointer flex items-center gap-0.5 text-[10px] font-semibold"
                                 title="View full Order, Package & Shipping Details"
@@ -1772,7 +2257,18 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                                 <span>QR</span>
                               </button>
 
-                              {isExpired && (
+                              {!isCancelled && !isRefunded && outstanding > 0 && (
+                                <button
+                                  onClick={() => handleOpenRequestPaymentModal(order)}
+                                  className="p-1 px-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-md cursor-pointer flex items-center gap-0.5 text-[10px] font-bold"
+                                  title="Generate Balance or Installment Cashfree QR"
+                                >
+                                  <Wallet className="w-3 h-3" />
+                                  <span>{netReceived > 0 ? 'Balance QR' : 'Pay QR'}</span>
+                                </button>
+                              )}
+
+                              {(isExpired || (isPartiallyPaid && isPastExpiry)) && outstanding > 0 && (
                                 <button
                                   onClick={() => handleRegenerateExpiredQr(order)}
                                   disabled={isRegeneratingId === order.id}
@@ -1801,7 +2297,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                                 <Pencil className="w-3 h-3 text-cyan-600" />
                               </button>
 
-                              {(isAwaiting || isExpired) && (
+                              {(isAwaiting || isExpired || isPartiallyPaid) && outstanding > 0 && (
                                 <>
                                   <button
                                     onClick={() => handleVerifyStatus(order.id)}
@@ -1816,7 +2312,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                                   <button
                                     onClick={() => handleMarkAsPaid(order.id)}
                                     className="p-1 px-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-md cursor-pointer"
-                                    title="Mark Paid manually"
+                                    title="Record Manual / Offline Payment (Advance / Balance / Full)"
                                   >
                                     <Check className="w-3 h-3" />
                                   </button>
@@ -2722,6 +3218,157 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                       </div>
                     </div>
 
+                    {/* Payment Collection Settings */}
+                    <div className="bg-slate-800/90 border border-slate-700 rounded-xl p-3 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-300 flex items-center gap-1.5">
+                          <Wallet className="w-3.5 h-3.5" />
+                          <span>Payment Collection</span>
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPaymentCollectionType('FULL');
+                            invalidatePreview();
+                          }}
+                          className={`py-1.5 px-2 rounded-lg text-[11px] font-bold cursor-pointer border ${
+                            paymentCollectionType === 'FULL'
+                              ? 'bg-emerald-500 text-white border-emerald-400'
+                              : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
+                          }`}
+                        >
+                          Full Payment (100%)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPaymentCollectionType('ADVANCE');
+                            invalidatePreview();
+                          }}
+                          className={`py-1.5 px-2 rounded-lg text-[11px] font-bold cursor-pointer border ${
+                            paymentCollectionType === 'ADVANCE'
+                              ? 'bg-amber-500 text-slate-950 border-amber-400'
+                              : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
+                          }`}
+                        >
+                          Advance / Partial
+                        </button>
+                      </div>
+
+                      {paymentCollectionType === 'ADVANCE' && (
+                        <div className="space-y-2 pt-1">
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAdvanceType('PERCENTAGE');
+                                invalidatePreview();
+                              }}
+                              className={`flex-1 py-1 rounded text-[10px] font-bold cursor-pointer border ${
+                                advanceType === 'PERCENTAGE'
+                                  ? 'bg-indigo-500 text-white border-indigo-400'
+                                  : 'bg-slate-900 text-slate-400 border-slate-700'
+                              }`}
+                            >
+                              Percentage (%)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAdvanceType('FIXED');
+                                invalidatePreview();
+                              }}
+                              className={`flex-1 py-1 rounded text-[10px] font-bold cursor-pointer border ${
+                                advanceType === 'FIXED'
+                                  ? 'bg-indigo-500 text-white border-indigo-400'
+                                  : 'bg-slate-900 text-slate-400 border-slate-700'
+                              }`}
+                            >
+                              Fixed Amount (₹)
+                            </button>
+                          </div>
+
+                          {advanceType === 'PERCENTAGE' ? (
+                            <div className="space-y-1.5">
+                              <div className="grid grid-cols-5 gap-1">
+                                {[25, 30, 40, 50, 75].map((pct) => (
+                                  <button
+                                    key={pct}
+                                    type="button"
+                                    onClick={() => {
+                                      setAdvancePercentage(String(pct));
+                                      invalidatePreview();
+                                    }}
+                                    className={`py-1 rounded text-[10px] font-bold cursor-pointer border ${
+                                      Number(advancePercentage) === pct
+                                        ? 'bg-amber-400 text-slate-950 border-amber-300'
+                                        : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500'
+                                    }`}
+                                  >
+                                    {pct}%
+                                  </button>
+                                ))}
+                              </div>
+                              <input
+                                type="number"
+                                step="0.5"
+                                min="1"
+                                max="99"
+                                value={advancePercentage}
+                                onChange={(e) => {
+                                  setAdvancePercentage(e.target.value);
+                                  invalidatePreview();
+                                }}
+                                placeholder="Custom %"
+                                className="w-full bg-slate-900 border border-slate-600 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                              />
+                            </div>
+                          ) : (
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="1"
+                              value={fixedAdvanceAmount}
+                              onChange={(e) => {
+                                setFixedAdvanceAmount(e.target.value);
+                                invalidatePreview();
+                              }}
+                              placeholder="Enter advance amount in ₹"
+                              className="w-full bg-slate-900 border border-slate-600 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                            />
+                          )}
+
+                          {liveAdvanceBreakdown.error ? (
+                            <div className="text-[10px] text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-lg p-1.5">
+                              {liveAdvanceBreakdown.error}
+                            </div>
+                          ) : (
+                            <div className="bg-slate-900/90 border border-slate-700 rounded-lg p-2 space-y-1 text-[11px]">
+                              <div className="flex justify-between">
+                                <span className="text-amber-300 font-bold">
+                                  Initial Advance ({liveAdvanceBreakdown.effectivePercent}%)
+                                </span>
+                                <span className="font-mono font-black text-amber-300">
+                                  {formatInr(liveAdvanceBreakdown.initialPayablePaise / 100)}
+                                </span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-slate-400">Remaining Balance</span>
+                                <span className="font-mono font-bold text-slate-200">
+                                  {formatInr(liveAdvanceBreakdown.remainingBalancePaise / 100)}
+                                </span>
+                              </div>
+                              <div className="text-[9px] text-slate-400 pt-0.5">
+                                Final GST invoice issues after full balance settlement.
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
                     <div className="bg-amber-500/15 border border-amber-400/30 rounded-xl p-2.5 text-[11px] text-amber-200 flex items-start gap-2">
                       <Clock className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
                       <span>
@@ -2734,6 +3381,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                         type="submit"
                         disabled={
                           isBuildingPreview ||
+                          Boolean(liveAdvanceBreakdown.error) ||
                           (deliveryType === 'HOME_DELIVERY' && (shippingLoading || Boolean(shippingError) || !shippingQuote?.success))
                         }
                         className="w-full bg-indigo-500 hover:bg-indigo-600 text-white font-extrabold py-3 px-4 rounded-xl flex items-center justify-center gap-2 cursor-pointer shadow-md disabled:opacity-50"
@@ -2913,15 +3561,39 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   <span>{formatInr(previewPayload.totalGstAmount)}</span>
                 </div>
                 <div className="flex justify-between items-baseline pt-2 border-t border-slate-300">
-                  <span className="text-sm font-black text-slate-900">Final Payable Amount</span>
+                  <span className="text-sm font-black text-slate-900">Final Order Total</span>
                   <span className="text-xl font-black text-indigo-700">{formatInr(previewPayload.finalPayableAmount)}</span>
                 </div>
+                {previewPayload.paymentCollectionType === 'ADVANCE' && (
+                  <div className="mt-2 pt-2 border-t border-amber-300 bg-amber-50 rounded-lg p-2.5 space-y-1">
+                    <div className="flex justify-between text-amber-900 font-bold">
+                      <span>
+                        Collection Mode: Advance Payment
+                        {previewPayload.advanceType === 'PERCENTAGE' && previewPayload.advancePercentage
+                          ? ` (${previewPayload.advancePercentage}%)`
+                          : ' (Fixed Amount)'}
+                      </span>
+                      <span className="font-mono text-sm">
+                        {formatInr(previewPayload.initialPayableAmount ?? previewPayload.requestedAdvanceAmount)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-slate-700 text-[11px]">
+                      <span>Remaining Balance Due Later</span>
+                      <span className="font-mono font-bold">
+                        {formatInr(previewPayload.remainingBalanceAmount ?? (Number(previewPayload.finalPayableAmount) - Number(previewPayload.requestedAdvanceAmount || 0)))}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-amber-800">
+                      Customer receives a Payment Acknowledgement receipt now. Final GST Tax Invoice generates automatically once fully paid.
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="bg-amber-50 border border-amber-200 rounded-xl p-2.5 text-[11px] text-amber-900 flex items-center gap-2">
                 <Clock className="w-4 h-4 text-amber-600 shrink-0" />
                 <span>
-                  Confirming will generate a <strong>1-hour Cashfree Payment QR</strong> and automatically dispatch Email & SMS/WhatsApp notices to the customer.
+                  Confirming will generate a <strong>1-hour Cashfree {previewPayload.paymentCollectionType === 'ADVANCE' ? 'Advance Payment' : 'Payment'} QR</strong> and automatically dispatch Email & SMS/WhatsApp notices to the customer.
                 </span>
               </div>
             </div>
@@ -2948,7 +3620,11 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 ) : (
                   <>
                     <QrCode className="w-4 h-4" />
-                    <span>Confirm & Generate QR</span>
+                    <span>
+                      {previewPayload.paymentCollectionType === 'ADVANCE'
+                        ? 'Confirm & Generate Advance QR'
+                        : 'Confirm & Generate Payment QR'}
+                    </span>
                   </>
                 )}
               </button>
@@ -3007,20 +3683,81 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 )}
               </div>
 
-              <div>
-                <div className="text-3xl font-black text-slate-900">
-                  {formatInr(activeQrOrder.finalPayableAmount ?? activeQrOrder.amount)}
-                </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
-                  Order <strong className="text-amber-600 font-mono">{activeQrOrder.id}</strong> • {activeQrOrder.customerName}
-                </div>
-                {Number(activeQrOrder.totalGstAmount || 0) > 0 && (
-                  <div className="text-[10px] text-slate-500 mt-0.5">
-                    Taxable: {formatInr(activeQrOrder.taxableAmount)} + GST: {formatInr(activeQrOrder.totalGstAmount)}
-                    {Number(activeQrOrder.deliveryCharges || 0) > 0 ? ` • Delivery: ₹${Number(activeQrOrder.deliveryCharges).toFixed(0)}` : ''}
+              {(() => {
+                const totalOrderVal = Number(activeQrOrder.finalPayableAmount ?? activeQrOrder.amount ?? 0);
+                const alreadyReceived = Number(activeQrOrder.netReceivedAmount ?? 0);
+                const outstanding = activeQrOrder.outstandingBalance != null
+                  ? Number(activeQrOrder.outstandingBalance)
+                  : Math.max(0, totalOrderVal - alreadyReceived);
+                const activeAttempt =
+                  activeQrOrder.paymentSummary?.activeAttempt ||
+                  [...(activeQrOrder.payments || [])].reverse().find((p) => p.status === 'PENDING' || p.status === 'CREATED') ||
+                  null;
+                const qrPurpose = activeAttempt?.purpose
+                  ? activeAttempt.purpose
+                  : alreadyReceived > 0
+                    ? 'BALANCE'
+                    : activeQrOrder.paymentCollectionType === 'ADVANCE'
+                      ? 'ADVANCE'
+                      : 'FULL';
+                const currentPayable = activeAttempt?.requestedAmount
+                  ? Number(activeAttempt.requestedAmount)
+                  : qrPurpose === 'ADVANCE' && Number(activeQrOrder.requestedAdvanceAmount || 0) > 0
+                    ? Math.min(Number(activeQrOrder.requestedAdvanceAmount), outstanding)
+                    : outstanding > 0
+                      ? outstanding
+                      : totalOrderVal;
+                const remainingAfter = Math.max(0, outstanding - currentPayable);
+                const heading =
+                  qrPurpose === 'ADVANCE'
+                    ? 'ADVANCE PAYMENT'
+                    : qrPurpose === 'BALANCE'
+                      ? 'BALANCE PAYMENT'
+                      : qrPurpose === 'INSTALLMENT'
+                        ? 'INSTALLMENT PAYMENT'
+                        : 'PAYMENT QR';
+                return (
+                  <div className="space-y-2">
+                    <div className={`inline-block text-[10px] font-black tracking-widest uppercase px-2.5 py-0.5 rounded-full border ${
+                      qrPurpose === 'ADVANCE'
+                        ? 'bg-amber-50 text-amber-800 border-amber-300'
+                        : qrPurpose === 'BALANCE' || qrPurpose === 'INSTALLMENT'
+                          ? 'bg-sky-50 text-sky-800 border-sky-300'
+                          : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                    }`}>
+                      {heading}
+                    </div>
+                    <div className="text-3xl font-black text-slate-900">
+                      {formatInr(activeQrOrder.paymentStatus === 'PAID' ? totalOrderVal : currentPayable)}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Order <strong className="text-amber-600 font-mono">{activeQrOrder.id}</strong> • {activeQrOrder.customerName}
+                    </div>
+                    {(qrPurpose !== 'FULL' || alreadyReceived > 0) && activeQrOrder.paymentStatus !== 'PAID' && (
+                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-[11px] grid grid-cols-3 gap-1 text-center">
+                        <div>
+                          <div className="text-[9px] uppercase text-slate-500 font-bold">Total Order</div>
+                          <div className="font-bold text-slate-900">{formatInr(totalOrderVal)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[9px] uppercase text-emerald-700 font-bold">Received</div>
+                          <div className="font-bold text-emerald-700">{formatInr(alreadyReceived)}</div>
+                        </div>
+                        <div>
+                          <div className="text-[9px] uppercase text-rose-700 font-bold">After This</div>
+                          <div className="font-bold text-rose-700">{formatInr(remainingAfter)}</div>
+                        </div>
+                      </div>
+                    )}
+                    {Number(activeQrOrder.totalGstAmount || 0) > 0 && (
+                      <div className="text-[10px] text-slate-500">
+                        Taxable: {formatInr(activeQrOrder.taxableAmount)} + GST: {formatInr(activeQrOrder.totalGstAmount)}
+                        {Number(activeQrOrder.deliveryCharges || 0) > 0 ? ` • Delivery: ₹${Number(activeQrOrder.deliveryCharges).toFixed(0)}` : ''}
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                );
+              })()}
 
               {/* QR Image */}
               <div className="bg-white p-3.5 rounded-2xl mx-auto w-56 h-56 shadow-md flex items-center justify-center border-4 border-indigo-100 relative">
@@ -3110,7 +3847,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 </div>
 
                 {(activeQrOrder.paymentStatus === 'EXPIRED' ||
-                  (activeQrOrder.paymentStatus === 'AWAITING_PAYMENT' &&
+                  ((activeQrOrder.paymentStatus === 'AWAITING_PAYMENT' || activeQrOrder.paymentStatus === 'PARTIALLY_PAID') &&
                     activeQrOrder.expiresAt &&
                     new Date(activeQrOrder.expiresAt).getTime() <= Date.now())) && (
                   <button
@@ -3587,19 +4324,33 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
       )}
 
       {/* ===================================================================== */}
-      {/* AUDITED MANUAL OFFLINE PAYMENT MODAL                                  */}
+      {/* AUDITED MANUAL OFFLINE PAYMENT MODAL (Advance / Installment / Balance / Full) */}
       {/* ===================================================================== */}
       {manualPayModal && (
         <div className="fixed inset-0 z-[75] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
           <form onSubmit={handleSubmitManualPayment} className="bg-white border border-slate-200 rounded-2xl w-full max-w-md p-5 space-y-3.5 shadow-2xl">
             <h3 className="text-sm font-extrabold text-slate-900">Record Manual Offline Payment ({manualPayModal.orderId})</h3>
             <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
-              This will mark the order as <strong>MANUAL_OFFLINE</strong> (distinct from Cashfree verified payments) and write an immutable audit log entry.
+              Recorded as <strong>MANUAL_OFFLINE</strong> with an immutable audit entry. Order Total: <strong>{formatInr(manualPayModal.totalOrderValue)}</strong> • Balance Due: <strong>{formatInr(manualPayModal.outstandingBalance)}</strong>.
             </p>
             {manualPayModal.error && (
               <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-2.5 font-semibold">{manualPayModal.error}</div>
             )}
             <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Payment Purpose *</label>
+                <select
+                  required
+                  value={manualPayModal.purpose}
+                  onChange={(e) => setManualPayModal({ ...manualPayModal, purpose: e.target.value as CustomOrderPaymentPurpose })}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 bg-white font-semibold"
+                >
+                  <option value="ADVANCE">Advance</option>
+                  <option value="INSTALLMENT">Installment / Partial</option>
+                  <option value="BALANCE">Balance</option>
+                  <option value="FULL">Full Settlement</option>
+                </select>
+              </div>
               <div>
                 <label className="block text-[10px] font-bold text-slate-600 mb-1">Payment Method *</label>
                 <select
@@ -3617,6 +4368,20 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   <option value="OTHER">Other</option>
                 </select>
               </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Amount Received (₹) *</label>
+                <input
+                  required
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={manualPayModal.amountReceived}
+                  onChange={(e) => setManualPayModal({ ...manualPayModal, amountReceived: e.target.value })}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 font-mono"
+                />
+              </div>
               <div>
                 <label className="block text-[10px] font-bold text-slate-600 mb-1">Payment Date *</label>
                 <input
@@ -3628,29 +4393,16 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 />
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[10px] font-bold text-slate-600 mb-1">Reference / UTR / Receipt *</label>
-                <input
-                  required
-                  minLength={3}
-                  value={manualPayModal.paymentReference}
-                  onChange={(e) => setManualPayModal({ ...manualPayModal, paymentReference: e.target.value })}
-                  placeholder="UTR / Receipt No"
-                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] font-bold text-slate-600 mb-1">Exact Amount (₹) *</label>
-                <input
-                  required
-                  type="number"
-                  step="0.01"
-                  value={manualPayModal.amountReceived}
-                  onChange={(e) => setManualPayModal({ ...manualPayModal, amountReceived: e.target.value })}
-                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 font-mono"
-                />
-              </div>
+            <div>
+              <label className="block text-[10px] font-bold text-slate-600 mb-1">Reference / UTR / Receipt *</label>
+              <input
+                required
+                minLength={3}
+                value={manualPayModal.paymentReference}
+                onChange={(e) => setManualPayModal({ ...manualPayModal, paymentReference: e.target.value })}
+                placeholder="UTR / Cash Receipt No"
+                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300"
+              />
             </div>
             <div>
               <label className="block text-[10px] font-bold text-slate-600 mb-1">Reason for Manual Confirmation *</label>
@@ -3660,7 +4412,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 rows={2}
                 value={manualPayModal.reason}
                 onChange={(e) => setManualPayModal({ ...manualPayModal, reason: e.target.value })}
-                placeholder="e.g., Paid in cash at Pragati Nagar studio counter"
+                placeholder="e.g., Advance paid in cash at Pragati Nagar studio counter"
                 className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300"
               />
             </div>
@@ -3687,6 +4439,403 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
               >
                 {manualPayModal.submitting ? 'Recording...' : 'Confirm Manual Payment'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* PAYMENT LEDGER MODAL (History, Receipts, Refunds, Amend Total)        */}
+      {/* ===================================================================== */}
+      {ledgerModal && (
+        <div className="fixed inset-0 z-[72] flex items-center justify-center p-4 bg-slate-900/65 backdrop-blur-xs">
+          <div className="bg-white border border-slate-200 rounded-3xl w-full max-w-4xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+            <div className="p-4 bg-slate-900 text-white flex items-center justify-between">
+              <div>
+                <div className="text-xs font-extrabold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+                  <History className="w-4 h-4" />
+                  <span>Payment Ledger — {ledgerModal.order.id}</span>
+                </div>
+                <div className="text-[11px] text-slate-300 mt-0.5">
+                  {ledgerModal.order.customerName} • {ledgerModal.order.customOrderName || ledgerModal.order.description || 'Custom Order'}
+                </div>
+              </div>
+              <button onClick={() => setLedgerModal(null)} className="text-slate-400 hover:text-white p-1 rounded-lg cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              {(() => {
+                const ord = ledgerModal.order;
+                const total = Number(ord.finalPayableAmount ?? ord.amount ?? 0);
+                const received = Number(ord.totalReceivedAmount ?? ord.netReceivedAmount ?? 0);
+                const refunded = Number(ord.totalRefundedAmount ?? 0);
+                const net = Number(ord.netReceivedAmount ?? Math.max(0, received - refunded));
+                const balance = ord.outstandingBalance != null ? Number(ord.outstandingBalance) : Math.max(0, total - net);
+                return (
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+                      <span className="text-[10px] font-bold text-slate-500 uppercase block">Total Value</span>
+                      <span className="text-sm font-black text-slate-900">{formatInr(total)}</span>
+                    </div>
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5">
+                      <span className="text-[10px] font-bold text-emerald-700 uppercase block">Total Received</span>
+                      <span className="text-sm font-black text-emerald-700">{formatInr(received)}</span>
+                    </div>
+                    <div className="bg-purple-50 border border-purple-200 rounded-xl p-2.5">
+                      <span className="text-[10px] font-bold text-purple-700 uppercase block">Refunded</span>
+                      <span className="text-sm font-black text-purple-700">{formatInr(refunded)}</span>
+                    </div>
+                    <div className="bg-rose-50 border border-rose-200 rounded-xl p-2.5">
+                      <span className="text-[10px] font-bold text-rose-700 uppercase block">Balance Due</span>
+                      <span className="text-sm font-black text-rose-700">{formatInr(balance)}</span>
+                    </div>
+                    <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-2.5">
+                      <span className="text-[10px] font-bold text-indigo-700 uppercase block">Final Invoice</span>
+                      <span className="text-xs font-mono font-bold text-indigo-800">{ledgerModal.invoice?.invoiceNumber || 'Not Issued'}</span>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="flex flex-wrap items-center gap-2">
+                {ledgerModal.order.paymentStatus !== 'CANCELLED' &&
+                  Number(ledgerModal.order.outstandingBalance ?? Number(ledgerModal.order.finalPayableAmount ?? ledgerModal.order.amount ?? 0) - Number(ledgerModal.order.netReceivedAmount ?? 0)) > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenRequestPaymentModal(ledgerModal.order)}
+                        className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-lg font-bold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <QrCode className="w-3.5 h-3.5" />
+                        <span>Request Balance / Installment QR</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleMarkAsPaid(ledgerModal.order.id)}
+                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Record Manual Payment</span>
+                      </button>
+                    </>
+                  )}
+                {!ledgerModal.invoice?.invoiceNumber && ledgerModal.order.paymentStatus !== 'CANCELLED' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAmendModal({
+                        order: ledgerModal.order,
+                        newTotal: Number(ledgerModal.order.finalPayableAmount ?? ledgerModal.order.amount ?? 0).toFixed(2),
+                        reason: '',
+                        submitting: false,
+                        error: null
+                      })
+                    }
+                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded-lg font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Scale className="w-3.5 h-3.5" />
+                    <span>Amend Order Total</span>
+                  </button>
+                )}
+                {ledgerModal.invoice?.id && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleDownloadAuthenticatedPdf(
+                        `/api/admin/invoices/${encodeURIComponent(ledgerModal.invoice!.id)}/pdf`,
+                        `${(ledgerModal.invoice!.invoiceNumber || ledgerModal.order.id).replace(/\//g, '_')}.pdf`
+                      )
+                    }
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download Final Invoice ({ledgerModal.invoice.invoiceNumber})</span>
+                  </button>
+                )}
+              </div>
+
+              {ledgerModal.error && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl font-semibold">{ledgerModal.error}</div>
+              )}
+
+              {ledgerModal.loading ? (
+                <div className="p-8 text-center text-slate-500">Loading payment ledger...</div>
+              ) : ledgerModal.payments.length === 0 ? (
+                <div className="p-8 text-center text-slate-500 border border-dashed border-slate-300 rounded-xl">
+                  No payment attempts recorded yet for this custom order.
+                </div>
+              ) : (
+                <div className="border border-slate-200 rounded-xl overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase text-slate-600 font-bold">
+                      <tr>
+                        <th className="p-2.5">Date</th>
+                        <th className="p-2.5">Purpose</th>
+                        <th className="p-2.5">Provider / Method</th>
+                        <th className="p-2.5">Reference / Receipt</th>
+                        <th className="p-2.5 text-right">Requested</th>
+                        <th className="p-2.5 text-right">Received</th>
+                        <th className="p-2.5 text-right">Refunded</th>
+                        <th className="p-2.5">Status</th>
+                        <th className="p-2.5 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {ledgerModal.payments.map((p) => {
+                        const refundable = Math.max(0, Number(p.receivedAmount || 0) - Number(p.refundedAmount || 0));
+                        const canRefund = (p.status === 'SUCCESS' || p.status === 'PARTIALLY_REFUNDED') && refundable > 0;
+                        return (
+                          <tr key={p.id} className="hover:bg-slate-50">
+                            <td className="p-2.5 whitespace-nowrap text-slate-600">
+                              {new Date(p.paidAt || p.createdAt).toLocaleString('en-IN', {
+                                day: '2-digit',
+                                month: 'short',
+                                year: 'numeric',
+                                hour: '2-digit',
+                                minute: '2-digit'
+                              })}
+                            </td>
+                            <td className="p-2.5 font-bold text-slate-800">{p.purpose}</td>
+                            <td className="p-2.5">
+                              <div className="font-semibold">{p.paymentProvider}</div>
+                              <div className="text-[10px] text-slate-500">{p.paymentMethod || '—'}</div>
+                            </td>
+                            <td className="p-2.5 font-mono text-[10px]">
+                              <div>{p.cashfreePaymentId || p.transactionReference || p.cashfreeOrderId || '—'}</div>
+                              {p.receiptNumber && (
+                                <div className="text-indigo-700 font-bold">{p.receiptNumber}</div>
+                              )}
+                            </td>
+                            <td className="p-2.5 text-right font-mono">{formatInr(p.requestedAmount)}</td>
+                            <td className="p-2.5 text-right font-mono font-bold text-emerald-700">{formatInr(p.receivedAmount)}</td>
+                            <td className="p-2.5 text-right font-mono text-purple-700">{formatInr(p.refundedAmount || 0)}</td>
+                            <td className="p-2.5">
+                              <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold border ${
+                                p.status === 'SUCCESS'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : p.status === 'PENDING' || p.status === 'CREATED'
+                                    ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                    : p.status === 'PARTIALLY_REFUNDED' || p.status === 'REFUNDED'
+                                      ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                      : 'bg-rose-50 text-rose-700 border-rose-200'
+                              }`}>
+                                {p.status}
+                              </span>
+                            </td>
+                            <td className="p-2.5 text-right whitespace-nowrap space-x-1">
+                              {p.receiptNumber && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleDownloadAuthenticatedPdf(
+                                      `/api/admin/custom-orders/${encodeURIComponent(ledgerModal.order.id)}/payments/${encodeURIComponent(p.id)}/receipt-pdf`,
+                                      `${p.receiptNumber!.replace(/\//g, '_')}.pdf`
+                                    )
+                                  }
+                                  className="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded text-[10px] font-bold cursor-pointer"
+                                >
+                                  Receipt PDF
+                                </button>
+                              )}
+                              {canRefund && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRefundModal({
+                                      orderId: ledgerModal.order.id,
+                                      payment: p,
+                                      refundAmount: refundable.toFixed(2),
+                                      refundReference: '',
+                                      refundReason: '',
+                                      submitting: false,
+                                      error: null
+                                    })
+                                  }
+                                  className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded text-[10px] font-bold cursor-pointer"
+                                >
+                                  Refund
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* REQUEST BALANCE / INSTALLMENT QR MODAL                                */}
+      {/* ===================================================================== */}
+      {requestPayModal && (
+        <div className="fixed inset-0 z-[76] flex items-center justify-center p-4 bg-slate-900/65 backdrop-blur-xs">
+          <form onSubmit={handleSubmitRequestPayment} className="bg-white border border-slate-200 rounded-2xl w-full max-w-md p-5 space-y-3.5 shadow-2xl">
+            <h3 className="text-sm font-extrabold text-slate-900">Generate Payment QR ({requestPayModal.order.id})</h3>
+            <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+              Deactivates any previous pending link and creates a new <strong>1-hour Cashfree QR</strong> under the same custom order.
+            </p>
+            {requestPayModal.error && (
+              <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5 font-semibold">{requestPayModal.error}</div>
+            )}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Purpose *</label>
+                <select
+                  value={requestPayModal.purpose}
+                  onChange={(e) => setRequestPayModal({ ...requestPayModal, purpose: e.target.value as CustomOrderPaymentPurpose })}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 bg-white font-semibold"
+                >
+                  <option value="BALANCE">Balance Payment</option>
+                  <option value="INSTALLMENT">Installment / Partial</option>
+                  <option value="ADVANCE">Advance Payment</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Amount (₹) *</label>
+                <input
+                  required
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={requestPayModal.amount}
+                  onChange={(e) => setRequestPayModal({ ...requestPayModal, amount: e.target.value })}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 font-mono"
+                />
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={requestPayModal.notifyCustomer}
+                onChange={(e) => setRequestPayModal({ ...requestPayModal, notifyCustomer: e.target.checked })}
+              />
+              <span>Notify customer via Email & SMS/WhatsApp</span>
+            </label>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button type="button" onClick={() => setRequestPayModal(null)} className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" disabled={requestPayModal.submitting} className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold disabled:opacity-50 cursor-pointer">
+                {requestPayModal.submitting ? 'Generating...' : 'Generate 1-Hour QR'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* AUDITED REFUND MODAL                                                  */}
+      {/* ===================================================================== */}
+      {refundModal && (
+        <div className="fixed inset-0 z-[77] flex items-center justify-center p-4 bg-slate-900/65 backdrop-blur-xs">
+          <form onSubmit={handleSubmitRefund} className="bg-white border border-slate-200 rounded-2xl w-full max-w-md p-5 space-y-3.5 shadow-2xl">
+            <h3 className="text-sm font-extrabold text-slate-900">Record Refund ({refundModal.payment.purpose})</h3>
+            <p className="text-[11px] text-purple-900 bg-purple-50 border border-purple-200 rounded-lg p-2.5">
+              Original Received: <strong>{formatInr(refundModal.payment.receivedAmount)}</strong> • Already Refunded: <strong>{formatInr(refundModal.payment.refundedAmount || 0)}</strong>. Payment history is never deleted.
+            </p>
+            {refundModal.error && (
+              <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5 font-semibold">{refundModal.error}</div>
+            )}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Refund Amount (₹) *</label>
+                <input
+                  required
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={refundModal.refundAmount}
+                  onChange={(e) => setRefundModal({ ...refundModal, refundAmount: e.target.value })}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-slate-600 mb-1">Refund Reference *</label>
+                <input
+                  required
+                  minLength={3}
+                  value={refundModal.refundReference}
+                  onChange={(e) => setRefundModal({ ...refundModal, refundReference: e.target.value })}
+                  placeholder="Bank / Cashfree Ref"
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[10px] font-bold text-slate-600 mb-1">Refund Reason *</label>
+              <textarea
+                required
+                minLength={5}
+                rows={2}
+                value={refundModal.refundReason}
+                onChange={(e) => setRefundModal({ ...refundModal, refundReason: e.target.value })}
+                placeholder="e.g., Customer cancelled before manufacturing began"
+                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button type="button" onClick={() => setRefundModal(null)} className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" disabled={refundModal.submitting} className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold disabled:opacity-50 cursor-pointer">
+                {refundModal.submitting ? 'Recording...' : 'Record Refund'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* AMEND ORDER TOTAL MODAL                                               */}
+      {/* ===================================================================== */}
+      {amendModal && (
+        <div className="fixed inset-0 z-[77] flex items-center justify-center p-4 bg-slate-900/65 backdrop-blur-xs">
+          <form onSubmit={handleSubmitAmendTotal} className="bg-white border border-slate-200 rounded-2xl w-full max-w-md p-5 space-y-3.5 shadow-2xl">
+            <h3 className="text-sm font-extrabold text-slate-900">Amend Order Total ({amendModal.order.id})</h3>
+            <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+              Current Total: <strong>{formatInr(amendModal.order.finalPayableAmount ?? amendModal.order.amount)}</strong> • Net Received: <strong>{formatInr(amendModal.order.netReceivedAmount ?? 0)}</strong>. All changes are permanently audited.
+            </p>
+            {amendModal.error && (
+              <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-2.5 font-semibold">{amendModal.error}</div>
+            )}
+            <div>
+              <label className="block text-[10px] font-bold text-slate-600 mb-1">New Total Order Value (₹) *</label>
+              <input
+                required
+                type="number"
+                step="0.01"
+                min="0.01"
+                value={amendModal.newTotal}
+                onChange={(e) => setAmendModal({ ...amendModal, newTotal: e.target.value })}
+                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] font-bold text-slate-600 mb-1">Amendment Reason *</label>
+              <textarea
+                required
+                minLength={5}
+                rows={2}
+                value={amendModal.reason}
+                onChange={(e) => setAmendModal({ ...amendModal, reason: e.target.value })}
+                placeholder="e.g., Added custom resin coating & extra mounting hardware"
+                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button type="button" onClick={() => setAmendModal(null)} className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" disabled={amendModal.submitting} className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold disabled:opacity-50 cursor-pointer">
+                {amendModal.submitting ? 'Updating...' : 'Confirm Amendment'}
               </button>
             </div>
           </form>

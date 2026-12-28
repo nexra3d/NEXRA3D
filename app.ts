@@ -99,8 +99,25 @@ import {
 } from './src/lib/gst.js';
 import {
   sendCustomOrderConfirmationEmail,
-  sendCustomOrderSmsOrWhatsapp
+  sendCustomOrderSmsOrWhatsapp,
+  sendCustomOrderPaymentEventEmail,
+  sendCustomOrderPaymentEventWhatsappOrSms
 } from './src/lib/notifications.js';
+import {
+  calculateAdvanceBreakdown,
+  buildCashfreeAttemptRef,
+  recomputeAndSyncCustomOrderAggregates,
+  settleCustomOrderPaymentAttempt,
+  recordManualCustomOrderPayment,
+  amendCustomOrderTotal,
+  recordCustomOrderPaymentRefund,
+  issuePaymentReceiptForPayment,
+  getCustomOrderReceiptPdfBuffer,
+  buildCustomOrderPaymentSummary,
+  logCustomOrderPaymentAudit,
+  ALLOWED_MANUFACTURING_STATUSES,
+  type CustomOrderPaymentPurpose
+} from './src/lib/customOrderPayments.js';
 import {
   validateGstin,
   validateHsnSacCode,
@@ -141,6 +158,7 @@ import {
   getHsnSummaryReport,
   getB2bB2cReport,
   getMissingHsnClassificationReport,
+  getCustomOrderPaymentLedgerReport,
   exportGstReportCsv,
   exportGstReportExcel
 } from './src/lib/gstReports.js';
@@ -7712,6 +7730,11 @@ app.post(['/api/payments/cashfree/webhook', '/api/webhooks/cashfree'], async (re
       orderEntity?.order_tags?.custom_order_id ||
       data?.link_notes?.custom_order_id ||
       null;
+    const customOrderPaymentIdFromNotes =
+      linkEntity?.link_notes?.custom_order_payment_id ||
+      orderEntity?.order_tags?.custom_order_payment_id ||
+      data?.link_notes?.custom_order_payment_id ||
+      null;
 
     const paymentStatusStr = String(
       paymentEntity?.payment_status ||
@@ -7729,6 +7752,13 @@ app.post(['/api/payments/cashfree/webhook', '/api/webhooks/cashfree'], async (re
       data?.amount ??
       null;
     const paidAmountRupees = paidAmountRaw !== null && paidAmountRaw !== undefined ? Number(paidAmountRaw) : null;
+    const paymentCurrencyRaw =
+      paymentEntity?.payment_currency ||
+      orderEntity?.order_currency ||
+      linkEntity?.link_currency ||
+      data?.currency ||
+      null;
+    const paymentCurrency = paymentCurrencyRaw ? String(paymentCurrencyRaw).trim().toUpperCase() : null;
 
     // Exclude retry timestamp from deterministic digest so Cashfree retries with updated timestamps are deduplicated
     const headerEventId = String(req.headers['x-webhook-id'] || req.body?.event_id || '').trim();
@@ -7784,7 +7814,12 @@ app.post(['/api/payments/cashfree/webhook', '/api/webhooks/cashfree'], async (re
 
               if (order) {
                 matchedOrderId = order.id;
-                if (!isCashfreeAmountMatching(paidAmountRupees, Number(order.totalAmount), true)) {
+                if (paymentCurrency && paymentCurrency !== 'INR') {
+                  processedStatus = 'CURRENCY_MISMATCH';
+                  console.warn(
+                    `[Cashfree Webhook] Order ${order.id} currency mismatch: got ${paymentCurrency}, expected INR`
+                  );
+                } else if (!isCashfreeAmountMatching(paidAmountRupees, Number(order.totalAmount), true)) {
                   processedStatus = 'AMOUNT_MISMATCH';
                   console.warn(
                     `[Cashfree Webhook] Order ${order.id} amount mismatch: got ₹${paidAmountRupees}, expected ₹${order.totalAmount}`
@@ -7825,61 +7860,187 @@ app.post(['/api/payments/cashfree/webhook', '/api/webhooks/cashfree'], async (re
             });
           }
 
-          if (cfOrderId || cfLinkId || cfLinkNumericId || customOrderIdFromNotes) {
-            const customOrder = await (prisma as any).customOrder.findFirst({
-              where: {
-                OR: [
-                  ...(cfOrderId ? [{ cashfreeOrderId: cfOrderId }, { razorpayOrderId: cfOrderId }, { razorpayQrId: cfOrderId }] : []),
-                  ...(cfLinkId ? [{ cashfreeLinkId: cfLinkId }, { razorpayQrId: cfLinkId }, { razorpayOrderId: cfLinkId }] : []),
-                  ...(cfLinkNumericId ? [{ cashfreeOrderId: cfLinkNumericId }, { razorpayOrderId: cfLinkNumericId }] : []),
-                  ...(customOrderIdFromNotes ? [{ id: customOrderIdFromNotes }] : [])
-                ]
-              }
-            });
-            if (customOrder) {
-              await withKeyLock(`custom_pay_${customOrder.id}`, async () => {
-                matchedCustomOrderId = customOrder.id;
-                const expectedCustomAmount = Number(customOrder.finalPayableAmount ?? customOrder.amount ?? 0);
-                if (!isCashfreeAmountMatching(paidAmountRupees, expectedCustomAmount, true)) {
+          if (cfOrderId || cfLinkId || cfLinkNumericId || customOrderIdFromNotes || customOrderPaymentIdFromNotes) {
+            // 1. Resolve specific CustomOrderPayment ledger attempt first (multi-payment safe)
+            const matchedAttempt = await (prisma as any).customOrderPayment
+              .findFirst({
+                where: {
+                  OR: [
+                    ...(customOrderPaymentIdFromNotes ? [{ id: String(customOrderPaymentIdFromNotes) }] : []),
+                    ...(cfOrderId ? [{ cashfreeOrderId: cfOrderId }] : []),
+                    ...(cfLinkId ? [{ cashfreeLinkId: cfLinkId }] : []),
+                    ...(cfLinkNumericId ? [{ cashfreeOrderId: cfLinkNumericId }] : [])
+                  ]
+                }
+              })
+              .catch(() => null);
+
+            if (matchedAttempt) {
+              const parentOrderId = matchedAttempt.customOrderId;
+              await withKeyLock(`custom_pay_${parentOrderId}`, async () => {
+                matchedCustomOrderId = parentOrderId;
+                const expectedAttemptAmount = Number(matchedAttempt.requestedAmount || 0);
+                const expectedCurrency = String(matchedAttempt.currency || 'INR').trim().toUpperCase();
+                const amountVal = paidAmountRupees != null ? paidAmountRupees : expectedAttemptAmount;
+                if (paymentCurrency && paymentCurrency !== expectedCurrency) {
+                  processedStatus = 'CURRENCY_MISMATCH';
+                  console.warn(
+                    `[Cashfree Webhook] Payment attempt ${matchedAttempt.id} currency mismatch: got ${paymentCurrency}, expected ${expectedCurrency}`
+                  );
+                } else if (paidAmountRupees != null && !isCashfreeAmountMatching(paidAmountRupees, expectedAttemptAmount, true)) {
                   processedStatus = 'AMOUNT_MISMATCH';
                   console.warn(
-                    `[Cashfree Webhook] CustomOrder ${customOrder.id} amount mismatch: got ₹${paidAmountRupees}, expected ₹${expectedCustomAmount}`
+                    `[Cashfree Webhook] Payment attempt ${matchedAttempt.id} amount mismatch: got ₹${paidAmountRupees}, expected ₹${expectedAttemptAmount}`
                   );
-                } else if (customOrder.paymentStatus !== 'PAID') {
-                  await (prisma as any).customOrder.updateMany({
-                    where: { id: customOrder.id, paymentStatus: { not: 'PAID' } },
-                    data: {
-                      paymentStatus: 'PAID',
-                      paidAt: new Date(),
-                      cashfreePaymentId: cfPaymentId || customOrder.cashfreePaymentId || null,
-                      cashfreeOrderId: cfOrderId || customOrder.cashfreeOrderId || null,
-                      updatedAt: new Date()
+                } else {
+                  const settleRes = await settleCustomOrderPaymentAttempt({
+                    paymentId: matchedAttempt.id,
+                    customOrderId: parentOrderId,
+                    receivedAmount: amountVal,
+                    cashfreePaymentId: cfPaymentId,
+                    paymentMethod: paymentEntity?.payment_method
+                      ? (typeof paymentEntity.payment_method === 'string'
+                          ? paymentEntity.payment_method
+                          : Object.keys(paymentEntity.payment_method)[0] || 'CASHFREE')
+                      : 'CASHFREE',
+                    verificationSource: 'CASHFREE_VERIFIED',
+                    transactionReference: cfPaymentId || cfOrderId || cfLinkId,
+                    verifiedAt: paymentEntity?.payment_time ? new Date(paymentEntity.payment_time) : new Date(),
+                    webhookEventKey: eventKey,
+                    rawPayloadJson: req.body
+                  });
+
+                  if (settleRes.settled) {
+                    const updatedOrder = settleRes.order;
+                    const updatedPayment = settleRes.payment;
+                    const receiptBuf = await getCustomOrderReceiptPdfBuffer(updatedPayment).catch(() => null);
+                    const notifEvent = settleRes.isOrderFullyPaid
+                      ? 'FULL_PAYMENT_RECEIVED'
+                      : String(updatedPayment?.purpose || '').toUpperCase() === 'ADVANCE'
+                      ? 'ADVANCE_RECEIVED'
+                      : 'INSTALLMENT_RECEIVED';
+
+                    sendCustomOrderPaymentEventEmail({
+                      eventType: notifEvent,
+                      order: updatedOrder,
+                      payment: updatedPayment,
+                      receiptBuffer: receiptBuf,
+                      publicOrigin: resolvePublicOrigin(req),
+                      idempotencyKey: `notif_${updatedPayment.id}_${notifEvent}`
+                    }).catch(() => {});
+
+                    sendCustomOrderPaymentEventWhatsappOrSms({
+                      eventType: notifEvent,
+                      order: updatedOrder,
+                      payment: updatedPayment,
+                      publicOrigin: resolvePublicOrigin(req),
+                      idempotencyKey: `wa_${updatedPayment.id}_${notifEvent}`
+                    }).catch(() => {});
+
+                    if (settleRes.isOrderFullyPaid) {
+                      enqueueAndAttemptInvoiceJob({
+                        jobType: 'CUSTOM_ORDER_INVOICE',
+                        customOrderId: parentOrderId,
+                        trigger: 'PAYMENT_VERIFIED',
+                        paymentReference: cfPaymentId || cfOrderId || undefined,
+                        publicOrigin: resolvePublicOrigin(req)
+                      }).catch((e) => {
+                        console.error('[Phase 2 Auto-Invoice Enqueue Failed - Webhook CustomOrder]', e?.message || e);
+                      });
                     }
-                  });
-                  console.log(`[Cashfree Webhook] Custom order ${customOrder.id} marked as PAID via ${eventType}`);
-                  enqueueAndAttemptInvoiceJob({
-                    jobType: 'CUSTOM_ORDER_INVOICE',
-                    customOrderId: customOrder.id,
-                    trigger: 'PAYMENT_VERIFIED',
-                    paymentReference: cfPaymentId || cfOrderId || undefined,
-                    publicOrigin: resolvePublicOrigin(req)
-                  }).catch((e) => {
-                    console.error('[Phase 2 Auto-Invoice Enqueue Failed - Webhook CustomOrder]', e?.message || e);
-                  });
+                  }
                 }
+              });
+            } else {
+              // Legacy fallback: match directly on CustomOrder (for pre-migration links)
+              const customOrder = await (prisma as any).customOrder.findFirst({
+                where: {
+                  OR: [
+                    ...(cfOrderId ? [{ cashfreeOrderId: cfOrderId }, { razorpayOrderId: cfOrderId }, { razorpayQrId: cfOrderId }] : []),
+                    ...(cfLinkId ? [{ cashfreeLinkId: cfLinkId }, { razorpayQrId: cfLinkId }, { razorpayOrderId: cfLinkId }] : []),
+                    ...(cfLinkNumericId ? [{ cashfreeOrderId: cfLinkNumericId }, { razorpayOrderId: cfLinkNumericId }] : []),
+                    ...(customOrderIdFromNotes ? [{ id: customOrderIdFromNotes }] : [])
+                  ]
+                }
+              });
+              if (customOrder) {
+                await withKeyLock(`custom_pay_${customOrder.id}`, async () => {
+                  matchedCustomOrderId = customOrder.id;
+                  const expectedCustomAmount = Number(customOrder.finalPayableAmount ?? customOrder.amount ?? 0);
+                  if (!isCashfreeAmountMatching(paidAmountRupees, expectedCustomAmount, true)) {
+                    processedStatus = 'AMOUNT_MISMATCH';
+                    console.warn(
+                      `[Cashfree Webhook] CustomOrder ${customOrder.id} amount mismatch: got ₹${paidAmountRupees}, expected ₹${expectedCustomAmount}`
+                    );
+                  } else if (customOrder.paymentStatus !== 'PAID') {
+                    await (prisma as any).customOrder.updateMany({
+                      where: { id: customOrder.id, paymentStatus: { not: 'PAID' } },
+                      data: {
+                        paymentStatus: 'PAID',
+                        paidAt: new Date(),
+                        fullyPaidAt: new Date(),
+                        totalReceivedAmount: expectedCustomAmount,
+                        netReceivedAmount: expectedCustomAmount,
+                        outstandingBalance: 0,
+                        cashfreePaymentId: cfPaymentId || customOrder.cashfreePaymentId || null,
+                        cashfreeOrderId: cfOrderId || customOrder.cashfreeOrderId || null,
+                        updatedAt: new Date()
+                      }
+                    });
+                    console.log(`[Cashfree Webhook] Custom order ${customOrder.id} marked as PAID via ${eventType}`);
+                    enqueueAndAttemptInvoiceJob({
+                      jobType: 'CUSTOM_ORDER_INVOICE',
+                      customOrderId: customOrder.id,
+                      trigger: 'PAYMENT_VERIFIED',
+                      paymentReference: cfPaymentId || cfOrderId || undefined,
+                      publicOrigin: resolvePublicOrigin(req)
+                    }).catch((e) => {
+                      console.error('[Phase 2 Auto-Invoice Enqueue Failed - Webhook CustomOrder]', e?.message || e);
+                    });
+                  }
+                });
+              }
+            }
+          }
+        } else if (eventType.includes('PAYMENT_FAILED')) {
+          if (cfOrderId) {
+            const order = await prisma.order.findFirst({
+              where: { razorpayOrderId: cfOrderId }
+            });
+            if (order && order.paymentStatus !== 'PAID') {
+              matchedOrderId = order.id;
+              await prisma.order.updateMany({
+                where: { id: order.id, paymentStatus: { not: 'PAID' } },
+                data: { paymentStatus: 'FAILED' }
               });
             }
           }
-        } else if (eventType.includes('PAYMENT_FAILED') && cfOrderId) {
-          const order = await prisma.order.findFirst({
-            where: { razorpayOrderId: cfOrderId }
-          });
-          if (order && order.paymentStatus !== 'PAID') {
-            matchedOrderId = order.id;
-            await prisma.order.updateMany({
-              where: { id: order.id, paymentStatus: { not: 'PAID' } },
-              data: { paymentStatus: 'FAILED' }
-            });
+          // Record FAILED on specific CustomOrderPayment attempt ONLY (never cancel parent order or erase prior payments)
+          if (cfOrderId || cfLinkId || customOrderPaymentIdFromNotes) {
+            const failedAttempt = await (prisma as any).customOrderPayment
+              .findFirst({
+                where: {
+                  OR: [
+                    ...(customOrderPaymentIdFromNotes ? [{ id: String(customOrderPaymentIdFromNotes) }] : []),
+                    ...(cfOrderId ? [{ cashfreeOrderId: cfOrderId }] : []),
+                    ...(cfLinkId ? [{ cashfreeLinkId: cfLinkId }] : [])
+                  ]
+                }
+              })
+              .catch(() => null);
+            if (failedAttempt && failedAttempt.status !== 'SUCCESS') {
+              matchedCustomOrderId = failedAttempt.customOrderId;
+              await (prisma as any).customOrderPayment.updateMany({
+                where: { id: failedAttempt.id, status: { not: 'SUCCESS' } },
+                data: {
+                  status: 'FAILED',
+                  webhookEventKey: eventKey,
+                  rawPayloadJson: req.body,
+                  updatedAt: new Date()
+                }
+              });
+              await recomputeAndSyncCustomOrderAggregates(failedAttempt.customOrderId);
+            }
           }
         }
 
@@ -8774,9 +8935,52 @@ export function resolvePublicOrigin(req: Request): string {
   return (process.env.APP_URL || process.env.FRONTEND_URL || '').replace(/\/$/, '');
 }
 
-// Auto-reconcile custom orders with Cashfree to automatically update payment status when customer pays
+// Auto-reconcile custom orders & individual payment attempts with Cashfree
 export async function autoReconcilePendingCustomOrders(): Promise<void> {
   try {
+    // 1. Reconcile active/expired ledger attempts (supports advance, balance, and delayed payments)
+    const pendingAttempts = await (prisma as any).customOrderPayment
+      .findMany({
+        where: {
+          status: { in: ['CREATED', 'PENDING', 'EXPIRED'] },
+          paymentProvider: 'CASHFREE',
+          isSimulated: false
+        },
+        take: 25,
+        orderBy: { createdAt: 'desc' }
+      })
+      .catch(() => []);
+
+    for (const att of pendingAttempts || []) {
+      if (!att.cashfreeLinkId && !att.cashfreeOrderId) continue;
+      try {
+        const check = await checkCashfreeCustomOrderPayment(att.cashfreeLinkId, att.cashfreeOrderId);
+        const expected = Number(att.requestedAmount || 0);
+        if (check.isPaid && isCashfreeAmountMatching(check.amount, expected, false)) {
+          const settleRes = await settleCustomOrderPaymentAttempt({
+            paymentId: att.id,
+            customOrderId: att.customOrderId,
+            receivedAmount: check.amount ?? expected,
+            cashfreePaymentId: check.paymentId || null,
+            paymentMethod: check.method || 'CASHFREE',
+            verificationSource: 'CASHFREE_VERIFIED',
+            transactionReference: check.paymentId || att.cashfreeOrderId || att.cashfreeLinkId
+          });
+          if (settleRes.settled && settleRes.isOrderFullyPaid) {
+            enqueueAndAttemptInvoiceJob({
+              jobType: 'CUSTOM_ORDER_INVOICE',
+              customOrderId: att.customOrderId,
+              trigger: 'PAYMENT_VERIFIED',
+              paymentReference: check.paymentId || undefined
+            }).catch(() => {});
+          }
+        }
+      } catch {
+        // ignore transient check error
+      }
+    }
+
+    // 2. Legacy custom orders without ledger rows
     const awaitingOrders = await (prisma as any).customOrder.findMany({
       where: {
         paymentStatus: { in: ['AWAITING_PAYMENT', 'EXPIRED'] },
@@ -8797,6 +9001,11 @@ export async function autoReconcilePendingCustomOrders(): Promise<void> {
       awaitingOrders.map(async (ord: any) => {
         if (isRealCashfreeCustomOrder(ord)) {
           try {
+            const hasLedger = await (prisma as any).customOrderPayment
+              .count({ where: { customOrderId: ord.id } })
+              .catch(() => 0);
+            if (hasLedger > 0) return;
+
             const check = await checkCashfreeCustomOrderPayment(
               ord.cashfreeLinkId || ord.razorpayQrId,
               ord.cashfreeOrderId || ord.razorpayOrderId
@@ -8810,6 +9019,10 @@ export async function autoReconcilePendingCustomOrders(): Promise<void> {
                 data: {
                   paymentStatus: 'PAID',
                   paidAt: ord.paidAt || new Date().toISOString(),
+                  fullyPaidAt: ord.fullyPaidAt || new Date().toISOString(),
+                  totalReceivedAmount: expectedAmount,
+                  netReceivedAmount: expectedAmount,
+                  outstandingBalance: 0,
                   cashfreePaymentId: check.paymentId || ord.cashfreePaymentId || null,
                   updatedAt: new Date().toISOString()
                 }
@@ -8827,14 +9040,50 @@ export async function autoReconcilePendingCustomOrders(): Promise<void> {
   }
 }
 
-// Auto-expire custom orders past validity (only if genuinely unpaid after verifying with Cashfree)
+// Auto-expire individual payment attempts & legacy custom orders past validity.
+// Never cancels or marks PARTIALLY_PAID orders as EXPIRED!
 export async function autoExpirePendingCustomOrders(): Promise<void> {
   try {
+    const now = Date.now();
+    // 1. Expire individual ledger attempts past expiry
+    const activeAttempts = await (prisma as any).customOrderPayment
+      .findMany({
+        where: { status: { in: ['CREATED', 'PENDING'] } }
+      })
+      .catch(() => []);
+    for (const att of activeAttempts || []) {
+      if (att.expiresAt && new Date(att.expiresAt).getTime() <= now) {
+        if (att.paymentProvider === 'CASHFREE' && !att.isSimulated && (att.cashfreeLinkId || att.cashfreeOrderId)) {
+          try {
+            const check = await checkCashfreeCustomOrderPayment(att.cashfreeLinkId, att.cashfreeOrderId);
+            if (check.isPaid && isCashfreeAmountMatching(check.amount, Number(att.requestedAmount || 0), false)) {
+              await settleCustomOrderPaymentAttempt({
+                paymentId: att.id,
+                customOrderId: att.customOrderId,
+                receivedAmount: check.amount ?? Number(att.requestedAmount || 0),
+                cashfreePaymentId: check.paymentId || null,
+                paymentMethod: check.method || 'CASHFREE',
+                verificationSource: 'CASHFREE_VERIFIED'
+              });
+              continue;
+            }
+          } catch {
+            // continue expiring
+          }
+        }
+        await (prisma as any).customOrderPayment.updateMany({
+          where: { id: att.id, status: { in: ['CREATED', 'PENDING'] } },
+          data: { status: 'EXPIRED', updatedAt: new Date() }
+        });
+        await recomputeAndSyncCustomOrderAggregates(att.customOrderId);
+      }
+    }
+
+    // 2. Legacy orders with no prior payments
     const awaitingOrders = await (prisma as any).customOrder.findMany({
       where: { paymentStatus: 'AWAITING_PAYMENT' }
     });
 
-    const now = Date.now();
     const expiredOrders = (awaitingOrders || []).filter(
       (ord: any) => ord?.expiresAt && new Date(ord.expiresAt).getTime() <= now
     );
@@ -8843,6 +9092,10 @@ export async function autoExpirePendingCustomOrders(): Promise<void> {
 
     await Promise.allSettled(
       expiredOrders.map(async (ord: any) => {
+        if (Number(ord.netReceivedAmount || 0) > 0) {
+          await recomputeAndSyncCustomOrderAggregates(ord.id);
+          return;
+        }
         if (isRealCashfreeCustomOrder(ord)) {
           try {
             const check = await checkCashfreeCustomOrderPayment(
@@ -8858,15 +9111,18 @@ export async function autoExpirePendingCustomOrders(): Promise<void> {
                 data: {
                   paymentStatus: 'PAID',
                   paidAt: new Date().toISOString(),
+                  fullyPaidAt: new Date().toISOString(),
+                  totalReceivedAmount: expectedAmount,
+                  netReceivedAmount: expectedAmount,
+                  outstandingBalance: 0,
                   cashfreePaymentId: check.paymentId || ord.cashfreePaymentId || null,
                   updatedAt: new Date().toISOString()
                 }
               });
-              console.log(`[Auto-Expire] Custom order ${ord.id} was paid before expiring; marked as PAID!`);
               return;
             }
           } catch {
-            // continue with expire if check fails
+            // continue with expire
           }
         }
 
@@ -8943,6 +9199,12 @@ app.get('/api/admin/analytics', requireAdminMiddleware, async (req: Request, res
           igstAmount: true,
           totalGstAmount: true,
           paymentStatus: true,
+          paymentCollectionType: true,
+          requestedAdvanceAmount: true,
+          totalReceivedAmount: true,
+          totalRefundedAmount: true,
+          netReceivedAmount: true,
+          outstandingBalance: true,
           createdAt: true
         }
       }),
@@ -8955,15 +9217,16 @@ app.get('/api/admin/analytics', requireAdminMiddleware, async (req: Request, res
     const totalRevenue = orders.reduce((sum, o) => sum + Number(o.totalAmount || 0), 0);
     const averageOrderValue = totalOrders > 0 ? Math.round(totalRevenue / totalOrders) : 0;
 
-    // Custom Orders (QR) Analytics - Kept strictly separate from Direct Orders
+    // Custom Orders Analytics — distinctly separates booked value, advances, total collections, receivables & GST invoiced
     const totalCustomOrders = customOrders.length;
     const paidCustomOrders = customOrders.filter((co: any) => co.paymentStatus === 'PAID');
+    const partiallyPaidCustomOrders = customOrders.filter((co: any) => co.paymentStatus === 'PARTIALLY_PAID');
     const awaitingCustomOrders = customOrders.filter((co: any) => co.paymentStatus === 'AWAITING_PAYMENT');
     const customOrdersPaidCount = paidCustomOrders.length;
+    const customOrdersPartiallyPaidCount = partiallyPaidCustomOrders.length;
     const customOrdersAwaitingCount = awaitingCustomOrders.length;
     const customOrdersCancelledCount = customOrders.filter((co: any) => co.paymentStatus === 'CANCELLED' || co.paymentStatus === 'EXPIRED').length;
 
-    // Exact paise sums across paid custom orders (unpaid/expired/cancelled excluded from collected metrics)
     let productRevPaise = 0;
     let shippingRevPaise = 0;
     let gstRevPaise = 0;
@@ -8971,41 +9234,68 @@ app.get('/api/admin/analytics', requireAdminMiddleware, async (req: Request, res
     let sgstRevPaise = 0;
     let igstRevPaise = 0;
     let totalCollectedPaise = 0;
+    let totalBookedPaise = 0;
+    let totalRefundedPaise = 0;
+    let totalOutstandingPaise = 0;
+    let advanceCollectedPaise = 0;
 
-    for (const co of paidCustomOrders) {
-      const totalPaise = rupeesToPaise(co.finalPayableAmount ?? co.amount ?? 0);
-      const shipPaise = rupeesToPaise(co.deliveryCharges ?? 0);
-      const gstPaise = rupeesToPaise(co.totalGstAmount ?? 0);
-      const cgstPaise = rupeesToPaise(co.cgstAmount ?? 0);
-      const sgstPaise = rupeesToPaise(co.sgstAmount ?? 0);
-      const igstPaise = rupeesToPaise(co.igstAmount ?? 0);
-      const prodPaise = Math.max(0, totalPaise - shipPaise - gstPaise);
-
-      totalCollectedPaise += totalPaise;
-      shippingRevPaise += shipPaise;
-      gstRevPaise += gstPaise;
-      cgstRevPaise += cgstPaise;
-      sgstRevPaise += sgstPaise;
-      igstRevPaise += igstPaise;
-      productRevPaise += prodPaise;
+    const allCoPayments: any[] = await (prisma as any).customOrderPayment
+      .findMany({ where: { status: 'SUCCESS' } })
+      .catch(() => []);
+    for (const p of allCoPayments) {
+      if (String(p.purpose || '').toUpperCase() === 'ADVANCE') {
+        advanceCollectedPaise += Math.max(0, rupeesToPaise(p.receivedAmount || 0) - rupeesToPaise(p.refundAmount || 0));
+      }
     }
 
-    const pendingPaymentsPaise = awaitingCustomOrders.reduce(
-      (sum: number, co: any) => sum + rupeesToPaise(co.finalPayableAmount ?? co.amount ?? 0),
-      0
-    );
+    for (const co of customOrders) {
+      const totalPaise = rupeesToPaise(co.finalPayableAmount ?? co.amount ?? 0);
+      if (co.paymentStatus !== 'CANCELLED') {
+        totalBookedPaise += totalPaise;
+      }
+      totalRefundedPaise += rupeesToPaise(co.totalRefundedAmount ?? 0);
+
+      if (co.paymentStatus === 'PAID') {
+        const shipPaise = rupeesToPaise(co.deliveryCharges ?? 0);
+        const gstPaise = rupeesToPaise(co.totalGstAmount ?? 0);
+        const cgstPaise = rupeesToPaise(co.cgstAmount ?? 0);
+        const sgstPaise = rupeesToPaise(co.sgstAmount ?? 0);
+        const igstPaise = rupeesToPaise(co.igstAmount ?? 0);
+        const prodPaise = Math.max(0, totalPaise - shipPaise - gstPaise);
+        totalCollectedPaise += co.netReceivedAmount != null ? rupeesToPaise(co.netReceivedAmount) : totalPaise;
+        shippingRevPaise += shipPaise;
+        gstRevPaise += gstPaise;
+        cgstRevPaise += cgstPaise;
+        sgstRevPaise += sgstPaise;
+        igstRevPaise += igstPaise;
+        productRevPaise += prodPaise;
+      } else if (co.paymentStatus === 'PARTIALLY_PAID' || co.paymentStatus === 'PARTIALLY_REFUNDED') {
+        const netP = rupeesToPaise(co.netReceivedAmount ?? 0);
+        totalCollectedPaise += netP;
+        const outP = co.outstandingBalance != null ? rupeesToPaise(co.outstandingBalance) : Math.max(0, totalPaise - netP);
+        totalOutstandingPaise += outP;
+      } else if (co.paymentStatus === 'AWAITING_PAYMENT' || co.paymentStatus === 'EXPIRED') {
+        const outP = co.outstandingBalance != null ? rupeesToPaise(co.outstandingBalance) : totalPaise;
+        totalOutstandingPaise += outP;
+      }
+    }
 
     const customOrdersRevenue = totalCollectedPaise / 100;
     const customOrdersBreakdown = {
+      totalCustomOrderValue: totalBookedPaise / 100,
       productRevenue: productRevPaise / 100,
       shippingCollected: shippingRevPaise / 100,
       gstCollected: gstRevPaise / 100,
       cgstCollected: cgstRevPaise / 100,
       sgstCollected: sgstRevPaise / 100,
       igstCollected: igstRevPaise / 100,
+      advancePaymentsReceived: advanceCollectedPaise / 100,
       totalCollected: totalCollectedPaise / 100,
-      pendingPaymentsAmount: pendingPaymentsPaise / 100,
+      totalRefunded: totalRefundedPaise / 100,
+      outstandingBalance: totalOutstandingPaise / 100,
+      pendingPaymentsAmount: totalOutstandingPaise / 100,
       pendingPaymentsCount: customOrdersAwaitingCount,
+      partiallyPaidOrdersCount: customOrdersPartiallyPaidCount,
       successfulPaymentsCount: customOrdersPaidCount
     };
 
@@ -9948,6 +10238,19 @@ app.get('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request,
       (prisma as any).customOrder.count(),
       (prisma as any).customOrder.findMany({
         where: whereClause,
+        include: {
+          payments: true,
+          invoice: {
+            select: {
+              id: true,
+              invoiceNumber: true,
+              invoiceType: true,
+              status: true,
+              issueDate: true,
+              totalAmount: true
+            }
+          }
+        },
         orderBy: [
           { createdAt: 'desc' },
           { id: 'desc' }
@@ -9957,7 +10260,10 @@ app.get('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request,
       })
     ]);
 
-    let orders = initialOrders || [];
+    let orders = (initialOrders || []).map((o: any) => ({
+      ...o,
+      paymentSummary: buildCustomOrderPaymentSummary(o, o.payments || [])
+    }));
     const hasMore = !isAll && orders.length > limit;
     if (hasMore) {
       orders = orders.slice(0, limit);
@@ -10214,6 +10520,19 @@ app.post('/api/admin/custom-orders/preview', requireAdminMiddleware, async (req:
       defaultPricingMode: gstMode
     });
 
+    let advanceBreakdown: any;
+    try {
+      advanceBreakdown = calculateAdvanceBreakdown({
+        finalPayableAmount: gstBreakdown.finalPayableAmount,
+        paymentCollectionType: body.paymentCollectionType,
+        advanceType: body.advanceType,
+        advancePercentage: body.advancePercentage,
+        fixedAdvanceAmount: body.fixedAdvanceAmount ?? body.requestedAdvanceAmount
+      });
+    } catch (advErr: any) {
+      return res.status(400).json({ error: advErr?.message || 'Invalid advance payment configuration.' });
+    }
+
     const previewData = {
       customerName,
       phone: cleanPhone,
@@ -10257,6 +10576,12 @@ app.post('/api/admin/custom-orders/preview', requireAdminMiddleware, async (req:
       totalGstAmount: gstBreakdown.totalGstAmount,
       deliveryGstAmount: gstBreakdown.deliveryGstAmount,
       finalPayableAmount: gstBreakdown.finalPayableAmount,
+      paymentCollectionType: advanceBreakdown.paymentCollectionType,
+      advanceType: advanceBreakdown.advanceType,
+      advancePercentage: advanceBreakdown.advancePercentage,
+      requestedAdvanceAmount: advanceBreakdown.requestedAdvanceAmount,
+      initialPayableAmount: advanceBreakdown.initialPayableAmount,
+      remainingBalanceAmount: advanceBreakdown.remainingBalanceAmount,
       validityMinutes: CUSTOM_ORDER_QR_VALIDITY_MINUTES
     };
 
@@ -10694,6 +11019,33 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
       };
     }
 
+    let createAdvanceBreakdown: any;
+    try {
+      createAdvanceBreakdown = calculateAdvanceBreakdown({
+        finalPayableAmount: finalAmountNum,
+        paymentCollectionType: body.paymentCollectionType,
+        advanceType: body.advanceType,
+        advancePercentage: body.advancePercentage,
+        fixedAdvanceAmount: body.fixedAdvanceAmount ?? body.requestedAdvanceAmount
+      });
+    } catch (advErr: any) {
+      return res.status(400).json({ error: advErr?.message || 'Invalid advance payment settings.' });
+    }
+
+    createPayloadFields = {
+      ...createPayloadFields,
+      paymentCollectionType: createAdvanceBreakdown.paymentCollectionType,
+      advanceType: createAdvanceBreakdown.advanceType,
+      advancePercentage: createAdvanceBreakdown.advancePercentage,
+      requestedAdvanceAmount: createAdvanceBreakdown.requestedAdvanceAmount,
+      totalReceivedAmount: 0,
+      totalRefundedAmount: 0,
+      netReceivedAmount: 0,
+      outstandingBalance: finalAmountNum,
+      overpaymentAmount: 0,
+      manufacturingStatus: 'NOT_STARTED'
+    };
+
     const submissionIdempotencyKey = !body.forceNew
       ? String(body.idempotencyKey || (previewApprovalHash ? `preview:${String(previewApprovalHash)}` : '')).trim() || null
       : body.idempotencyKey
@@ -10831,21 +11183,62 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
         return res.status(500).json({ error: 'Could not allocate unique custom order ID after retries.' });
       }
 
-      // Generate Dynamic Cashfree Payment Link / Dynamic UPI QR Code ONLY by the winning DB claimer
+      // Generate Dynamic Cashfree Payment Link / QR for initialPayableAmount (ADVANCE or FULL)
+      const initialPurpose: CustomOrderPaymentPurpose =
+        createAdvanceBreakdown.paymentCollectionType === 'ADVANCE' ? 'ADVANCE' : 'FULL';
+      const initialPayableAmt = Number(createAdvanceBreakdown.initialPayableAmount);
+      const attemptRef = buildCashfreeAttemptRef(orderDbId, initialPurpose, 1);
+
+      let paymentAttemptRow: any = null;
       let qrResult: any;
       try {
+        paymentAttemptRow = await (prisma as any).customOrderPayment.create({
+          data: {
+            customOrderId: orderDbId,
+            purpose: initialPurpose,
+            requestedAmount: initialPayableAmt,
+            receivedAmount: 0,
+            currency: 'INR',
+            paymentProvider: 'CASHFREE',
+            status: 'CREATED',
+            idempotencyKey: submissionIdempotencyKey ? `att_${submissionIdempotencyKey}` : `att_${attemptRef}`
+          }
+        });
+
         qrResult = await generateCashfreeCustomOrderQr({
           orderDbId,
           customerName: customerName.trim(),
           phone: cleanPhone,
           email: cleanEmail,
-          description: description ? String(description).trim() : (customOrderName ? String(customOrderName).trim() : null),
-          amount: finalAmountNum,
+          description: description
+            ? `${String(description).trim()}${initialPurpose === 'ADVANCE' ? ' (Advance)' : ''}`
+            : `${customOrderName ? String(customOrderName).trim() : orderDbId}${initialPurpose === 'ADVANCE' ? ' (Advance)' : ''}`,
+          amount: initialPayableAmt,
           deliveryType: normalizedDeliveryType,
           validityMinutes: chosenValidityMinutes,
-          publicOrigin
+          publicOrigin,
+          paymentAttemptId: paymentAttemptRow.id,
+          paymentPurpose: initialPurpose,
+          attemptRef
+        });
+
+        paymentAttemptRow = await (prisma as any).customOrderPayment.update({
+          where: { id: paymentAttemptRow.id },
+          data: {
+            status: 'PENDING',
+            cashfreeOrderId: qrResult.orderId,
+            cashfreeLinkId: qrResult.qrOrLinkId,
+            qrImageUrl: qrResult.qrImageUrl,
+            paymentLink: qrResult.paymentLink,
+            isSimulated: qrResult.isSimulated,
+            qrGeneratedAt: new Date(),
+            expiresAt: qrResult.expiresAt
+          }
         });
       } catch (qrErr) {
+        if (paymentAttemptRow?.id) {
+          await (prisma as any).customOrderPayment.deleteMany({ where: { id: paymentAttemptRow.id } }).catch(() => {});
+        }
         await (prisma as any).customOrder.deleteMany({
           where: { id: orderDbId, paymentStatus: 'PENDING_QR' }
         }).catch(() => {});
@@ -10870,11 +11263,18 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
 
       let notificationResults: { email: any; sms: any } = { email: null, sms: null };
 
-      // Automatically dispatch Customer Email & SMS/WhatsApp notifications once on QR generation;
-      // retain order & QR even if either notification fails.
       if (sendNotifications !== false) {
+        const isAdv = initialPurpose === 'ADVANCE';
         const [emailRes, smsRes] = await Promise.all([
-          sendCustomOrderConfirmationEmail(customOrder, publicOrigin).catch((e: any) => ({
+          (isAdv
+            ? sendCustomOrderPaymentEventEmail({
+                eventType: 'ADVANCE_REQUESTED',
+                order: customOrder,
+                payment: paymentAttemptRow,
+                publicOrigin
+              })
+            : sendCustomOrderConfirmationEmail(customOrder, publicOrigin)
+          ).catch((e: any) => ({
             success: false,
             status: 'FAILED' as const,
             provider: 'Resend',
@@ -10882,7 +11282,15 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
             sentAt: undefined as string | undefined,
             error: e?.message || 'Email dispatch error'
           })),
-          sendCustomOrderSmsOrWhatsapp(customOrder, publicOrigin).catch((e: any) => ({
+          (isAdv
+            ? sendCustomOrderPaymentEventWhatsappOrSms({
+                eventType: 'ADVANCE_REQUESTED',
+                order: customOrder,
+                payment: paymentAttemptRow,
+                publicOrigin
+              })
+            : sendCustomOrderSmsOrWhatsapp(customOrder, publicOrigin)
+          ).catch((e: any) => ({
             success: false,
             status: 'FAILED' as const,
             provider: 'SMS/WhatsApp',
@@ -10916,13 +11324,19 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
       }
 
       const validityText = `${chosenValidityMinutes}m (1 hour) validity`;
+      const enrichedOrder = {
+        ...customOrder,
+        payments: [paymentAttemptRow],
+        paymentSummary: buildCustomOrderPaymentSummary(customOrder, [paymentAttemptRow])
+      };
 
       return res.status(201).json({
-        customOrder,
+        customOrder: enrichedOrder,
+        paymentAttempt: paymentAttemptRow,
         notifications: notificationResults,
         message: qrResult.isSimulated
-          ? `Custom order created with test preview QR (Cashfree keys not configured, ${validityText}).`
-          : `Custom order created and Cashfree QR / Payment Link activated (${validityText}).`
+          ? `Custom order created (${initialPurpose} ₹${initialPayableAmt.toFixed(2)}) with test preview QR (Cashfree keys not configured, ${validityText}).`
+          : `Custom order created and Cashfree ${initialPurpose === 'ADVANCE' ? 'Advance' : 'Payment'} QR / Link activated for ₹${initialPayableAmt.toFixed(2)} (${validityText}).`
       });
     });
   } catch (err: any) {
@@ -10935,15 +11349,46 @@ app.post('/api/admin/custom-orders', requireAdminMiddleware, async (req: Request
 app.get('/api/custom-orders/:id/checkout-session', async (req: Request, res: Response) => {
   try {
     const cleanId = String(req.params.id || '').trim();
-    const order = await (prisma as any).customOrder.findUnique({ where: { id: cleanId } });
+    let order = await (prisma as any).customOrder.findUnique({ where: { id: cleanId } });
     if (!order) {
       return res.status(404).json({ error: 'Custom order not found' });
     }
 
-    let currentStatus = String(order.paymentStatus || 'AWAITING_PAYMENT').toUpperCase();
-    let paidAt = order.paidAt || null;
+    let payments: any[] = await (prisma as any).customOrderPayment
+      .findMany({ where: { customOrderId: order.id }, orderBy: { createdAt: 'asc' } })
+      .catch(() => []);
 
-    if (currentStatus !== 'PAID' && isRealCashfreeCustomOrder(order)) {
+    // Reconcile latest active or expired Cashfree attempt before returning session
+    const candidateAttempt = [...payments]
+      .reverse()
+      .find((p) => (p.status === 'CREATED' || p.status === 'PENDING' || p.status === 'EXPIRED') && p.paymentProvider === 'CASHFREE' && !p.isSimulated);
+
+    if (candidateAttempt && (candidateAttempt.cashfreeLinkId || candidateAttempt.cashfreeOrderId)) {
+      const check = await checkCashfreeCustomOrderPayment(candidateAttempt.cashfreeLinkId, candidateAttempt.cashfreeOrderId).catch(() => ({ isPaid: false }));
+      if (check.isPaid && isCashfreeAmountMatching((check as any).amount, Number(candidateAttempt.requestedAmount || 0), false)) {
+        const settleRes = await settleCustomOrderPaymentAttempt({
+          paymentId: candidateAttempt.id,
+          customOrderId: order.id,
+          receivedAmount: (check as any).amount ?? Number(candidateAttempt.requestedAmount || 0),
+          cashfreePaymentId: (check as any).paymentId || null,
+          paymentMethod: (check as any).method || 'CASHFREE',
+          verificationSource: 'CASHFREE_VERIFIED'
+        });
+        order = settleRes.order || order;
+        if (settleRes.isOrderFullyPaid) {
+          enqueueAndAttemptInvoiceJob({
+            jobType: 'CUSTOM_ORDER_INVOICE',
+            customOrderId: order.id,
+            trigger: 'PAYMENT_VERIFIED',
+            paymentReference: (check as any).paymentId || undefined,
+            publicOrigin: resolvePublicOrigin(req)
+          }).catch(() => {});
+        }
+        payments = await (prisma as any).customOrderPayment
+          .findMany({ where: { customOrderId: order.id }, orderBy: { createdAt: 'asc' } })
+          .catch(() => payments);
+      }
+    } else if (payments.length === 0 && order.paymentStatus !== 'PAID' && isRealCashfreeCustomOrder(order)) {
       const check = await checkCashfreeCustomOrderPayment(
         order.cashfreeLinkId || order.razorpayQrId,
         order.cashfreeOrderId || order.razorpayOrderId
@@ -10955,28 +11400,43 @@ app.get('/api/custom-orders/:id/checkout-session', async (req: Request, res: Res
           data: {
             paymentStatus: 'PAID',
             paidAt: order.paidAt || new Date().toISOString(),
+            fullyPaidAt: order.fullyPaidAt || new Date().toISOString(),
+            totalReceivedAmount: expectedAmount,
+            netReceivedAmount: expectedAmount,
+            outstandingBalance: 0,
             cashfreePaymentId: check.paymentId || order.cashfreePaymentId || null,
             updatedAt: new Date().toISOString()
           }
         });
-        currentStatus = 'PAID';
-        paidAt = order.paidAt || new Date().toISOString();
+        order = await (prisma as any).customOrder.findUnique({ where: { id: order.id } });
       }
     }
 
-    if (currentStatus === 'AWAITING_PAYMENT' && order.expiresAt && new Date(order.expiresAt).getTime() <= Date.now()) {
-      currentStatus = 'EXPIRED';
-      await (prisma as any).customOrder.update({
-        where: { id: order.id },
-        data: { paymentStatus: 'EXPIRED', updatedAt: new Date().toISOString() }
-      }).catch(() => {});
+    const summary = buildCustomOrderPaymentSummary(order, payments);
+    let currentStatus = String(order.paymentStatus || 'AWAITING_PAYMENT').toUpperCase();
+    const activeAtt = [...payments]
+      .reverse()
+      .find((p) => (p.status === 'CREATED' || p.status === 'PENDING') && (!p.expiresAt || new Date(p.expiresAt).getTime() > Date.now()));
+
+    if (!activeAtt && currentStatus === 'AWAITING_PAYMENT' && order.expiresAt && new Date(order.expiresAt).getTime() <= Date.now()) {
+      currentStatus = Number(summary.netReceivedAmount || 0) > 0 ? 'PARTIALLY_PAID' : 'EXPIRED';
+      await (prisma as any).customOrder
+        .update({ where: { id: order.id }, data: { paymentStatus: currentStatus, updatedAt: new Date().toISOString() } })
+        .catch(() => {});
     }
 
     const cfg = getCashfreeConfig();
     let paymentSessionId: string | undefined;
-    const cfOrderCandidate = String(order.cashfreeOrderId || order.razorpayOrderId || order.razorpayQrId || '').trim();
+    const cfOrderCandidate = String(
+      (activeAtt && payments.find((p) => p.id === activeAtt.id)?.cashfreeOrderId) ||
+        order.cashfreeOrderId ||
+        order.razorpayOrderId ||
+        order.razorpayQrId ||
+        ''
+    ).trim();
     if (
-      currentStatus === 'AWAITING_PAYMENT' &&
+      currentStatus !== 'PAID' &&
+      currentStatus !== 'CANCELLED' &&
       cfOrderCandidate.startsWith('cf_') &&
       !cfOrderCandidate.startsWith('cf_sim_')
     ) {
@@ -10998,18 +11458,44 @@ app.get('/api/custom-orders/:id/checkout-session', async (req: Request, res: Res
 
     let invoiceNumber: string | null = null;
     let guestInvoiceDownloadUrl: string | null = null;
-    if (currentStatus === 'PAID') {
-      const inv = await (prisma as any).invoice.findUnique({ where: { customOrderId: order.id } }).catch(() => null);
-      if (inv && inv.status !== 'VOID') {
-        invoiceNumber = inv.invoiceNumber;
-        const minted = await issueGuestInvoiceToken(inv.id, { ttlDays: 7, label: 'CUSTOM_PAY_PAGE' }).catch(() => null);
-        if (minted?.rawToken) {
-          guestInvoiceDownloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, resolvePublicOrigin(req));
-        }
+    const inv = await (prisma as any).invoice.findUnique({ where: { customOrderId: order.id } }).catch(() => null);
+    if (inv && inv.status !== 'VOID') {
+      invoiceNumber = inv.invoiceNumber;
+      const minted = await issueGuestInvoiceToken(inv.id, { ttlDays: 7, label: 'CUSTOM_PAY_PAGE' }).catch(() => null);
+      if (minted?.rawToken) {
+        guestInvoiceDownloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, resolvePublicOrigin(req));
       }
     }
 
+    const publicPayments = payments
+      .filter((p) => p.status === 'SUCCESS' || p.status === 'PENDING' || p.status === 'CREATED' || p.status === 'EXPIRED' || p.status === 'FAILED')
+      .map((p) => ({
+        id: p.id,
+        purpose: p.purpose,
+        requestedAmount: Number(p.requestedAmount || 0),
+        receivedAmount: Number(p.receivedAmount || 0),
+        refundAmount: Number(p.refundAmount || 0),
+        status: p.status,
+        paymentMethod: p.paymentMethod || p.paymentProvider || null,
+        paymentProvider: p.paymentProvider || 'CASHFREE',
+        transactionReference: p.transactionReference || p.cashfreePaymentId || null,
+        receiptNumber: p.receiptNumber || null,
+        receiptDownloadUrl:
+          p.status === 'SUCCESS' && p.receiptNumber
+            ? `/api/custom-orders/${encodeURIComponent(order.id)}/payments/${encodeURIComponent(p.id)}/receipt-pdf`
+            : null,
+        verifiedAt: p.verifiedAt || null,
+        expiresAt: p.expiresAt || null,
+        createdAt: p.createdAt || null
+      }));
+
     const firstName = String(order.customerName || 'Customer').trim().split(/\s+/)[0];
+    const payableNow = summary.activePaymentAttempt
+      ? summary.activePaymentAttempt.requestedAmount
+      : summary.outstandingBalance > 0
+      ? summary.outstandingBalance
+      : 0;
+
     return res.json({
       id: order.id,
       customerFirstName: firstName,
@@ -11030,15 +11516,21 @@ app.get('/api/custom-orders/:id/checkout-session', async (req: Request, res: Res
       igstAmount: Number(order.igstAmount ?? 0),
       totalGstAmount: Number(order.totalGstAmount ?? 0),
       deliveryGstAmount: Number(order.deliveryGstAmount ?? 0),
-      finalPayableAmount: Number(order.finalPayableAmount ?? order.amount ?? 0),
-      amount: Number(order.finalPayableAmount ?? order.amount ?? 0),
+      finalPayableAmount: summary.totalOrderAmount,
+      amount: payableNow || summary.totalOrderAmount,
+      payableNowAmount: payableNow,
+      paymentSummary: summary,
+      payments: publicPayments,
+      manufacturingStatus: order.manufacturingStatus || 'NOT_STARTED',
       deliveryType: order.deliveryType,
       delhiveryEstimatedText: order.delhiveryEstimatedText || null,
       paymentStatus: currentStatus,
-      expiresAt: order.expiresAt || null,
-      paidAt,
-      paymentLink: order.paymentLink || null,
-      isSimulated: Boolean(order.isSimulated),
+      expiresAt: summary.activePaymentAttempt?.expiresAt || order.expiresAt || null,
+      paidAt: order.paidAt || null,
+      fullyPaidAt: order.fullyPaidAt || null,
+      paymentLink: summary.activePaymentAttempt?.paymentLink || (currentStatus === 'AWAITING_PAYMENT' ? order.paymentLink : null),
+      qrImageUrl: summary.activePaymentAttempt?.qrImageUrl || (currentStatus === 'AWAITING_PAYMENT' ? order.qrImageUrl : null),
+      isSimulated: Boolean(summary.activePaymentAttempt?.isSimulated ?? order.isSimulated),
       environment: cfg.environment,
       cashfreeOrderId: cfOrderCandidate.startsWith('cf_') ? cfOrderCandidate : null,
       paymentSessionId: paymentSessionId || null,
@@ -11064,7 +11556,62 @@ app.post('/api/custom-orders/:id/verify-payment', async (req: Request, res: Resp
         return res.json({ isPaid: true, paymentStatus: 'PAID', paidAt: order.paidAt, paymentId: order.cashfreePaymentId || null });
       }
 
-      if (isRealCashfreeCustomOrder(order)) {
+      const payments: any[] = await (prisma as any).customOrderPayment
+        .findMany({ where: { customOrderId: order.id }, orderBy: { createdAt: 'desc' } })
+        .catch(() => []);
+      const pendingAttempt = payments.find(
+        (p) => (p.status === 'CREATED' || p.status === 'PENDING' || p.status === 'EXPIRED') && p.paymentProvider === 'CASHFREE' && !p.isSimulated
+      );
+
+      if (pendingAttempt && (pendingAttempt.cashfreeLinkId || pendingAttempt.cashfreeOrderId)) {
+        const check = await checkCashfreeCustomOrderPayment(pendingAttempt.cashfreeLinkId, pendingAttempt.cashfreeOrderId);
+        if (check.isPaid) {
+          const expected = Number(pendingAttempt.requestedAmount || 0);
+          if (!isCashfreeAmountMatching(check.amount, expected, false)) {
+            return res.status(400).json({
+              isPaid: false,
+              error: `Cashfree returned a paid amount (₹${check.amount}) that does not match requested payment amount (₹${expected}).`
+            });
+          }
+          const settleRes = await settleCustomOrderPaymentAttempt({
+            paymentId: pendingAttempt.id,
+            customOrderId: order.id,
+            receivedAmount: check.amount ?? expected,
+            cashfreePaymentId: check.paymentId || null,
+            paymentMethod: check.method || 'CASHFREE',
+            verificationSource: 'CASHFREE_VERIFIED'
+          });
+          let invoiceNumber: string | null = null;
+          let guestInvoiceDownloadUrl: string | null = null;
+          if (settleRes.isOrderFullyPaid) {
+            await enqueueAndAttemptInvoiceJob({
+              jobType: 'CUSTOM_ORDER_INVOICE',
+              customOrderId: order.id,
+              trigger: 'PAYMENT_VERIFIED',
+              paymentReference: check.paymentId || undefined,
+              publicOrigin: resolvePublicOrigin(req)
+            }).catch(() => {});
+            const inv = await (prisma as any).invoice.findUnique({ where: { customOrderId: order.id } }).catch(() => null);
+            if (inv && inv.status !== 'VOID') {
+              invoiceNumber = inv.invoiceNumber;
+              const minted = await issueGuestInvoiceToken(inv.id, { ttlDays: 7, label: 'CUSTOM_PAY_VERIFY' }).catch(() => null);
+              if (minted?.rawToken) {
+                guestInvoiceDownloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, resolvePublicOrigin(req));
+              }
+            }
+          }
+          return res.json({
+            isPaid: settleRes.isOrderFullyPaid,
+            attemptPaid: true,
+            paymentStatus: settleRes.order?.paymentStatus || 'PARTIALLY_PAID',
+            paidAt: settleRes.order?.paidAt || new Date().toISOString(),
+            paymentId: check.paymentId || null,
+            receiptNumber: settleRes.payment?.receiptNumber || null,
+            invoiceNumber,
+            guestInvoiceDownloadUrl
+          });
+        }
+      } else if (isRealCashfreeCustomOrder(order)) {
         const check = await checkCashfreeCustomOrderPayment(
           order.cashfreeLinkId || order.razorpayQrId,
           order.cashfreeOrderId || order.razorpayOrderId
@@ -11077,17 +11624,19 @@ app.post('/api/custom-orders/:id/verify-payment', async (req: Request, res: Resp
               error: `Cashfree returned a paid amount (₹${check.amount}) that does not match order total (₹${expectedAmount}).`
             });
           }
-
           await (prisma as any).customOrder.updateMany({
             where: { id: order.id, paymentStatus: { not: 'PAID' } },
             data: {
               paymentStatus: 'PAID',
               paidAt: order.paidAt || new Date().toISOString(),
+              fullyPaidAt: order.fullyPaidAt || new Date().toISOString(),
+              totalReceivedAmount: expectedAmount,
+              netReceivedAmount: expectedAmount,
+              outstandingBalance: 0,
               cashfreePaymentId: check.paymentId || order.cashfreePaymentId || null,
               updatedAt: new Date().toISOString()
             }
           });
-          const updated = await (prisma as any).customOrder.findUnique({ where: { id: order.id } });
           await enqueueAndAttemptInvoiceJob({
             jobType: 'CUSTOM_ORDER_INVOICE',
             customOrderId: order.id,
@@ -11095,26 +11644,7 @@ app.post('/api/custom-orders/:id/verify-payment', async (req: Request, res: Resp
             paymentReference: check.paymentId || order.cashfreeOrderId || undefined,
             publicOrigin: resolvePublicOrigin(req)
           }).catch(() => {});
-
-          let invoiceNumber: string | null = null;
-          let guestInvoiceDownloadUrl: string | null = null;
-          const inv = await (prisma as any).invoice.findUnique({ where: { customOrderId: order.id } }).catch(() => null);
-          if (inv && inv.status !== 'VOID') {
-            invoiceNumber = inv.invoiceNumber;
-            const minted = await issueGuestInvoiceToken(inv.id, { ttlDays: 7, label: 'CUSTOM_PAY_VERIFY' }).catch(() => null);
-            if (minted?.rawToken) {
-              guestInvoiceDownloadUrl = buildGuestInvoiceDownloadUrl(minted.rawToken, resolvePublicOrigin(req));
-            }
-          }
-
-          return res.json({
-            isPaid: true,
-            paymentStatus: 'PAID',
-            paidAt: updated?.paidAt || new Date().toISOString(),
-            paymentId: check.paymentId || null,
-            invoiceNumber,
-            guestInvoiceDownloadUrl
-          });
+          return res.json({ isPaid: true, paymentStatus: 'PAID', paymentId: check.paymentId || null });
         }
       }
 
@@ -11129,23 +11659,76 @@ app.post('/api/custom-orders/:id/verify-payment', async (req: Request, res: Resp
   }
 });
 
-// 4. Verify status of custom order with Cashfree (Admin)
-// Supports verification even after 1-hour expiry
+// 4. Verify status of custom order / active payment attempt with Cashfree (Admin)
 app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    const requestedPaymentId = req.body?.paymentId ? String(req.body.paymentId).trim() : null;
     return await withKeyLock(`custom_pay_${id}`, async () => {
       const order = await (prisma as any).customOrder.findUnique({ where: { id } });
       if (!order) {
         return res.status(404).json({ error: 'Custom order not found' });
       }
 
-      if (order.paymentStatus === 'PAID') {
-        return res.json({ customOrder: order, message: 'Custom order is already marked as Paid.' });
+      const payments: any[] = await (prisma as any).customOrderPayment
+        .findMany({ where: { customOrderId: id }, orderBy: { createdAt: 'desc' } })
+        .catch(() => []);
+
+      const targetAttempt = requestedPaymentId
+        ? payments.find((p) => p.id === requestedPaymentId)
+        : payments.find((p) => (p.status === 'CREATED' || p.status === 'PENDING' || p.status === 'EXPIRED') && p.paymentProvider === 'CASHFREE' && !p.isSimulated);
+
+      if (targetAttempt && targetAttempt.paymentProvider === 'CASHFREE' && !targetAttempt.isSimulated) {
+        const check = await checkCashfreeCustomOrderPayment(targetAttempt.cashfreeLinkId, targetAttempt.cashfreeOrderId);
+        if (check.isPaid) {
+          const expected = Number(targetAttempt.requestedAmount || 0);
+          if (!isCashfreeAmountMatching(check.amount, expected, false)) {
+            return res.status(400).json({
+              error: `Cashfree returned ₹${check.amount}, which does not match payment attempt amount ₹${expected}.`
+            });
+          }
+          const settleRes = await settleCustomOrderPaymentAttempt({
+            paymentId: targetAttempt.id,
+            customOrderId: id,
+            receivedAmount: check.amount ?? expected,
+            cashfreePaymentId: check.paymentId || null,
+            paymentMethod: check.method || 'CASHFREE',
+            verificationSource: 'CASHFREE_VERIFIED'
+          });
+          if (settleRes.isOrderFullyPaid) {
+            enqueueAndAttemptInvoiceJob({
+              jobType: 'CUSTOM_ORDER_INVOICE',
+              customOrderId: id,
+              trigger: 'PAYMENT_VERIFIED',
+              paymentReference: check.paymentId || undefined,
+              publicOrigin: resolvePublicOrigin(req)
+            }).catch(() => {});
+          }
+          const freshPayments = await (prisma as any).customOrderPayment.findMany({ where: { customOrderId: id }, orderBy: { createdAt: 'asc' } });
+          return res.json({
+            customOrder: {
+              ...settleRes.order,
+              payments: freshPayments,
+              paymentSummary: buildCustomOrderPaymentSummary(settleRes.order, freshPayments)
+            },
+            paymentAttempt: settleRes.payment,
+            message: settleRes.isOrderFullyPaid
+              ? `Payment verified! Order is now FULLY PAID. Final invoice queued ✅`
+              : `${targetAttempt.purpose} payment of ₹${Number(check.amount ?? expected).toFixed(2)} verified! Outstanding balance updated.`
+          });
+        }
+        return res.json({
+          customOrder: { ...order, payments, paymentSummary: buildCustomOrderPaymentSummary(order, payments) },
+          message: 'Payment has not been credited yet on Cashfree for this attempt.'
+        });
       }
 
-      let isPaid = false;
-      let paymentDetails: any = null;
+      if (order.paymentStatus === 'PAID') {
+        return res.json({
+          customOrder: { ...order, payments, paymentSummary: buildCustomOrderPaymentSummary(order, payments) },
+          message: 'Custom order is already marked as Paid.'
+        });
+      }
 
       if (isRealCashfreeCustomOrder(order)) {
         const check = await checkCashfreeCustomOrderPayment(
@@ -11159,46 +11742,41 @@ app.post('/api/admin/custom-orders/:id/verify-status', requireAdminMiddleware, a
               error: `Cashfree returned a paid amount (₹${check.amount}) that does not match order total (₹${expectedAmount}).`
             });
           }
-          isPaid = true;
-          paymentDetails = check;
+          await (prisma as any).customOrder.updateMany({
+            where: { id, paymentStatus: { not: 'PAID' } },
+            data: {
+              paymentStatus: 'PAID',
+              paidAt: order.paidAt || new Date().toISOString(),
+              fullyPaidAt: order.fullyPaidAt || new Date().toISOString(),
+              totalReceivedAmount: expectedAmount,
+              netReceivedAmount: expectedAmount,
+              outstandingBalance: 0,
+              cashfreePaymentId: check.paymentId || order.cashfreePaymentId || null,
+              updatedAt: new Date().toISOString()
+            }
+          });
+          const updated = await (prisma as any).customOrder.findUnique({ where: { id } });
+          enqueueAndAttemptInvoiceJob({
+            jobType: 'CUSTOM_ORDER_INVOICE',
+            customOrderId: id,
+            trigger: 'PAYMENT_VERIFIED',
+            paymentReference: check.paymentId || undefined,
+            publicOrigin: resolvePublicOrigin(req)
+          }).catch(() => {});
+          return res.json({
+            customOrder: updated,
+            message: check.paymentId
+              ? `Payment confirmed & verified via Cashfree! (Ref: ${check.paymentId}) ✅`
+              : 'Payment confirmed & verified via Cashfree! ✅'
+          });
         }
       }
 
-      if (isPaid) {
-        await (prisma as any).customOrder.updateMany({
-          where: { id, paymentStatus: { not: 'PAID' } },
-          data: {
-            paymentStatus: 'PAID',
-            paidAt: order.paidAt || new Date().toISOString(),
-            cashfreePaymentId: paymentDetails?.paymentId || order.cashfreePaymentId || null,
-            updatedAt: new Date().toISOString()
-          }
-        });
-        const updated = await (prisma as any).customOrder.findUnique({ where: { id } });
-        enqueueAndAttemptInvoiceJob({
-          jobType: 'CUSTOM_ORDER_INVOICE',
-          customOrderId: id,
-          trigger: 'PAYMENT_VERIFIED',
-          paymentReference: paymentDetails?.paymentId || undefined,
-          publicOrigin: resolvePublicOrigin(req)
-        }).catch((e) => {
-          console.error('[Phase 2 Auto-Invoice Enqueue Failed - Custom Verify]', e?.message || e);
-        });
-        return res.json({
-          customOrder: updated,
-          message: paymentDetails?.paymentId
-            ? `Payment confirmed & verified via Cashfree! (Ref: ${paymentDetails.paymentId}) ✅`
-            : 'Payment confirmed & verified via Cashfree! ✅'
-        });
-      }
-
       return res.json({
-        customOrder: order,
+        customOrder: { ...order, payments, paymentSummary: buildCustomOrderPaymentSummary(order, payments) },
         message: !isRealCashfreeCustomOrder(order)
-          ? 'Simulated/test QR cannot be auto-verified with Cashfree. Use Mark as Paid for manual offline settlement.'
-          : order.paymentStatus === 'EXPIRED'
-          ? 'Payment has not been detected on Cashfree for this QR / Payment Link.'
-          : 'Payment has not been credited yet. Status remains Awaiting Payment.'
+          ? 'Simulated/test QR cannot be auto-verified with Cashfree. Use Record Manual Payment for offline settlement.'
+          : 'Payment has not been credited yet on Cashfree.'
       });
     });
   } catch (err: any) {
@@ -11255,36 +11833,86 @@ app.post('/api/admin/custom-orders/:id/regenerate-qr', requireAdminMiddleware, a
           return res.status(400).json({ error: 'Cancelled custom orders cannot regenerate a QR code.' });
         }
 
-        // Re-verify against Cashfree before regenerating so settled payments are never overwritten
-        if (isRealCashfreeCustomOrder(order)) {
-          const preCheck = await checkCashfreeCustomOrderPayment(
-            order.cashfreeLinkId || order.razorpayQrId,
-            order.cashfreeOrderId || order.razorpayOrderId
-          ).catch(() => ({ isPaid: false, paymentId: undefined }));
+        // Recompute ledger aggregates before checking/regenerating so partial payments are preserved
+        const priorPayments = await (prisma as any).customOrderPayment.findMany({
+          where: { customOrderId: order.id },
+          orderBy: { createdAt: 'asc' }
+        });
+        const aggBefore = await recomputeAndSyncCustomOrderAggregates(order.id);
+        const syncedOrder = aggBefore?.order || order;
+        const outstandingPaise = rupeesToPaise(
+          syncedOrder.outstandingBalance != null
+            ? Number(syncedOrder.outstandingBalance)
+            : Number(syncedOrder.finalPayableAmount ?? syncedOrder.amount ?? 0)
+        );
+        const hasSuccessfulPayments = priorPayments.some((p: any) => p.status === 'SUCCESS');
+        const activeAttempt = [...priorPayments]
+          .reverse()
+          .find((p: any) => p.status === 'PENDING' || p.status === 'CREATED' || p.status === 'EXPIRED' || p.status === 'FAILED');
 
-          if (preCheck.isPaid) {
-            const updatedPaid = await (prisma as any).customOrder.update({
-              where: { id: order.id },
-              data: {
-                paymentStatus: 'PAID',
-                paidAt: order.paidAt || new Date().toISOString(),
-                cashfreePaymentId: (preCheck as any).paymentId || order.cashfreePaymentId || null,
-                qrLockUntil: null,
-                updatedAt: new Date().toISOString()
-              }
+        if (outstandingPaise <= 0 || syncedOrder.paymentStatus === 'PAID') {
+          await (prisma as any).customOrder.updateMany({ where: { id: order.id }, data: { qrLockUntil: null } });
+          return res.status(400).json({ error: 'This custom order is already Paid (₹0.00 balance due). Cannot regenerate QR.' });
+        }
+
+        // Re-verify active/latest Cashfree attempt before regenerating so settled payments are never overwritten
+        const checkLinkId = activeAttempt?.cashfreeLinkId || order.cashfreeLinkId || order.razorpayQrId;
+        const checkOrderId = activeAttempt?.cashfreeOrderId || order.cashfreeOrderId || order.razorpayOrderId;
+        if ((checkLinkId || checkOrderId) && isRealCashfreeCustomOrder(order)) {
+          const preCheck = await checkCashfreeCustomOrderPayment(checkLinkId, checkOrderId).catch(() => ({
+            isPaid: false,
+            paymentId: undefined as string | undefined
+          }));
+
+          if (preCheck.isPaid && activeAttempt?.id) {
+            const settleRes = await settleCustomOrderPaymentAttempt({
+              paymentId: activeAttempt.id,
+              customOrderId: order.id,
+              receivedAmount: (preCheck as any).amount ?? Number(activeAttempt.requestedAmount || outstandingPaise / 100),
+              cashfreePaymentId: (preCheck as any).paymentId || null,
+              paymentMethod: (preCheck as any).method || 'CASHFREE',
+              verificationSource: 'CASHFREE_VERIFIED'
+            });
+            await (prisma as any).customOrder.updateMany({ where: { id: order.id }, data: { qrLockUntil: null } });
+            if (settleRes.isOrderFullyPaid) {
+              enqueueAndAttemptInvoiceJob({
+                jobType: 'CUSTOM_ORDER_INVOICE',
+                customOrderId: order.id,
+                trigger: 'PAYMENT_VERIFIED',
+                paymentReference: (preCheck as any).paymentId || undefined,
+                publicOrigin: resolvePublicOrigin(req)
+              }).catch((e) => console.error('[Phase 2 Auto-Invoice Enqueue Failed - Regen PreCheck]', e?.message || e));
+            }
+            const refreshedPayments = await (prisma as any).customOrderPayment.findMany({
+              where: { customOrderId: order.id },
+              orderBy: { createdAt: 'asc' }
             });
             return res.json({
-              customOrder: updatedPaid,
-              alreadyPaid: true,
-              message: 'Payment was already completed on Cashfree! Order updated to PAID.'
+              customOrder: {
+                ...settleRes.order,
+                payments: refreshedPayments,
+                paymentSummary: buildCustomOrderPaymentSummary(settleRes.order, refreshedPayments)
+              },
+              paymentAttempt: settleRes.payment,
+              alreadyPaid: settleRes.isOrderFullyPaid,
+              isOrderFullyPaid: settleRes.isOrderFullyPaid,
+              message: settleRes.isOrderFullyPaid
+                ? 'Payment was already completed on Cashfree! Order updated to PAID.'
+                : `A ${settleRes.payment.purpose} payment was already completed on Cashfree! Remaining balance: ₹${Number(settleRes.order?.outstandingBalance || 0).toFixed(2)}.`
             });
           }
         }
 
+        const orderIsExpired =
+          order.paymentStatus === 'EXPIRED' ||
+          Boolean(order.expiresAt && new Date(order.expiresAt).getTime() <= Date.now());
+        const activeExpiry = activeAttempt?.expiresAt || order.expiresAt;
         const isStillActive =
-          order.paymentStatus === 'AWAITING_PAYMENT' &&
-          order.expiresAt &&
-          new Date(order.expiresAt).getTime() > Date.now();
+          !orderIsExpired &&
+          ((activeAttempt && (activeAttempt.status === 'PENDING' || activeAttempt.status === 'CREATED')) ||
+            order.paymentStatus === 'AWAITING_PAYMENT') &&
+          activeExpiry &&
+          new Date(activeExpiry).getTime() > Date.now();
 
         if (isStillActive && req.body?.force !== true) {
           return res.status(400).json({
@@ -11293,7 +11921,29 @@ app.post('/api/admin/custom-orders/:id/regenerate-qr', requireAdminMiddleware, a
         }
 
         // Abort if existing live Cashfree payment link/order could not be deactivated so two payable links never coexist
-        if (order.razorpayQrId || order.razorpayOrderId || order.cashfreeLinkId || order.cashfreeOrderId) {
+        const activePendingAttempts = priorPayments.filter(
+          (p: any) => p.status === 'PENDING' || p.status === 'CREATED'
+        );
+        if (activePendingAttempts.length > 0) {
+          for (const prev of activePendingAttempts) {
+            if (prev.paymentProvider === 'CASHFREE' && (prev.cashfreeLinkId || prev.cashfreeOrderId)) {
+              const deactivated = await deactivateCashfreeCustomOrder(prev.cashfreeLinkId, prev.cashfreeOrderId);
+              if (!deactivated) {
+                return res.status(502).json({
+                  error:
+                    'Could not deactivate the previous Cashfree payment link/order. Aborted QR regeneration to prevent multiple payable links for the same order.'
+                });
+              }
+            }
+            await (prisma as any).customOrderPayment.update({
+              where: { id: prev.id },
+              data: {
+                status: 'EXPIRED',
+                adminRemarks: [prev.adminRemarks, 'Superseded by regenerated QR'].filter(Boolean).join(' | ')
+              }
+            });
+          }
+        } else if (order.razorpayQrId || order.razorpayOrderId || order.cashfreeLinkId || order.cashfreeOrderId) {
           const deactivated = await deactivateCashfreeCustomOrder(
             order.cashfreeLinkId || order.razorpayQrId,
             order.cashfreeOrderId || order.razorpayOrderId
@@ -11307,24 +11957,75 @@ app.post('/api/admin/custom-orders/:id/regenerate-qr', requireAdminMiddleware, a
         }
 
         const publicOrigin = resolvePublicOrigin(req);
-        const payableAmount = Number(order.finalPayableAmount ?? order.amount ?? 0);
+        // Determine exact purpose and payable amount clamped to outstanding balance (never over-request!)
+        const regenPurpose: CustomOrderPaymentPurpose =
+          activeAttempt?.purpose && ['ADVANCE', 'BALANCE', 'INSTALLMENT', 'FULL'].includes(activeAttempt.purpose)
+            ? (activeAttempt.purpose as CustomOrderPaymentPurpose)
+            : hasSuccessfulPayments
+              ? 'BALANCE'
+              : syncedOrder.paymentCollectionType === 'ADVANCE'
+                ? 'ADVANCE'
+                : 'FULL';
+
+        const desiredAmount =
+          activeAttempt && Number(activeAttempt.requestedAmount) > 0
+            ? Math.min(Number(activeAttempt.requestedAmount), outstandingPaise / 100)
+            : regenPurpose === 'ADVANCE' && Number(syncedOrder.requestedAdvanceAmount) > 0
+              ? Math.min(Number(syncedOrder.requestedAdvanceAmount), outstandingPaise / 100)
+              : outstandingPaise / 100;
+        const payableAmount = rupeesToPaise(desiredAmount) / 100;
+        const attemptNum = priorPayments.length + 1;
+        const attemptRef = buildCashfreeAttemptRef(order.id, regenPurpose, attemptNum);
+
+        const newAttempt = await (prisma as any).customOrderPayment.create({
+          data: {
+            customOrderId: order.id,
+            purpose: regenPurpose,
+            requestedAmount: payableAmount,
+            receivedAmount: 0,
+            currency: 'INR',
+            paymentProvider: 'CASHFREE',
+            status: 'CREATED',
+            idempotencyKey: `regen_${attemptRef}`
+          }
+        });
 
         const qrResult = await generateCashfreeCustomOrderQr({
           orderDbId: order.id,
           customerName: order.customerName,
           phone: order.phone,
           email: order.email,
-          description: order.description || order.customOrderName || null,
+          description: `${order.customOrderName || order.description || order.id} (${regenPurpose})`,
           amount: payableAmount,
           deliveryType: order.deliveryType,
           validityMinutes: CUSTOM_ORDER_QR_VALIDITY_MINUTES,
-          publicOrigin
+          publicOrigin,
+          paymentAttemptId: newAttempt.id,
+          paymentPurpose: regenPurpose,
+          attemptRef
         });
 
+        const updatedAttempt = await (prisma as any).customOrderPayment.update({
+          where: { id: newAttempt.id },
+          data: {
+            status: 'PENDING',
+            cashfreeOrderId: qrResult.orderId,
+            cashfreeLinkId: qrResult.qrOrLinkId,
+            qrImageUrl: qrResult.qrImageUrl,
+            paymentLink: qrResult.paymentLink,
+            isSimulated: qrResult.isSimulated,
+            qrGeneratedAt: new Date(),
+            expiresAt: qrResult.expiresAt
+          }
+        });
+
+        const syncedAfter = await recomputeAndSyncCustomOrderAggregates(order.id, { preferredActiveAttempt: updatedAttempt });
+
+        // Keep PARTIALLY_PAID if prior successful payments exist; otherwise AWAITING_PAYMENT
         let updated = await (prisma as any).customOrder.update({
           where: { id: order.id },
           data: {
-            paymentStatus: 'AWAITING_PAYMENT',
+            paymentStatus: hasSuccessfulPayments ? 'PARTIALLY_PAID' : 'AWAITING_PAYMENT',
             razorpayOrderId: qrResult.orderId,
             razorpayQrId: qrResult.qrOrLinkId,
             cashfreeOrderId: qrResult.orderId,
@@ -11341,23 +12042,57 @@ app.post('/api/admin/custom-orders/:id/regenerate-qr', requireAdminMiddleware, a
 
         let notifications: { email: any; sms: any } = { email: null, sms: null };
         if (req.body?.notifyCustomer !== false) {
+          const notifEvent =
+            regenPurpose === 'ADVANCE'
+              ? 'ADVANCE_REQUESTED'
+              : regenPurpose === 'BALANCE' || regenPurpose === 'INSTALLMENT'
+                ? 'BALANCE_REQUESTED'
+                : null;
           const [emailRes, smsRes] = await Promise.all([
-            sendCustomOrderConfirmationEmail(updated, publicOrigin).catch((e: any) => ({
-              success: false,
-              status: 'FAILED' as const,
-              provider: 'Resend',
-              messageId: undefined as string | undefined,
-              sentAt: undefined as string | undefined,
-              error: e?.message || 'Email send failed'
-            })),
-            sendCustomOrderSmsOrWhatsapp(updated, publicOrigin).catch((e: any) => ({
-              success: false,
-              status: 'FAILED' as const,
-              provider: 'SMS/WhatsApp',
-              messageId: undefined as string | undefined,
-              sentAt: undefined as string | undefined,
-              error: e?.message || 'SMS/WhatsApp send failed'
-            }))
+            notifEvent
+              ? sendCustomOrderPaymentEventEmail({
+                  eventType: notifEvent,
+                  order: syncedAfter?.order || updated,
+                  payment: updatedAttempt,
+                  publicOrigin
+                }).catch((e: any) => ({
+                  success: false,
+                  status: 'FAILED' as const,
+                  provider: 'Resend',
+                  messageId: undefined as string | undefined,
+                  sentAt: undefined as string | undefined,
+                  error: e?.message || 'Email send failed'
+                }))
+              : sendCustomOrderConfirmationEmail(updated, publicOrigin).catch((e: any) => ({
+                  success: false,
+                  status: 'FAILED' as const,
+                  provider: 'Resend',
+                  messageId: undefined as string | undefined,
+                  sentAt: undefined as string | undefined,
+                  error: e?.message || 'Email send failed'
+                })),
+            notifEvent
+              ? sendCustomOrderPaymentEventWhatsappOrSms({
+                  eventType: notifEvent,
+                  order: syncedAfter?.order || updated,
+                  payment: updatedAttempt,
+                  publicOrigin
+                }).catch((e: any) => ({
+                  success: false,
+                  status: 'FAILED' as const,
+                  provider: 'SMS/WhatsApp',
+                  messageId: undefined as string | undefined,
+                  sentAt: undefined as string | undefined,
+                  error: e?.message || 'SMS/WhatsApp send failed'
+                }))
+              : sendCustomOrderSmsOrWhatsapp(updated, publicOrigin).catch((e: any) => ({
+                  success: false,
+                  status: 'FAILED' as const,
+                  provider: 'SMS/WhatsApp',
+                  messageId: undefined as string | undefined,
+                  sentAt: undefined as string | undefined,
+                  error: e?.message || 'SMS/WhatsApp send failed'
+                }))
           ]);
           notifications = { email: emailRes, sms: smsRes };
           updated = await (prisma as any).customOrder.update({
@@ -11377,10 +12112,29 @@ app.post('/api/admin/custom-orders/:id/regenerate-qr', requireAdminMiddleware, a
           });
         }
 
+        const freshPayments = await (prisma as any).customOrderPayment.findMany({
+          where: { customOrderId: order.id },
+          orderBy: { createdAt: 'asc' }
+        });
+
+        await logCustomOrderPaymentAudit({
+          entityId: updatedAttempt.id,
+          action: 'QR_REGENERATED',
+          actorId: (req as AuthenticatedRequest).user?.id || null,
+          actorEmail: (req as AuthenticatedRequest).user?.email || null,
+          actorRole: 'ADMIN',
+          details: { customOrderId: order.id, purpose: regenPurpose, amount: payableAmount, attemptRef, cashfreeOrderId: qrResult.orderId }
+        });
+
         return res.json({
-          customOrder: updated,
+          customOrder: {
+            ...updated,
+            payments: freshPayments,
+            paymentSummary: buildCustomOrderPaymentSummary(updated, freshPayments)
+          },
+          paymentAttempt: updatedAttempt,
           notifications,
-          message: 'New 1-hour Cashfree QR code generated on the existing custom order.'
+          message: `New 1-hour Cashfree ${regenPurpose} QR code generated for ₹${payableAmount.toFixed(2)} on the existing custom order.`
         });
       } finally {
         await (prisma as any).customOrder.updateMany({
@@ -11485,162 +12239,487 @@ app.post('/api/admin/custom-orders/:id/cancel', requireAdminMiddleware, async (r
       return res.status(404).json({ error: 'Custom order not found' });
     }
 
+    const existingPayments = await (prisma as any).customOrderPayment.findMany({
+      where: { customOrderId: id },
+      orderBy: { createdAt: 'asc' }
+    });
+
+    // Deactivate all active Cashfree payment attempts (never delete SUCCESS rows)
+    const activeAttempts = existingPayments.filter(
+      (p: any) => p.status === 'PENDING' || p.status === 'CREATED'
+    );
+    for (const attempt of activeAttempts) {
+      if (attempt.paymentProvider === 'CASHFREE' && (attempt.cashfreeLinkId || attempt.cashfreeOrderId)) {
+        await deactivateCashfreeCustomOrder(attempt.cashfreeLinkId, attempt.cashfreeOrderId).catch(() => false);
+      }
+      await (prisma as any).customOrderPayment.update({
+        where: { id: attempt.id },
+        data: {
+          status: 'CANCELLED',
+          adminRemarks: [attempt.adminRemarks, req.body?.reason ? `Order cancelled: ${String(req.body.reason).trim()}` : 'Order cancelled'].filter(Boolean).join(' | ')
+        }
+      });
+    }
+
     if (order.razorpayQrId || order.razorpayOrderId || order.cashfreeLinkId || order.cashfreeOrderId) {
       await deactivateCashfreeCustomOrder(
         order.cashfreeLinkId || order.razorpayQrId,
         order.cashfreeOrderId || order.razorpayOrderId
-      );
+      ).catch(() => false);
     }
+
+    const successfulPayments = existingPayments.filter((p: any) => p.status === 'SUCCESS');
+    const netReceivedPaise = successfulPayments.reduce(
+      (sum: number, p: any) => sum + Math.max(0, rupeesToPaise(p.receivedAmount || 0) - rupeesToPaise(p.refundedAmount || 0)),
+      0
+    );
 
     const updated = await (prisma as any).customOrder.update({
       where: { id },
       data: {
         paymentStatus: 'CANCELLED',
+        manufacturingStatus: order.manufacturingStatus === 'DELIVERED' || order.manufacturingStatus === 'DISPATCHED'
+          ? order.manufacturingStatus
+          : 'CANCELLED',
+        qrLockUntil: null,
         updatedAt: new Date().toISOString()
       }
     });
 
-    return res.json({ customOrder: updated, message: 'Custom order cancelled and Cashfree payment link/order deactivated.' });
+    const freshPayments = await (prisma as any).customOrderPayment.findMany({
+      where: { customOrderId: id },
+      orderBy: { createdAt: 'asc' }
+    });
+
+    await logCustomOrderPaymentAudit({
+      entityId: id,
+      action: 'CUSTOM_ORDER_CANCELLED',
+      actorId: (req as AuthenticatedRequest).user?.id || null,
+      actorEmail: (req as AuthenticatedRequest).user?.email || null,
+      actorRole: 'ADMIN',
+      details: {
+        reason: req.body?.reason || null,
+        cancelledAttempts: activeAttempts.length,
+        preservedSuccessPayments: successfulPayments.length,
+        netReceivedAmount: netReceivedPaise / 100
+      }
+    });
+
+    const refundRequired = netReceivedPaise > 0;
+    return res.json({
+      customOrder: {
+        ...updated,
+        payments: freshPayments,
+        paymentSummary: buildCustomOrderPaymentSummary(updated, freshPayments)
+      },
+      refundRequired,
+      netReceivedAmount: netReceivedPaise / 100,
+      message: refundRequired
+        ? `Custom order cancelled and active Cashfree links deactivated. ₹${(netReceivedPaise / 100).toFixed(2)} was previously received — please record a refund from the Payment Ledger.`
+        : 'Custom order cancelled and Cashfree payment link/order deactivated.'
+    });
   } catch (err: any) {
     console.error('Error cancelling custom order:', err);
     return res.status(500).json({ error: err.message || 'Failed to cancel custom order' });
   }
 });
 
-// 6. Manually Mark Custom Order as Paid (Hardened offline/counter settlement with mandatory audit fields)
+// 6. Record Manual / Offline Payment (Supports ADVANCE, INSTALLMENT/PARTIAL, BALANCE, FULL with full audit trail)
 app.post('/api/admin/custom-orders/:id/mark-paid', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { id } = req.params;
     const body = req.body || {};
-    const paymentMethod = String(body.paymentMethod || '').trim().toUpperCase();
-    const paymentReference = String(body.paymentReference || '').trim();
-    const reason = String(body.reason || '').trim();
+    const rawPurpose = String(body.purpose || 'FULL').trim().toUpperCase();
+    const purpose = (
+      rawPurpose === 'ADVANCE' || rawPurpose === 'BALANCE' || rawPurpose === 'INSTALLMENT' || rawPurpose === 'PARTIAL'
+        ? rawPurpose === 'PARTIAL'
+          ? 'INSTALLMENT'
+          : rawPurpose
+        : 'FULL'
+    ) as CustomOrderPaymentPurpose;
+    const paymentMethodRaw = String(body.paymentMethod || '').trim().toUpperCase();
+    const paymentMethod = paymentMethodRaw === 'NEFT_RTGS_IMPS' ? 'BANK_TRANSFER' : paymentMethodRaw;
+    const paymentReference = String(body.paymentReference || body.transactionReference || '').trim();
+    const reason = String(body.reason || body.adminRemarks || '').trim();
     const evidenceReference = body.evidenceReference ? String(body.evidenceReference).trim() : null;
     const paymentDateRaw = body.paymentDate ? new Date(body.paymentDate) : new Date();
-    const amountReceived = Number(body.amountReceived);
-
-    const allowedMethods = ['CASH', 'UPI_OFFLINE', 'BANK_TRANSFER', 'NEFT_RTGS_IMPS', 'CHEQUE', 'CARD_POS', 'OTHER'];
-    if (!paymentMethod || !allowedMethods.includes(paymentMethod)) {
-      return res.status(400).json({
-        error: `Valid paymentMethod is required (${allowedMethods.join(', ')}).`
-      });
-    }
-    if (!paymentReference || paymentReference.length < 3) {
-      return res.status(400).json({
-        error: 'A paymentReference (receipt no / UTR / cheque no / UPI ref) is required for manual payment confirmation.'
-      });
-    }
-    if (!reason || reason.length < 5) {
-      return res.status(400).json({
-        error: 'A clear audit reason (minimum 5 characters) is required for manual payment confirmation.'
-      });
-    }
-    if (isNaN(paymentDateRaw.getTime())) {
-      return res.status(400).json({ error: 'Valid paymentDate is required.' });
-    }
-    if (!Number.isFinite(amountReceived) || amountReceived <= 0) {
-      return res.status(400).json({ error: 'Valid positive amountReceived (INR) is required.' });
-    }
+    const amountReceived = Number(body.amountReceived ?? body.amount);
+    const allowOverpayment = body.allowOverpayment === true;
 
     return await withKeyLock(`custom_pay_${id}`, async () => {
-      const order = await (prisma as any).customOrder.findUnique({ where: { id } });
-      if (!order) {
-        return res.status(404).json({ error: 'Custom order not found' });
-      }
-      if (order.paymentStatus === 'PAID') {
-        return res.status(409).json({
-          error: 'Order is already marked as PAID (cannot overwrite settled Cashfree/manual payment record).',
-          paymentVerificationSource: order.paymentVerificationSource || 'CASHFREE_VERIFIED'
-        });
-      }
-
-      const expectedAmount = Number(order.finalPayableAmount ?? order.amount ?? 0);
-      const expectedPaise = Math.round(expectedAmount * 100);
-      const receivedPaise = Math.round(amountReceived * 100);
-      if (expectedPaise !== receivedPaise) {
-        return res.status(400).json({
-          error: `Amount received (₹${(receivedPaise / 100).toFixed(2)}) does not match exact order payable amount (₹${(expectedPaise / 100).toFixed(2)}).`
-        });
-      }
-
-      const actorEmail = req.user?.email || req.user?.id || 'ADMIN';
-      const nowIso = new Date().toISOString();
-
-      // Atomic conditional update to prevent double settlement when racing a Cashfree webhook
-      const claim = await (prisma as any).customOrder.updateMany({
-        where: { id, paymentStatus: { not: 'PAID' } },
-        data: {
-          paymentStatus: 'PAID',
-          paidAt: paymentDateRaw.toISOString(),
-          paymentVerificationSource: 'MANUAL_OFFLINE',
-          manualPaymentMethod: paymentMethod,
-          manualPaymentReference: paymentReference,
-          manualPaymentAmount: amountReceived,
-          manualPaymentDate: paymentDateRaw.toISOString(),
-          manualPaymentReason: reason,
-          manualPaymentEvidence: evidenceReference,
-          manualConfirmedBy: actorEmail,
-          manualConfirmedAt: nowIso,
-          updatedAt: nowIso
-        }
+      const result = await recordManualCustomOrderPayment({
+        customOrderId: id,
+        purpose,
+        amount: amountReceived,
+        paymentMethod,
+        paymentDate: paymentDateRaw,
+        transactionReference: paymentReference || null,
+        adminRemarks: reason,
+        evidenceReference,
+        recordedBy: req.user?.email || req.user?.id || 'ADMIN',
+        actorId: req.user?.id || null,
+        actorEmail: req.user?.email || null,
+        allowOverpayment
       });
 
-      if (!claim || Number(claim.count || 0) === 0) {
-        return res.status(409).json({
-          error: 'Order was already settled concurrently (e.g., via Cashfree webhook).'
-        });
-      }
-
-      const updated = await (prisma as any).customOrder.findUnique({ where: { id } });
-
       await recordInvoiceAuditLog({
-        entityType: 'CUSTOM_ORDER_PAYMENT',
+        entityType: 'CUSTOM_ORDER',
         entityId: id,
         action: 'MANUAL_MARK_PAID',
         actorId: req.user?.id || null,
         actorEmail: req.user?.email || null,
         actorRole: req.user?.role || 'ADMIN',
-        reason,
         metadata: {
-          paymentVerificationSource: 'MANUAL_OFFLINE',
+          purpose,
+          paymentId: result.payment?.id || null,
           paymentMethod,
-          paymentReference,
-          amountReceived,
+          paymentReference: paymentReference || null,
+          amountReceived: Number(result.payment?.receivedAmount ?? amountReceived),
           paymentDate: paymentDateRaw.toISOString(),
-          evidenceReference
+          reason,
+          evidenceReference,
+          isOrderFullyPaid: result.isOrderFullyPaid
         }
       });
 
-      enqueueAndAttemptInvoiceJob({
-        jobType: 'CUSTOM_ORDER_INVOICE',
-        customOrderId: id,
-        trigger: 'PAYMENT_VERIFIED',
-        paymentReference,
-        publicOrigin: resolvePublicOrigin(req)
-      }).catch((e) => {
-        console.error('[Phase 2 Auto-Invoice Enqueue Failed - Mark Paid]', e?.message || e);
+      if (result.isOrderFullyPaid) {
+        enqueueAndAttemptInvoiceJob({
+          jobType: 'CUSTOM_ORDER_INVOICE',
+          customOrderId: id,
+          trigger: 'PAYMENT_VERIFIED',
+          paymentReference: paymentReference || undefined,
+          publicOrigin: resolvePublicOrigin(req)
+        }).catch((e) => {
+          console.error('[Phase 2 Auto-Invoice Enqueue Failed - Mark Paid]', e?.message || e);
+        });
+      }
+
+      const freshPayments = await (prisma as any).customOrderPayment.findMany({
+        where: { customOrderId: id },
+        orderBy: { createdAt: 'asc' }
       });
 
       return res.json({
-        customOrder: updated,
+        customOrder: {
+          ...result.order,
+          payments: freshPayments,
+          paymentSummary: buildCustomOrderPaymentSummary(result.order, freshPayments)
+        },
+        paymentAttempt: result.payment,
+        isOrderFullyPaid: result.isOrderFullyPaid,
+        overpaymentDetected: result.overpaymentDetected,
         paymentVerificationSource: 'MANUAL_OFFLINE',
-        message: 'Custom order manually marked as Paid (MANUAL_OFFLINE) with audit record ✅'
+        message: result.isOrderFullyPaid
+          ? 'Manual payment recorded! Order is now FULLY PAID and final invoice queued ✅'
+          : `Manual ${result.payment.purpose} payment of ₹${Number(result.payment.receivedAmount).toFixed(2)} recorded. Remaining balance: ₹${Number(result.order?.outstandingBalance || 0).toFixed(2)}.`
       });
     });
   } catch (err: any) {
-    console.error('Error marking custom order as paid:', err);
-    return res.status(500).json({ error: err.message || 'Failed to mark custom order as paid' });
+    const statusCode = /not found/i.test(err?.message || '')
+      ? 404
+      : /already|₹0\.00 outstanding/i.test(err?.message || '')
+        ? 409
+        : /cannot|required|exceeds|must|invalid/i.test(err?.message || '')
+          ? 400
+          : 500;
+    return res.status(statusCode).json({ error: err?.message || 'Failed to record manual payment' });
   }
 });
 
-// 7. Delete Expired or Cancelled Custom Order (Admin)
-// Releases the order sequence number for reuse
+// 6A. Full payment ledger for a single custom order (Admin)
+app.get('/api/admin/custom-orders/:id/payments', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const order = await (prisma as any).customOrder.findUnique({ where: { id }, include: { invoice: true } });
+    if (!order) return res.status(404).json({ error: 'Custom order not found' });
+    const payments = await (prisma as any).customOrderPayment.findMany({
+      where: { customOrderId: id },
+      orderBy: { createdAt: 'asc' }
+    });
+    return res.json({
+      orderId: id,
+      order,
+      payments,
+      paymentSummary: buildCustomOrderPaymentSummary(order, payments),
+      invoice: order.invoice || null
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load custom order payment ledger' });
+  }
+});
+
+// 6B. Generate Balance / Custom Installment Cashfree QR on existing Custom Order (Admin)
+app.post('/api/admin/custom-orders/:id/request-payment', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const body = req.body || {};
+    return await withKeyLock(`custom_pay_${id}`, async () => {
+      const order = await (prisma as any).customOrder.findUnique({ where: { id } });
+      if (!order) return res.status(404).json({ error: 'Custom order not found' });
+      if (order.paymentStatus === 'CANCELLED') {
+        return res.status(400).json({ error: 'Cannot request payment for a cancelled order.' });
+      }
+
+      const agg = await recomputeAndSyncCustomOrderAggregates(id);
+      const outstanding = Number(agg?.order?.outstandingBalance ?? order.finalPayableAmount ?? order.amount ?? 0);
+      const outstandingPaise = rupeesToPaise(outstanding);
+      if (outstandingPaise <= 0) {
+        return res.status(400).json({ error: 'Outstanding balance is already ₹0.00. No additional payment can be requested.' });
+      }
+
+      const reqPurposeRaw = String(body.purpose || 'BALANCE').trim().toUpperCase();
+      const purpose: CustomOrderPaymentPurpose =
+        reqPurposeRaw === 'ADVANCE' || reqPurposeRaw === 'INSTALLMENT' || reqPurposeRaw === 'FULL' ? reqPurposeRaw : 'BALANCE';
+
+      const requestedAmt = body.amount != null && Number(body.amount) > 0 ? Number(body.amount) : outstanding;
+      const reqPaise = rupeesToPaise(requestedAmt);
+      if (reqPaise <= 0 || reqPaise > outstandingPaise) {
+        return res.status(400).json({
+          error: `Payment amount must be between ₹0.01 and current outstanding balance ₹${(outstandingPaise / 100).toFixed(2)}.`
+        });
+      }
+
+      // Prevent coexisting payable links: deactivate prior active attempts first
+      const priorActive = (agg?.payments || []).filter(
+        (p: any) => p.status === 'CREATED' || p.status === 'PENDING'
+      );
+      for (const prev of priorActive) {
+        if (prev.paymentProvider === 'CASHFREE' && (prev.cashfreeLinkId || prev.cashfreeOrderId)) {
+          const deactivated = await deactivateCashfreeCustomOrder(prev.cashfreeLinkId, prev.cashfreeOrderId);
+          if (!deactivated && body.force !== true) {
+            return res.status(502).json({
+              error: 'Could not deactivate the previous Cashfree link. Aborted new link generation to prevent duplicate payment links.'
+            });
+          }
+        }
+        await (prisma as any).customOrderPayment.update({
+          where: { id: prev.id },
+          data: { status: 'CANCELLED', adminRemarks: [prev.adminRemarks, 'Replaced by new payment request'].filter(Boolean).join(' | ') }
+        });
+      }
+
+      const attemptNum = (agg?.payments?.length || 0) + 1;
+      const attemptRef = buildCashfreeAttemptRef(order.id, purpose, attemptNum);
+      const publicOrigin = resolvePublicOrigin(req);
+
+      const newAttempt = await (prisma as any).customOrderPayment.create({
+        data: {
+          customOrderId: order.id,
+          purpose,
+          requestedAmount: reqPaise / 100,
+          receivedAmount: 0,
+          currency: 'INR',
+          paymentProvider: 'CASHFREE',
+          status: 'CREATED',
+          idempotencyKey: `req_${attemptRef}`
+        }
+      });
+
+      const qrResult = await generateCashfreeCustomOrderQr({
+        orderDbId: order.id,
+        customerName: order.customerName,
+        phone: order.phone,
+        email: order.email,
+        description: `${order.customOrderName || order.description || order.id} (${purpose})`,
+        amount: reqPaise / 100,
+        deliveryType: order.deliveryType,
+        validityMinutes: CUSTOM_ORDER_QR_VALIDITY_MINUTES,
+        publicOrigin,
+        paymentAttemptId: newAttempt.id,
+        paymentPurpose: purpose,
+        attemptRef
+      });
+
+      const updatedAttempt = await (prisma as any).customOrderPayment.update({
+        where: { id: newAttempt.id },
+        data: {
+          status: 'PENDING',
+          cashfreeOrderId: qrResult.orderId,
+          cashfreeLinkId: qrResult.qrOrLinkId,
+          qrImageUrl: qrResult.qrImageUrl,
+          paymentLink: qrResult.paymentLink,
+          isSimulated: qrResult.isSimulated,
+          qrGeneratedAt: new Date(),
+          expiresAt: qrResult.expiresAt
+        }
+      });
+
+      const finalAgg = await recomputeAndSyncCustomOrderAggregates(order.id, { preferredActiveAttempt: updatedAttempt });
+
+      await logCustomOrderPaymentAudit({
+        entityId: updatedAttempt.id,
+        action: 'PAYMENT_REQUEST_GENERATED',
+        actorId: req.user?.id || null,
+        actorEmail: req.user?.email || null,
+        actorRole: 'ADMIN',
+        details: { customOrderId: order.id, purpose, amount: reqPaise / 100, cashfreeOrderId: qrResult.orderId }
+      });
+
+      let notifications: any = { email: null, sms: null };
+      if (body.notifyCustomer !== false) {
+        const evt = purpose === 'ADVANCE' ? 'ADVANCE_REQUESTED' : 'BALANCE_REQUESTED';
+        const [emailRes, smsRes] = await Promise.all([
+          sendCustomOrderPaymentEventEmail({ eventType: evt, order: finalAgg?.order || order, payment: updatedAttempt, publicOrigin }).catch(() => null),
+          sendCustomOrderPaymentEventWhatsappOrSms({ eventType: evt, order: finalAgg?.order || order, payment: updatedAttempt, publicOrigin }).catch(() => null)
+        ]);
+        notifications = { email: emailRes, sms: smsRes };
+      }
+
+      return res.status(201).json({
+        customOrder: {
+          ...(finalAgg?.order || order),
+          payments: finalAgg?.payments || [updatedAttempt],
+          paymentSummary: buildCustomOrderPaymentSummary(finalAgg?.order || order, finalAgg?.payments || [updatedAttempt])
+        },
+        paymentAttempt: updatedAttempt,
+        notifications,
+        message: `New 1-hour Cashfree ${purpose} QR generated for ₹${(reqPaise / 100).toFixed(2)}.`
+      });
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to generate payment request QR' });
+  }
+});
+
+// 6C. Audited refund against a specific payment ledger row (Admin)
+app.post('/api/admin/custom-orders/:id/payments/:paymentId/refund', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id, paymentId } = req.params;
+    const body = req.body || {};
+    const result = await recordCustomOrderPaymentRefund({
+      customOrderId: id,
+      paymentId,
+      refundAmount: Number(body.refundAmount ?? body.amount),
+      refundReference: String(body.refundReference || ''),
+      refundReason: String(body.refundReason || body.reason || ''),
+      actorId: req.user?.id || null,
+      actorEmail: req.user?.email || null
+    });
+    const freshPayments = await (prisma as any).customOrderPayment.findMany({ where: { customOrderId: id }, orderBy: { createdAt: 'asc' } });
+    return res.json({
+      payment: result.payment,
+      customOrder: {
+        ...result.order,
+        payments: freshPayments,
+        paymentSummary: buildCustomOrderPaymentSummary(result.order, freshPayments)
+      },
+      message: 'Refund recorded on payment ledger with audit trail.'
+    });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to record refund' });
+  }
+});
+
+// 6D. Independent Manufacturing / Fulfillment Status update (Admin)
+app.patch('/api/admin/custom-orders/:id/manufacturing-status', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const status = String(req.body?.manufacturingStatus || '').trim().toUpperCase();
+    if (!ALLOWED_MANUFACTURING_STATUSES.includes(status as any)) {
+      return res.status(400).json({ error: `Invalid manufacturingStatus. Allowed: ${ALLOWED_MANUFACTURING_STATUSES.join(', ')}` });
+    }
+    const order = await (prisma as any).customOrder.update({
+      where: { id },
+      data: { manufacturingStatus: status, updatedAt: new Date() }
+    });
+    await logCustomOrderPaymentAudit({
+      entityType: 'CUSTOM_ORDER',
+      entityId: id,
+      action: 'MANUFACTURING_STATUS_UPDATED',
+      actorId: req.user?.id || null,
+      actorEmail: req.user?.email || null,
+      actorRole: 'ADMIN',
+      details: { manufacturingStatus: status }
+    });
+    return res.json({ customOrder: order, message: `Manufacturing status updated to ${status.replace(/_/g, ' ')}.` });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to update manufacturing status' });
+  }
+});
+
+// 6E. Audited post-advance order total amendment (Admin)
+app.post('/api/admin/custom-orders/:id/amend-total', requireAdminMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    const agg = await amendCustomOrderTotal({
+      customOrderId: id,
+      newFinalPayableAmount: Number(req.body?.newFinalPayableAmount ?? req.body?.amount),
+      reason: String(req.body?.reason || ''),
+      actorId: req.user?.id || null,
+      actorEmail: req.user?.email || null
+    });
+    return res.json({
+      customOrder: {
+        ...agg?.order,
+        payments: agg?.payments || [],
+        paymentSummary: buildCustomOrderPaymentSummary(agg?.order, agg?.payments || [])
+      },
+      message: 'Order total amended with audit trail. Outstanding balance recalculated and obsolete Cashfree links deactivated.'
+    });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to amend custom order total' });
+  }
+});
+
+// 6F. Admin Payment Acknowledgement / Receipt PDF Download
+app.get('/api/admin/custom-orders/:id/payments/:paymentId/receipt-pdf', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    const { id, paymentId } = req.params;
+    const payment = await (prisma as any).customOrderPayment.findUnique({ where: { id: paymentId } });
+    if (!payment || payment.customOrderId !== id) {
+      return res.status(404).json({ error: 'Payment record not found' });
+    }
+    if (payment.status !== 'SUCCESS') {
+      return res.status(400).json({ error: 'Payment acknowledgement PDF is only available for verified SUCCESS payments.' });
+    }
+    const { payment: updatedPayment, receiptBuffer } = await issuePaymentReceiptForPayment(payment.id);
+    const filename = `${String(updatedPayment.receiptNumber || paymentId).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send(receiptBuffer);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load payment acknowledgement PDF' });
+  }
+});
+
+// 6G. Customer / Guest Payment Acknowledgement PDF Download (scoped strictly to order ID + payment ID)
+app.get('/api/custom-orders/:id/payments/:paymentId/receipt-pdf', async (req: Request, res: Response) => {
+  try {
+    const { id, paymentId } = req.params;
+    const payment = await (prisma as any).customOrderPayment.findUnique({ where: { id: paymentId } });
+    if (!payment || payment.customOrderId !== id || payment.status !== 'SUCCESS') {
+      return res.status(404).json({ error: 'Payment acknowledgement not found' });
+    }
+    const { payment: updatedPayment, receiptBuffer } = await issuePaymentReceiptForPayment(payment.id);
+    const filename = `${String(updatedPayment.receiptNumber || paymentId).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send(receiptBuffer);
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to load payment acknowledgement PDF' });
+  }
+});
+
+// 7. Delete Expired or Cancelled Custom Order (Admin) — refuses if any SUCCESS payments exist!
 app.delete('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const order = await (prisma as any).customOrder.findUnique({ where: { id } });
     if (!order) {
       return res.status(404).json({ error: 'Custom order not found' });
+    }
+
+    const successPaymentsCount = await (prisma as any).customOrderPayment
+      .count({ where: { customOrderId: id, status: 'SUCCESS' } })
+      .catch(() => 0);
+    if (successPaymentsCount > 0 || Number(order.totalReceivedAmount || 0) > 0) {
+      return res.status(400).json({
+        error: 'Custom orders with verified advance/partial/full payments cannot be deleted. Cancel and refund with audit trail instead.'
+      });
     }
 
     const isPastExpiry = order.expiresAt && new Date(order.expiresAt).getTime() <= Date.now();
@@ -11657,7 +12736,6 @@ app.delete('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: R
       });
     }
 
-    // Deactivate in Cashfree if still active
     if (order.razorpayQrId || order.razorpayOrderId || order.cashfreeLinkId || order.cashfreeOrderId) {
       await deactivateCashfreeCustomOrder(
         order.cashfreeLinkId || order.razorpayQrId,
@@ -11665,9 +12743,8 @@ app.delete('/api/admin/custom-orders/:id', requireAdminMiddleware, async (req: R
       ).catch(() => {});
     }
 
-    await (prisma as any).customOrder.delete({
-      where: { id }
-    });
+    await (prisma as any).customOrderPayment.deleteMany({ where: { customOrderId: id } }).catch(() => {});
+    await (prisma as any).customOrder.delete({ where: { id } });
 
     return res.json({
       success: true,
@@ -14011,10 +15088,22 @@ app.get('/api/admin/gst-reports/b2b-b2c', requireAdminMiddleware, async (req: Re
   }
 });
 
+app.get('/api/admin/gst-reports/custom-order-payments', requireAdminMiddleware, async (req: Request, res: Response) => {
+  try {
+    return res.json(await getCustomOrderPaymentLedgerReport(parseGstReportFilters(req.query)));
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to generate custom order payment ledger report' });
+  }
+});
+
 app.get('/api/admin/gst-reports/export/csv', requireAdminMiddleware, async (req: Request, res: Response) => {
   try {
     const rawType = String(req.query.type || 'sales-register').toLowerCase();
-    const reportType = (['sales-register', 'hsn-summary', 'b2b', 'b2c'].includes(rawType) ? rawType : 'sales-register') as 'sales-register' | 'hsn-summary' | 'b2b' | 'b2c';
+    const reportType = (
+      ['sales-register', 'hsn-summary', 'b2b', 'b2c', 'custom-order-payments'].includes(rawType)
+        ? rawType
+        : 'sales-register'
+    ) as 'sales-register' | 'hsn-summary' | 'b2b' | 'b2c' | 'custom-order-payments';
     const { filename, content } = await exportGstReportCsv(reportType, parseGstReportFilters(req.query));
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}"`);

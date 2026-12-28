@@ -1061,4 +1061,267 @@ export async function sendInvoiceWhatsappOrSms(params: {
   };
 }
 
+export type CustomOrderPaymentEventType =
+  | 'ADVANCE_REQUESTED'
+  | 'ADVANCE_RECEIVED'
+  | 'BALANCE_REQUESTED'
+  | 'INSTALLMENT_RECEIVED'
+  | 'FULL_PAYMENT_RECEIVED';
+
+function getPaymentEventMeta(eventType: CustomOrderPaymentEventType) {
+  switch (eventType) {
+    case 'ADVANCE_REQUESTED':
+      return { heading: 'Advance Payment Requested', color: '#4f46e5', shortLabel: 'advance payment request' };
+    case 'ADVANCE_RECEIVED':
+      return { heading: 'Advance Payment Received', color: '#059669', shortLabel: 'advance payment confirmation' };
+    case 'BALANCE_REQUESTED':
+      return { heading: 'Balance Payment Requested', color: '#d97706', shortLabel: 'balance payment request' };
+    case 'INSTALLMENT_RECEIVED':
+      return { heading: 'Installment Payment Received', color: '#0284c7', shortLabel: 'installment payment confirmation' };
+    case 'FULL_PAYMENT_RECEIVED':
+    default:
+      return { heading: 'Full Payment Received', color: '#047857', shortLabel: 'full payment confirmation' };
+  }
+}
+
+export async function sendCustomOrderPaymentEventEmail(params: {
+  eventType: CustomOrderPaymentEventType;
+  order: any;
+  payment?: any;
+  receiptBuffer?: Buffer | null;
+  publicOrigin?: string;
+  idempotencyKey?: string;
+}): Promise<NotificationAttemptResult> {
+  const email = cleanNormalizeEmail(String(params.order?.email || ''));
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return {
+      success: false,
+      status: 'FAILED',
+      provider: 'Resend',
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      idempotencyKey: params.idempotencyKey,
+      error: 'Customer email address is missing or invalid.'
+    };
+  }
+
+  const meta = getPaymentEventMeta(params.eventType);
+  const payUrl = buildCustomOrderPayUrl(params.order, params.publicOrigin);
+  const totalOrder = Number(params.order?.finalPayableAmount ?? params.order?.amount ?? 0);
+  const receivedTotal = Number(params.order?.netReceivedAmount ?? params.order?.totalReceivedAmount ?? 0);
+  const outstanding = Math.max(0, Number(params.order?.outstandingBalance ?? totalOrder - receivedTotal));
+  const eventAmt = Number(
+    params.payment?.receivedAmount && params.payment.status === 'SUCCESS'
+      ? params.payment.receivedAmount
+      : params.payment?.requestedAmount ?? params.order?.requestedAdvanceAmount ?? outstanding
+  );
+  const receiptNo = params.payment?.receiptNumber ? String(params.payment.receiptNumber) : null;
+  const customerName = String(params.order?.customerName || 'Customer').trim();
+  const orderId = String(params.order?.id || '');
+  const isRequestEvent = params.eventType === 'ADVANCE_REQUESTED' || params.eventType === 'BALANCE_REQUESTED';
+
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 620px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden;">
+      <div style="background: #0f172a; padding: 20px 24px; border-bottom: 4px solid ${meta.color};">
+        <h1 style="margin: 0; color: #ffffff; font-size: 18px;">NEXRA 3D — ${escapeHtml(meta.heading)}</h1>
+        <p style="margin: 4px 0 0 0; color: #cbd5e1; font-size: 13px;">Custom Order ID: <strong>${escapeHtml(orderId)}</strong></p>
+      </div>
+      <div style="padding: 22px 24px; color: #1e293b; font-size: 14px; line-height: 1.55;">
+        <p>Hello <strong>${escapeHtml(customerName)}</strong>,</p>
+        <p>${
+          isRequestEvent
+            ? `Please complete your <strong>${escapeHtml(meta.heading.toLowerCase())}</strong> of <strong>${formatInr(eventAmt)}</strong> for your custom order <strong>${escapeHtml(params.order?.customOrderName || orderId)}</strong>.`
+            : `We have verified your payment of <strong>${formatInr(eventAmt)}</strong> towards your custom order <strong>${escapeHtml(params.order?.customOrderName || orderId)}</strong>.${receiptNo ? ` Your Payment Acknowledgement (<strong>${escapeHtml(receiptNo)}</strong> — NOT A TAX INVOICE) is attached.` : ''}`
+        }</p>
+        <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13px; background: #f8fafc; border: 1px solid #e2e8f0;">
+          <tr><td style="padding: 7px 12px; color: #64748b;">Total Order Value</td><td style="padding: 7px 12px; text-align: right; font-weight: 600;">${formatInr(totalOrder)}</td></tr>
+          <tr><td style="padding: 7px 12px; color: #64748b;">${isRequestEvent ? 'Requested Payment Amount' : 'This Verified Payment'}</td><td style="padding: 7px 12px; text-align: right; font-weight: 700; color: ${meta.color};">${formatInr(eventAmt)}</td></tr>
+          <tr><td style="padding: 7px 12px; color: #64748b;">Total Received to Date</td><td style="padding: 7px 12px; text-align: right; font-weight: 600;">${formatInr(receivedTotal)}</td></tr>
+          <tr style="border-top: 1px solid #cbd5e1;"><td style="padding: 9px 12px; font-weight: 800;">Outstanding Balance</td><td style="padding: 9px 12px; text-align: right; font-weight: 900;">${formatInr(outstanding)}</td></tr>
+        </table>
+        <div style="text-align: center; margin: 18px 0;">
+          <a href="${escapeHtml(payUrl)}" style="display: inline-block; background: ${meta.color}; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 10px 22px; border-radius: 8px;">${isRequestEvent ? 'Pay Securely via Cashfree' : 'View Order & Payment History'}</a>
+        </div>
+        ${receiptNo ? `<p style="font-size: 11px; color: #64748b;">Note: Advance/partial payment acknowledgements are NOT GST tax invoices. Your single final tax invoice will be issued once the complete order amount is settled (or per applicable statutory issuance timing).</p>` : ''}
+      </div>
+    </div>
+  `;
+
+  const attachments =
+    params.receiptBuffer && receiptNo
+      ? [
+          {
+            filename: `${receiptNo.replace(/\//g, '_').replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`,
+            content: params.receiptBuffer,
+            contentType: 'application/pdf'
+          }
+        ]
+      : undefined;
+
+  const res: any = await sendEmail({
+    to: email,
+    subject: `NEXRA 3D – ${meta.heading} (${orderId}) — ${formatInr(eventAmt)}`,
+    html,
+    text: `Hello ${customerName}, ${meta.heading} for Custom Order ${orderId}: ${formatInr(eventAmt)}. Total Order: ${formatInr(totalOrder)}. Total Received: ${formatInr(receivedTotal)}. Balance: ${formatInr(outstanding)}. Track/Pay: ${payUrl}`,
+    attachments
+  });
+
+  if (res?.success) {
+    return {
+      success: true,
+      status: 'SENT',
+      provider: res.provider || 'Resend',
+      providerAccepted: true,
+      deliveryConfirmed: false,
+      messageId: res.id || undefined,
+      idempotencyKey: params.idempotencyKey,
+      sentAt: new Date().toISOString()
+    };
+  }
+  return {
+    success: false,
+    status: 'FAILED',
+    provider: res?.provider || 'Resend',
+    providerAccepted: false,
+    deliveryConfirmed: false,
+    idempotencyKey: params.idempotencyKey,
+    error: res?.error || `Failed to send ${meta.shortLabel} email.`
+  };
+}
+
+export async function sendCustomOrderPaymentEventWhatsappOrSms(params: {
+  eventType: CustomOrderPaymentEventType;
+  order: any;
+  payment?: any;
+  publicOrigin?: string;
+  idempotencyKey?: string;
+}): Promise<NotificationAttemptResult> {
+  const e164Phone = formatIndianE164Phone(params.order?.phone);
+  if (!e164Phone) {
+    return {
+      success: false,
+      status: 'FAILED',
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      idempotencyKey: params.idempotencyKey,
+      error: 'Valid customer mobile number is missing.'
+    };
+  }
+
+  const waToken = (process.env.WHATSAPP_CLOUD_ACCESS_TOKEN || '').trim();
+  const waPhoneNumberId = (process.env.WHATSAPP_CLOUD_PHONE_NUMBER_ID || '').trim();
+  const waApiVersion = (process.env.WHATSAPP_CLOUD_API_VERSION || 'v19.0').trim();
+  const waTemplate = (process.env.WHATSAPP_CLOUD_TEMPLATE_NAME || '').trim();
+  const waTemplateLang = (process.env.WHATSAPP_CLOUD_TEMPLATE_LANG || 'en').trim();
+
+  if (!waToken || !waPhoneNumberId) {
+    return {
+      success: false,
+      status: 'FAILED',
+      provider: 'UNCONFIGURED',
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      idempotencyKey: params.idempotencyKey,
+      error: 'WhatsApp Cloud API credentials are not configured in environment variables.'
+    };
+  }
+
+  const strictProd = process.env.NODE_ENV === 'production' && !process.env.VITEST;
+  if (strictProd && !waTemplate && process.env.WHATSAPP_CLOUD_ALLOW_FREEFORM !== 'true') {
+    return {
+      success: false,
+      status: 'FAILED',
+      provider: 'WhatsApp Cloud API',
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      idempotencyKey: params.idempotencyKey,
+      error: 'WHATSAPP_CLOUD_TEMPLATE_NAME (approved template) is required in production.'
+    };
+  }
+
+  const meta = getPaymentEventMeta(params.eventType);
+  const payUrl = buildCustomOrderPayUrl(params.order, params.publicOrigin);
+  const orderId = String(params.order?.id || '');
+  const customerName = String(params.order?.customerName || 'Customer').trim();
+  const amt = Number(
+    params.payment?.receivedAmount && params.payment.status === 'SUCCESS'
+      ? params.payment.receivedAmount
+      : params.payment?.requestedAmount ?? params.order?.requestedAdvanceAmount ?? params.order?.outstandingBalance ?? 0
+  );
+  const outstanding = Math.max(0, Number(params.order?.outstandingBalance ?? 0));
+  const body = `NEXRA 3D: ${meta.heading} for Order ${orderId}. Amount: Rs. ${amt.toFixed(2)}. Balance: Rs. ${outstanding.toFixed(2)}. Link: ${payUrl}`;
+
+  const payload = waTemplate
+    ? {
+        messaging_product: 'whatsapp',
+        to: e164Phone.replace(/^\+/, ''),
+        type: 'template',
+        template: {
+          name: waTemplate,
+          language: { code: waTemplateLang },
+          components: [
+            {
+              type: 'body',
+              parameters: [
+                { type: 'text', text: customerName },
+                { type: 'text', text: `${meta.heading} (${orderId})` },
+                { type: 'text', text: `₹${amt.toFixed(2)}` },
+                { type: 'text', text: payUrl }
+              ]
+            }
+          ]
+        }
+      }
+    : {
+        messaging_product: 'whatsapp',
+        to: e164Phone.replace(/^\+/, ''),
+        type: 'text',
+        text: { preview_url: false, body }
+      };
+
+  try {
+    const res = await fetch(
+      `https://graph.facebook.com/${encodeURIComponent(waApiVersion)}/${encodeURIComponent(waPhoneNumberId)}/messages`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${waToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(8000)
+      }
+    );
+    const data: any = await res.json().catch(() => ({}));
+    if (res.ok && data?.messages?.[0]?.id) {
+      return {
+        success: true,
+        status: 'SENT',
+        provider: 'WhatsApp Cloud API',
+        providerAccepted: true,
+        deliveryConfirmed: false,
+        idempotencyKey: params.idempotencyKey,
+        messageId: String(data.messages[0].id),
+        sentAt: new Date().toISOString()
+      };
+    }
+    return {
+      success: false,
+      status: 'FAILED',
+      provider: 'WhatsApp Cloud API',
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      idempotencyKey: params.idempotencyKey,
+      error: data?.error?.message || `WhatsApp Cloud API HTTP ${res.status}`
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      status: 'FAILED',
+      provider: 'WhatsApp Cloud API',
+      providerAccepted: false,
+      deliveryConfirmed: false,
+      idempotencyKey: params.idempotencyKey,
+      error: err?.message || 'WhatsApp notification request failed.'
+    };
+  }
+}
+
 

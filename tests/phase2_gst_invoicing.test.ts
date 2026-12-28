@@ -658,6 +658,6 @@ describe('Phase 2: GST Invoicing, HSN/SAC, Credit Notes & Reports', () => {
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(xlsxBuf as any);
     const sheetNames = wb.worksheets.map((ws) => ws.name);
-    expect(sheetNames).toEqual(['Sales Register', 'HSN-SAC Summary', 'B2B Invoices', 'B2C Invoices', 'Compliance Notes']);
+    expect(sheetNames).toEqual(['Sales Register', 'HSN-SAC Summary', 'B2B Invoices', 'B2C Invoices', 'Custom Order Payments', 'Compliance Notes']);
   });
 });

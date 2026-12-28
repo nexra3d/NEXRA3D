@@ -136,6 +136,8 @@ export interface GstPdfDocumentData {
   paymentDate?: Date | string | null;
   paymentStatus?: 'PAID' | 'UNPAID' | 'PARTIAL' | null;
   paymentEntries?: PdfPaymentEntry[];
+  totalReceivedAmount?: number | null;
+  balanceDueAmount?: number | null;
   supplyType: 'B2B' | 'B2C';
   reverseCharge?: boolean;
   placeOfSupplyState: string;
@@ -1088,10 +1090,36 @@ export async function generateGstDocumentPdf(
   drawVerticalGridForBody(tableBodyStartY, y);
   drawHLine(BOX_LEFT, BOX_RIGHT, y);
 
+  const prePaymentEntries: PdfPaymentEntry[] =
+    Array.isArray(data.paymentEntries) && data.paymentEntries.length > 0
+      ? data.paymentEntries
+      : data.paymentStatus === 'UNPAID'
+      ? []
+      : data.paymentDate || data.paymentMethod
+      ? [
+          {
+            date: data.paymentDate || data.issueDate,
+            method: String(data.paymentMethod || 'Cashfree'),
+            amount: data.totalAmount,
+            reference: data.paymentReference || null
+          }
+        ]
+      : [];
+  const showMultiSummary =
+    prePaymentEntries.length > 1 ||
+    data.paymentStatus === 'PARTIAL' ||
+    (typeof data.balanceDueAmount === 'number' && data.balanceDueAmount > 0.005);
+  const dynamicPayBodyH = Math.max(
+    PAY_BODY_H,
+    prePaymentEntries.length > 3 || showMultiSummary
+      ? 14 + prePaymentEntries.length * 14 + (showMultiSummary ? 22 : 0)
+      : PAY_BODY_H
+  );
+
   // If bottom block doesn't fit on the current page, move it to a new page cleanly
   const summaryLines = buildTaxSummaryLines(data, heading.isNonGst);
   const dynamicSummaryH = Math.max(MIN_SUMMARY_ROW_H, 16 + summaryLines.length * 19.5);
-  const totalBottomBlockH = dynamicSummaryH + PAY_HEADER_H + PAY_BODY_H;
+  const totalBottomBlockH = dynamicSummaryH + PAY_HEADER_H + dynamicPayBodyH;
 
   if (y + totalBottomBlockH > PAGE_HEIGHT - 68) {
     doc.addPage();
@@ -1106,8 +1134,11 @@ export async function generateGstDocumentPdf(
   const wordsFinal = wordsRaw ? `${wordsRaw}.` : '-';
   const notesText = String(data.notes || 'Thanks for your business.').trim() || 'Thanks for your business.';
 
-  doc.font(FONT_REGULAR).fontSize(10.5);
+  const notesFont = notesText.includes('₹') ? FONT_RUPEE_REG : FONT_REGULAR;
+  const wordsFont = wordsFinal.includes('₹') ? FONT_RUPEE_REG : FONT_REGULAR;
+  doc.font(wordsFont).fontSize(10.5);
   const wordsH = doc.heightOfString(wordsFinal, { width: SUMMARY_DIVIDER_X - BOX_LEFT - 14, lineGap: 1.5 });
+  doc.font(notesFont).fontSize(10.5);
   const notesH = doc.heightOfString(notesText, { width: SUMMARY_DIVIDER_X - BOX_LEFT - 14, lineGap: 1.5 });
   const leftSummaryH = Math.ceil(22 + wordsH + 22 + notesH + 10);
   const summaryRowH = Math.max(dynamicSummaryH, leftSummaryH);
@@ -1127,7 +1158,7 @@ export async function generateGstDocumentPdf(
     width: SUMMARY_DIVIDER_X - BOX_LEFT - 11
   });
   ly = doc.y + 5;
-  doc.font(FONT_REGULAR).fontSize(10.5).text(wordsFinal, BOX_LEFT + 5.6, ly, {
+  doc.font(wordsFont).fontSize(10.5).text(wordsFinal, BOX_LEFT + 5.6, ly, {
     width: SUMMARY_DIVIDER_X - BOX_LEFT - 12,
     lineGap: 1.5
   });
@@ -1136,7 +1167,7 @@ export async function generateGstDocumentPdf(
     width: SUMMARY_DIVIDER_X - BOX_LEFT - 11
   });
   ly = doc.y + 4;
-  doc.font(FONT_REGULAR).fontSize(10.5).text(notesText, BOX_LEFT + 5.6, ly, {
+  doc.font(notesFont).fontSize(10.5).text(notesText, BOX_LEFT + 5.6, ly, {
     width: SUMMARY_DIVIDER_X - BOX_LEFT - 12,
     lineGap: 1.5
   });
@@ -1175,7 +1206,7 @@ export async function generateGstDocumentPdf(
   // =========================================================================
   const payHeaderTop = summaryBottom;
   const payHeaderBottom = payHeaderTop + PAY_HEADER_H;
-  const payBottom = payHeaderBottom + PAY_BODY_H;
+  const payBottom = payHeaderBottom + dynamicPayBodyH;
 
   drawVLine(BOX_LEFT, payHeaderTop, payBottom);
   drawVLine(SUMMARY_DIVIDER_X, payHeaderTop, payBottom);
@@ -1194,21 +1225,7 @@ export async function generateGstDocumentPdf(
     });
 
   // Left Body: actual verified payments OR unpaid status (never fabricates UPI)
-  const paymentEntries: PdfPaymentEntry[] =
-    Array.isArray(data.paymentEntries) && data.paymentEntries.length > 0
-      ? data.paymentEntries
-      : data.paymentStatus === 'UNPAID'
-      ? []
-      : data.paymentDate || data.paymentMethod
-      ? [
-          {
-            date: data.paymentDate || data.issueDate,
-            method: String(data.paymentMethod || 'Cashfree'),
-            amount: data.totalAmount,
-            reference: data.paymentReference || null
-          }
-        ]
-      : [];
+  const paymentEntries: PdfPaymentEntry[] = prePaymentEntries;
 
   if (paymentEntries.length === 0) {
     doc
@@ -1224,31 +1241,74 @@ export async function generateGstDocumentPdf(
       align: 'left',
       suffix: ' /-'
     });
+  } else if (paymentEntries.length === 1 && !showMultiSummary) {
+    // Exact reference single-payment row layout (pixel-identical to N3D_001_2026-27.pdf)
+    const pe = paymentEntries[0];
+    const py = payHeaderBottom + 6;
+    doc
+      .fillColor('#000000')
+      .font(FONT_REGULAR)
+      .fontSize(10.8)
+      .text(fmtDateDdMmYyyy(pe.date), BOX_LEFT + 16, py, { width: 76, lineBreak: false });
+    doc
+      .font(FONT_REGULAR)
+      .fontSize(10.8)
+      .text(String(pe.method || 'Cashfree'), BOX_LEFT + 102, py, {
+        width: 102,
+        align: 'center',
+        lineBreak: false,
+        ellipsis: true
+      });
+    drawMoney(fmtNumCompact(pe.amount), BOX_LEFT + 206, py, SUMMARY_DIVIDER_X - (BOX_LEFT + 206) - 10, 10.8, {
+      align: 'right',
+      suffix: ' /-'
+    });
   } else {
-    let py = payHeaderBottom + (paymentEntries.length === 1 ? 6 : 4);
-    const pFont = paymentEntries.length > 2 ? 9.2 : 10.8;
-    const pStep = paymentEntries.length > 2 ? 15 : 18;
-    for (const pe of paymentEntries.slice(0, 3)) {
+    // Multiple verified payments / partial settlement view inside the exact Payment Details box
+    let py = payHeaderBottom + 5;
+    const pFont = 8.4;
+    const pStep = 13.5;
+    for (const pe of paymentEntries) {
       doc
         .fillColor('#000000')
         .font(FONT_REGULAR)
         .fontSize(pFont)
-        .text(fmtDateDdMmYyyy(pe.date), BOX_LEFT + 16, py, { width: 76, lineBreak: false });
+        .text(fmtDateDdMmYyyy(pe.date), BOX_LEFT + 8, py, { width: 58, lineBreak: false });
       doc
         .font(FONT_REGULAR)
         .fontSize(pFont)
-        .text(String(pe.method || 'Cashfree'), BOX_LEFT + 102, py, {
-          width: 102,
-          align: 'center',
+        .text(String(pe.method || 'Cashfree'), BOX_LEFT + 68, py, {
+          width: 146,
+          align: 'left',
           lineBreak: false,
           ellipsis: true
         });
-      drawMoney(fmtNumCompact(pe.amount), BOX_LEFT + 206, py, SUMMARY_DIVIDER_X - (BOX_LEFT + 206) - 10, pFont, {
+      drawMoney(fmtNumCompact(pe.amount), BOX_LEFT + 214, py, SUMMARY_DIVIDER_X - (BOX_LEFT + 214) - 8, pFont, {
         align: 'right',
         suffix: ' /-'
       });
       py += pStep;
     }
+
+    const totalReceived =
+      typeof data.totalReceivedAmount === 'number'
+        ? data.totalReceivedAmount
+        : paymentEntries.reduce((acc, p) => acc + Number(p.amount || 0), 0);
+    const balanceDue =
+      typeof data.balanceDueAmount === 'number'
+        ? Math.max(0, data.balanceDueAmount)
+        : Math.max(0, Number(data.totalAmount || 0) - totalReceived);
+
+    const lineY = Math.min(payBottom - 20, py + 2);
+    drawHLine(BOX_LEFT + 6, SUMMARY_DIVIDER_X - 6, lineY);
+    const footerY = lineY + 4.5;
+    doc.fillColor('#000000').font(FONT_BOLD).fontSize(8.4).text('Total Received:', BOX_LEFT + 8, footerY, { width: 70, lineBreak: false });
+    drawMoney(fmtNumCompact(totalReceived), BOX_LEFT + 76, footerY, 74, 8.4, { align: 'left', bold: true });
+    doc.fillColor('#000000').font(FONT_BOLD).fontSize(8.4).text('Balance Due:', BOX_LEFT + 160, footerY, { width: 58, lineBreak: false });
+    drawMoney(fmtNumCompact(balanceDue), BOX_LEFT + 216, footerY, SUMMARY_DIVIDER_X - (BOX_LEFT + 216) - 8, 8.4, {
+      align: 'right',
+      bold: true
+    });
   }
 
   // Right: Authorised Signatory (matches reference PDF exactly)

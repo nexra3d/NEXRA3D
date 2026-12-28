@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
@@ -24,7 +25,7 @@ import {
 import { generateGstDocumentPdf, type PdfSupplierInfo } from '../src/lib/invoicePdf';
 import { sendInvoiceEmail } from '../src/lib/notifications';
 
-const SAMPLE_OUT_DIR = '/.aistudio/artifacts/brain/bea6f3ca-095e-4159-bfad-ebee01e7caa8/phase2_samples';
+const SAMPLE_OUT_DIR = path.join(os.tmpdir(), 'nexra3d-reference-invoice-samples');
 
 const refSupplier: PdfSupplierInfo = {
   legalName: 'VL AEROSPACE PRIVATE LIMITED',
@@ -372,23 +373,334 @@ describe('Exact Reference Company Invoice Format (N3D/001/2026-27)', () => {
     expect(['SENT', 'SIMULATED', 'SKIPPED', 'FAILED']).toContain(res.status);
   });
 
-  it('confirms all 8 watermarked reference sample PDFs exist and are valid PDFs', () => {
-    const expectedFiles = [
-      '01_b2b_interstate_single_product.pdf',
-      '02_b2c_intrastate_single_product.pdf',
-      '03_custom_store_pickup.pdf',
-      '04_custom_home_delivery.pdf',
-      '05_regular_website_order.pdf',
-      '06_multi_hsn_multi_gst_rates.pdf',
-      '07_multipage_invoice.pdf',
-      '08_credit_note.pdf'
+  afterAll(() => {
+    try {
+      fs.rmSync(SAMPLE_OUT_DIR, { recursive: true, force: true });
+    } catch {
+      // non-fatal cleanup
+    }
+  });
+
+  it('confirms all 8 watermarked reference sample PDFs exist and are valid PDFs', async () => {
+    fs.rmSync(SAMPLE_OUT_DIR, { recursive: true, force: true });
+    fs.mkdirSync(SAMPLE_OUT_DIR, { recursive: true });
+
+    const singleLineItem = (
+      name: string,
+      hsn: string,
+      qty: number,
+      rate: number,
+      gstRate: number,
+      isIntra: boolean
+    ) => {
+      const taxable = Number((qty * rate).toFixed(2));
+      const gst = Number(((taxable * gstRate) / 100).toFixed(2));
+      const half = Number((gst / 2).toFixed(2));
+      return {
+        name,
+        hsnSacCode: hsn,
+        quantity: qty,
+        unit: 'NOS',
+        unitPrice: rate,
+        grossAmount: taxable,
+        discountAmount: 0,
+        taxableAmount: taxable,
+        gstRate,
+        cgstRate: isIntra ? gstRate / 2 : 0,
+        cgstAmount: isIntra ? half : 0,
+        sgstRate: isIntra ? gstRate / 2 : 0,
+        sgstAmount: isIntra ? Number((gst - half).toFixed(2)) : 0,
+        igstRate: isIntra ? 0 : gstRate,
+        igstAmount: isIntra ? 0 : gst,
+        totalGstAmount: gst,
+        lineTotal: Number((taxable + gst).toFixed(2))
+      };
+    };
+
+    const specs: Array<{ filename: string; data: any }> = [
+      {
+        filename: '01_b2b_interstate_single_product.pdf',
+        data: {
+          documentKind: 'TAX_INVOICE',
+          documentNumber: 'N3D/001/2026-27',
+          financialYear: '2026-27',
+          issueDate: '2026-11-14T06:00:00Z',
+          referenceQuotationNo: '-',
+          paymentDate: '2026-11-13T06:00:00Z',
+          paymentMethod: 'UPI',
+          paymentStatus: 'PAID',
+          supplyType: 'B2B',
+          isIntraState: false,
+          placeOfSupplyState: 'Uttar Pradesh',
+          placeOfSupplyCode: '09',
+          gstMode: 'EXCLUSIVE',
+          supplier: refSupplier,
+          customer: { name: 'Sample B2B Pvt Ltd', billingType: 'B2B', gstin: '09ABCDE1234F1Z5', billingState: 'Uttar Pradesh' },
+          items: [singleLineItem('Custom Bike 3D Printed – 8 inches', '39269099', 1, 1599, 18, false)],
+          hsnSummary: [],
+          subtotalAmount: 1599,
+          discountAmount: 0,
+          deliveryCharges: 0,
+          taxableAmount: 1599,
+          cgstAmount: 0,
+          sgstAmount: 0,
+          igstAmount: 287.82,
+          totalGstAmount: 287.82,
+          totalAmount: 1886.82,
+          amountInWords: numberToIndianCurrencyWords(1886.82),
+          notes: 'Thanks for your business.',
+          isSample: true
+        }
+      },
+      {
+        filename: '02_b2c_intrastate_single_product.pdf',
+        data: {
+          documentKind: 'TAX_INVOICE',
+          documentNumber: 'N3D/002/2026-27',
+          financialYear: '2026-27',
+          issueDate: '2026-11-15T06:00:00Z',
+          paymentDate: '2026-11-15T06:00:00Z',
+          paymentMethod: 'UPI',
+          paymentStatus: 'PAID',
+          supplyType: 'B2C',
+          isIntraState: true,
+          placeOfSupplyState: 'Telangana',
+          placeOfSupplyCode: '36',
+          gstMode: 'EXCLUSIVE',
+          supplier: refSupplier,
+          customer: { name: 'Rohan Sharma', billingType: 'B2C', billingState: 'Telangana' },
+          items: [singleLineItem('3D Moon Lamp 15cm', '94052090', 1, 1000, 18, true)],
+          hsnSummary: [],
+          subtotalAmount: 1000,
+          discountAmount: 0,
+          deliveryCharges: 0,
+          taxableAmount: 1000,
+          cgstAmount: 90,
+          sgstAmount: 90,
+          igstAmount: 0,
+          totalGstAmount: 180,
+          totalAmount: 1180,
+          amountInWords: numberToIndianCurrencyWords(1180),
+          isSample: true
+        }
+      },
+      {
+        filename: '03_custom_store_pickup.pdf',
+        data: {
+          documentKind: 'TAX_INVOICE',
+          documentNumber: 'N3D/003/2026-27',
+          financialYear: '2026-27',
+          issueDate: '2026-11-16T06:00:00Z',
+          paymentDate: '2026-11-16T06:00:00Z',
+          paymentMethod: 'Credit Card',
+          paymentStatus: 'PAID',
+          supplyType: 'B2C',
+          isIntraState: true,
+          placeOfSupplyState: 'Telangana',
+          placeOfSupplyCode: '36',
+          gstMode: 'EXCLUSIVE',
+          supplier: refSupplier,
+          customer: { name: 'Pickup Buyer', billingType: 'B2C', billingState: 'Telangana' },
+          items: [singleLineItem('Custom Lithophane Frame – Store Pickup', '39269099', 1, 2000, 18, true)],
+          hsnSummary: [],
+          subtotalAmount: 2000,
+          discountAmount: 0,
+          deliveryCharges: 0,
+          taxableAmount: 2000,
+          cgstAmount: 180,
+          sgstAmount: 180,
+          igstAmount: 0,
+          totalGstAmount: 360,
+          totalAmount: 2360,
+          amountInWords: numberToIndianCurrencyWords(2360),
+          isSample: true
+        }
+      },
+      {
+        filename: '04_custom_home_delivery.pdf',
+        data: {
+          documentKind: 'TAX_INVOICE',
+          documentNumber: 'N3D/004/2026-27',
+          financialYear: '2026-27',
+          issueDate: '2026-11-17T06:00:00Z',
+          paymentDate: '2026-11-17T06:00:00Z',
+          paymentMethod: 'Net Banking',
+          paymentStatus: 'PAID',
+          supplyType: 'B2C',
+          isIntraState: false,
+          placeOfSupplyState: 'Karnataka',
+          placeOfSupplyCode: '29',
+          gstMode: 'EXCLUSIVE',
+          supplier: refSupplier,
+          customer: { name: 'Delivery Buyer', billingType: 'B2C', billingState: 'Karnataka' },
+          items: [
+            singleLineItem('Custom Drone Canopy', '39269099', 1, 3000, 18, false),
+            { ...singleLineItem('Shipping & Handling (Delhivery)', '996812', 1, 120, 18, false), isShipping: true }
+          ],
+          hsnSummary: [],
+          subtotalAmount: 3000,
+          discountAmount: 0,
+          deliveryCharges: 120,
+          taxableAmount: 3120,
+          cgstAmount: 0,
+          sgstAmount: 0,
+          igstAmount: 561.6,
+          totalGstAmount: 561.6,
+          totalAmount: 3681.6,
+          amountInWords: numberToIndianCurrencyWords(3681.6),
+          isSample: true
+        }
+      },
+      {
+        filename: '05_regular_website_order.pdf',
+        data: {
+          documentKind: 'TAX_INVOICE',
+          documentNumber: 'N3D/005/2026-27',
+          financialYear: '2026-27',
+          issueDate: '2026-11-18T06:00:00Z',
+          paymentDate: '2026-11-18T06:00:00Z',
+          paymentMethod: 'Debit Card',
+          paymentStatus: 'PAID',
+          supplyType: 'B2C',
+          isIntraState: false,
+          placeOfSupplyState: 'Maharashtra',
+          placeOfSupplyCode: '27',
+          gstMode: 'INCLUSIVE',
+          supplier: refSupplier,
+          customer: { name: 'Storefront Buyer', billingType: 'B2C', billingState: 'Maharashtra' },
+          items: [singleLineItem('Articulated Dragon Desk Model', '39269099', 2, 750, 18, false)],
+          hsnSummary: [],
+          subtotalAmount: 1500,
+          discountAmount: 0,
+          deliveryCharges: 0,
+          taxableAmount: 1500,
+          cgstAmount: 0,
+          sgstAmount: 0,
+          igstAmount: 270,
+          totalGstAmount: 270,
+          totalAmount: 1770,
+          amountInWords: numberToIndianCurrencyWords(1770),
+          isSample: true
+        }
+      },
+      {
+        filename: '06_multi_hsn_multi_gst_rates.pdf',
+        data: {
+          documentKind: 'TAX_INVOICE',
+          documentNumber: 'N3D/006/2026-27',
+          financialYear: '2026-27',
+          issueDate: '2026-11-19T06:00:00Z',
+          paymentDate: '2026-11-19T06:00:00Z',
+          paymentMethod: 'Bank Transfer',
+          paymentStatus: 'PAID',
+          supplyType: 'B2B',
+          isIntraState: true,
+          placeOfSupplyState: 'Telangana',
+          placeOfSupplyCode: '36',
+          gstMode: 'EXCLUSIVE',
+          supplier: refSupplier,
+          customer: { name: 'Aero Lab Pvt Ltd', billingType: 'B2B', gstin: '36ABCDE1234F1Z5', billingState: 'Telangana' },
+          items: [
+            singleLineItem('3D Printed Enclosure', '39269099', 2, 1000, 18, true),
+            singleLineItem('Printed Instruction Booklet', '49011020', 2, 250, 12, true)
+          ],
+          hsnSummary: [],
+          subtotalAmount: 2500,
+          discountAmount: 0,
+          deliveryCharges: 0,
+          taxableAmount: 2500,
+          cgstAmount: 210,
+          sgstAmount: 210,
+          igstAmount: 0,
+          totalGstAmount: 420,
+          totalAmount: 2920,
+          amountInWords: numberToIndianCurrencyWords(2920),
+          isSample: true
+        }
+      },
+      {
+        filename: '07_multipage_invoice.pdf',
+        data: {
+          documentKind: 'TAX_INVOICE',
+          documentNumber: 'N3D/007/2026-27',
+          financialYear: '2026-27',
+          issueDate: '2026-11-20T06:00:00Z',
+          paymentStatus: 'UNPAID',
+          supplyType: 'B2B',
+          isIntraState: true,
+          placeOfSupplyState: 'Telangana',
+          placeOfSupplyCode: '36',
+          gstMode: 'EXCLUSIVE',
+          supplier: refSupplier,
+          customer: { name: 'Robotics Ltd', billingType: 'B2B', billingState: 'Telangana' },
+          items: Array.from({ length: 22 }, (_, i) =>
+            singleLineItem(`Custom Robotics Part #${i + 1}`, '39269099', 1, 500, 18, true)
+          ),
+          hsnSummary: [],
+          subtotalAmount: 11000,
+          discountAmount: 0,
+          deliveryCharges: 0,
+          taxableAmount: 11000,
+          cgstAmount: 990,
+          sgstAmount: 990,
+          igstAmount: 0,
+          totalGstAmount: 1980,
+          totalAmount: 12980,
+          amountInWords: numberToIndianCurrencyWords(12980),
+          isSample: true
+        }
+      },
+      {
+        filename: '08_credit_note.pdf',
+        data: {
+          documentKind: 'CREDIT_NOTE',
+          documentNumber: 'CN/001/2026-27',
+          financialYear: '2026-27',
+          issueDate: '2026-11-22T06:00:00Z',
+          originalInvoiceNumber: 'N3D/001/2026-27',
+          originalInvoiceDate: '2026-11-14T06:00:00Z',
+          reason: 'Returned damaged bracket',
+          paymentStatus: 'PAID',
+          supplyType: 'B2B',
+          isIntraState: false,
+          placeOfSupplyState: 'Uttar Pradesh',
+          placeOfSupplyCode: '09',
+          gstMode: 'EXCLUSIVE',
+          supplier: refSupplier,
+          customer: { name: 'Sample B2B Pvt Ltd', billingType: 'B2B', gstin: '09ABCDE1234F1Z5', billingState: 'Uttar Pradesh' },
+          items: [singleLineItem('Custom Bike 3D Printed – Refunded Unit', '39269099', 1, 500, 18, false)],
+          hsnSummary: [],
+          subtotalAmount: 500,
+          discountAmount: 0,
+          deliveryCharges: 0,
+          taxableAmount: 500,
+          cgstAmount: 0,
+          sgstAmount: 0,
+          igstAmount: 90,
+          totalGstAmount: 90,
+          totalAmount: 590,
+          amountInWords: numberToIndianCurrencyWords(590),
+          isSample: true
+        }
+      }
     ];
+
+    for (const s of specs) {
+      const generated = await generateGstDocumentPdf(s.data);
+      fs.writeFileSync(path.join(SAMPLE_OUT_DIR, s.filename), generated.buffer);
+    }
+
+    const expectedFiles = specs.map((s) => s.filename);
     for (const f of expectedFiles) {
       const fullPath = path.join(SAMPLE_OUT_DIR, f);
       expect(fs.existsSync(fullPath)).toBe(true);
       const buf = fs.readFileSync(fullPath);
       expect(buf.length).toBeGreaterThan(50000);
       expect(buf.subarray(0, 5).toString()).toBe('%PDF-');
+      if (f === '07_multipage_invoice.pdf') {
+        const pageMatches = buf.toString('latin1').match(/\/Type \/Page\b/g) || [];
+        expect(pageMatches.length).toBeGreaterThanOrEqual(2);
+      }
     }
   });
 });

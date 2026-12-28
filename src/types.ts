@@ -384,6 +384,11 @@ export interface SalesReport {
     pendingPaymentsAmount: number;
     pendingPaymentsCount: number;
     successfulPaymentsCount: number;
+    totalCustomOrderValue?: number;
+    advancePaymentsReceived?: number;
+    totalRefunded?: number;
+    outstandingBalance?: number;
+    partiallyPaidOrdersCount?: number;
   };
 }
 
@@ -491,8 +496,81 @@ export interface SiteSetting {
 }
 
 export type CustomOrderDeliveryType = 'STORE_PICKUP' | 'HOME_DELIVERY' | 'COURIER_DELIVERY';
-export type CustomOrderPaymentStatus = 'AWAITING_PAYMENT' | 'PAID' | 'CANCELLED' | 'EXPIRED';
+export type CustomOrderPaymentStatus =
+  | 'AWAITING_PAYMENT'
+  | 'PARTIALLY_PAID'
+  | 'PAID'
+  | 'CANCELLED'
+  | 'EXPIRED'
+  | 'PARTIALLY_REFUNDED'
+  | 'REFUNDED';
 export type CustomOrderNotificationStatus = 'PENDING' | 'SENT' | 'DELIVERED' | 'FAILED';
+export type CustomOrderPaymentCollectionType = 'FULL' | 'ADVANCE';
+export type CustomOrderAdvanceType = 'PERCENTAGE' | 'FIXED';
+export type CustomOrderPaymentPurpose = 'FULL' | 'ADVANCE' | 'BALANCE' | 'INSTALLMENT';
+export type CustomOrderManufacturingStatus =
+  | 'PENDING_CONFIRMATION'
+  | 'AWAITING_ADVANCE'
+  | 'CONFIRMED'
+  | 'IN_PRODUCTION'
+  | 'QUALITY_CHECK'
+  | 'READY_FOR_DISPATCH'
+  | 'READY_FOR_PICKUP'
+  | 'DISPATCHED'
+  | 'DELIVERED'
+  | 'ON_HOLD'
+  | 'CANCELLED';
+
+export interface CustomOrderPaymentRecord {
+  id: string;
+  customOrderId: string;
+  purpose: CustomOrderPaymentPurpose;
+  requestedAmount: number;
+  receivedAmount: number;
+  refundedAmount?: number;
+  currency?: string;
+  paymentProvider: string;
+  paymentMethod?: string | null;
+  status: 'CREATED' | 'PENDING' | 'SUCCESS' | 'FAILED' | 'EXPIRED' | 'CANCELLED' | 'PARTIALLY_REFUNDED' | 'REFUNDED';
+  cashfreeOrderId?: string | null;
+  cashfreeLinkId?: string | null;
+  cashfreePaymentId?: string | null;
+  transactionReference?: string | null;
+  bankReference?: string | null;
+  receiptNumber?: string | null;
+  receiptIssuedAt?: string | null;
+  receiptPdfUrl?: string | null;
+  qrImageUrl?: string | null;
+  paymentLink?: string | null;
+  isSimulated?: boolean;
+  expiresAt?: string | null;
+  paidAt?: string | null;
+  verifiedAt?: string | null;
+  verificationSource?: string | null;
+  failureReason?: string | null;
+  refundReference?: string | null;
+  refundReason?: string | null;
+  refundedAt?: string | null;
+  recordedBy?: string | null;
+  adminRemarks?: string | null;
+  evidenceReference?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface CustomOrderPaymentSummary {
+  totalOrderValue: number;
+  totalReceivedAmount: number;
+  totalRefundedAmount: number;
+  netReceivedAmount: number;
+  outstandingBalance: number;
+  overpaymentAmount: number;
+  requestedAdvanceAmount: number;
+  activeAttempt?: CustomOrderPaymentRecord | null;
+  successfulPaymentsCount: number;
+  isFullyPaid: boolean;
+  isPartiallyPaid: boolean;
+}
 
 export interface CustomOrder {
   id: string;
@@ -543,6 +621,30 @@ export interface CustomOrder {
   previewApprovalHash?: string | null;
   notes?: string | null;
   paymentStatus: CustomOrderPaymentStatus;
+  paymentCollectionType?: CustomOrderPaymentCollectionType;
+  advanceType?: CustomOrderAdvanceType | null;
+  advancePercentage?: number | null;
+  requestedAdvanceAmount?: number | null;
+  totalReceivedAmount?: number;
+  totalRefundedAmount?: number;
+  netReceivedAmount?: number;
+  outstandingBalance?: number;
+  overpaymentAmount?: number;
+  fullyPaidAt?: string | null;
+  manufacturingStatus?: CustomOrderManufacturingStatus | null;
+  amendedAt?: string | null;
+  amendmentReason?: string | null;
+  amendmentHistoryJson?: string | null;
+  payments?: CustomOrderPaymentRecord[];
+  paymentSummary?: CustomOrderPaymentSummary;
+  invoice?: {
+    id: string;
+    invoiceNumber: string;
+    documentType?: string;
+    pdfUrl?: string | null;
+    issuedAt?: string | null;
+    paymentStatus?: string | null;
+  } | null;
   razorpayOrderId?: string | null;
   razorpayQrId?: string | null;
   cashfreeOrderId?: string | null;
