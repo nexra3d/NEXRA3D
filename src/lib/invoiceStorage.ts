@@ -135,18 +135,21 @@ export async function storePrivateInvoicePdf(params: {
     }
   }
 
-  // 2. Try confined local disk storage
-  const localPath = writeToLocalDisk(storageKey, params.buffer);
-  if (localPath) {
-    return {
-      provider: 'LOCAL_DISK',
-      bucket: null,
-      storagePath: localPath,
-      sha256,
-      sizeBytes,
-      // In single-instance dev/test, local disk works immediately; serverless read-only falls through to DB_FALLBACK
-      storeDbBase64: keepDbFallback || process.env.INVOICE_DISK_ONLY !== 'true'
-    };
+  // 2. Try confined local disk storage (dev/test/self-hosted only unless explicitly opted in for production)
+  const allowLocalDiskInProd = String(process.env.INVOICE_ALLOW_LOCAL_DISK || '').trim().toLowerCase() === 'true';
+  if (process.env.NODE_ENV !== 'production' || allowLocalDiskInProd) {
+    const localPath = writeToLocalDisk(storageKey, params.buffer);
+    if (localPath) {
+      return {
+        provider: 'LOCAL_DISK',
+        bucket: null,
+        storagePath: localPath,
+        sha256,
+        sizeBytes,
+        // In single-instance dev/test, local disk works immediately; serverless read-only falls through to DB_FALLBACK
+        storeDbBase64: keepDbFallback || process.env.INVOICE_DISK_ONLY !== 'true'
+      };
+    }
   }
 
   // 3. Fallback to PostgreSQL Base64 storage

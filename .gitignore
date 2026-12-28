@@ -6,3 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+.data_store/
+*.data_store/
+phase2_samples/
+phase2_extension_samples/
