@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { getOptimizedImageSources, ImageOptimizationOptions } from '../lib/imageOptimization';
+import { DEFAULT_IMAGE_SRC, getOptimizedImageSources, ImageOptimizationOptions, normalizeImageSrc } from '../lib/imageOptimization';
 
-export interface OptimizedImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
-  src: string;
+export interface OptimizedImageProps extends Omit<React.ImgHTMLAttributes<HTMLImageElement>, 'src'> {
+  src?: string | null;
   alt: string;
   priority?: boolean;
   pictureClassName?: string;
@@ -11,11 +11,19 @@ export interface OptimizedImageProps extends React.ImgHTMLAttributes<HTMLImageEl
   quality?: number;
   widths?: number[];
   sizes?: string;
-  fallbackSrc?: string;
+  fallbackSrc?: string | null;
 }
 
-export const OptimizedImage: React.FC<OptimizedImageProps> = ({
-  src,
+export const OptimizedImage: React.FC<OptimizedImageProps> = ({ src, fallbackSrc, ...props }) => {
+  const sources = [...new Set([normalizeImageSrc(src), normalizeImageSrc(fallbackSrc), DEFAULT_IMAGE_SRC].filter(Boolean))];
+  // Reset the retry sequence when the caller supplies a different image.
+  return <ImageWithFallback key={JSON.stringify(sources)} sources={sources} {...props} />;
+};
+
+type ImageWithFallbackProps = Omit<OptimizedImageProps, 'src' | 'fallbackSrc'> & { sources: string[] };
+
+const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
+  sources,
   alt,
   priority = false,
   className = '',
@@ -25,14 +33,12 @@ export const OptimizedImage: React.FC<OptimizedImageProps> = ({
   quality,
   widths,
   sizes = '(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 33vw',
-  fallbackSrc = 'https://images.unsplash.com/photo-1527977966376-1c8408f9f108?auto=format&fit=crop&q=80&w=800',
   referrerPolicy = 'no-referrer',
   onError,
   ...rest
 }) => {
-  const [hasError, setHasError] = useState(false);
-
-  const activeSrc = hasError ? fallbackSrc : src;
+  const [index, setIndex] = useState(0);
+  const activeSrc = sources[index];
   const optimizationOptions: ImageOptimizationOptions = {
     width,
     height,
@@ -46,8 +52,8 @@ export const OptimizedImage: React.FC<OptimizedImageProps> = ({
   );
 
   const handleError = (e: React.SyntheticEvent<HTMLImageElement, Event>) => {
-    if (!hasError && fallbackSrc && activeSrc !== fallbackSrc) {
-      setHasError(true);
+    if (index + 1 < sources.length) {
+      setIndex(index + 1);
     }
     if (onError) {
       onError(e);

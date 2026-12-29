@@ -4,6 +4,12 @@
  * generates responsive srcSets, and applies quality/width constraints.
  */
 
+export const DEFAULT_IMAGE_SRC = '/logo.svg';
+
+export function normalizeImageSrc(value?: string | null): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 export interface OptimizedImageSources {
   avifSrc: string;
   webpSrc: string;
@@ -73,8 +79,7 @@ export function getOptimizedImageSources(
   rawUrl?: string | null,
   options: ImageOptimizationOptions = {}
 ): OptimizedImageSources {
-  const defaultFallback = 'https://images.unsplash.com/photo-1527977966376-1c8408f9f108?auto=format&fit=crop&q=80&w=800';
-  const url = (rawUrl && typeof rawUrl === 'string' && rawUrl.trim() !== '') ? rawUrl.trim() : defaultFallback;
+  const url = normalizeImageSrc(rawUrl) || DEFAULT_IMAGE_SRC;
   const { width, quality = 80, widths = [320, 480, 640, 800, 1024, 1280] } = options;
 
   // Unsplash Optimization
