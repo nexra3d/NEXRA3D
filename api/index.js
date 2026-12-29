@@ -20779,41 +20779,21 @@ app.get("/api/admin/custom-orders", requireAdminMiddleware, async (req, res) => 
     await autoExpirePendingCustomOrders();
     const { limit, decoded: decodedCursor, page } = parseCursorPagination(req.query, 20);
     const isAll = req.query.all === "true";
-    const whereClause = {};
-    if (decodedCursor && decodedCursor.createdAt) {
-      const cursorDate = new Date(decodedCursor.createdAt);
-      whereClause.AND = [
-        ...whereClause.AND || [],
-        {
-          OR: [
-            { createdAt: { lt: cursorDate } },
-            {
-              createdAt: cursorDate,
-              id: { lt: decodedCursor.id }
-            }
-          ]
-        }
-      ];
-    }
-    const skip = !decodedCursor && page > 1 && !isAll ? (page - 1) * limit : void 0;
-    const take = isAll ? void 0 : limit + 1;
-    const [total, initialOrders] = await Promise.all([
-      prisma.customOrder.count(),
-      prisma.customOrder.findMany({
-        where: whereClause,
-        orderBy: [
-          { createdAt: "desc" },
-          { id: "desc" }
-        ],
-        skip,
-        take
-      })
-    ]);
-    let orders = initialOrders || [];
-    const hasMore = !isAll && orders.length > limit;
-    if (hasMore) {
-      orders = orders.slice(0, limit);
-    }
+    const search = String(req.query.search || "").trim().toLowerCase();
+    const status = String(req.query.status || "").toUpperCase();
+    const history = await prisma.customOrder.findMany({ orderBy: { createdAt: "desc" } });
+    const matches = history.filter((order) => {
+      if (status && status !== "ALL" && order.paymentStatus !== status) return false;
+      return !search || [order.customerName, order.phone, order.email, order.id, order.customOrderName, order.description].some((value) => String(value ?? "").toLowerCase().includes(search));
+    });
+    const timestamp = (order) => new Date(order.createdAt).getTime() || 0;
+    matches.sort((a, b) => timestamp(b) - timestamp(a) || (a.id === b.id ? 0 : a.id < b.id ? 1 : -1));
+    const total = matches.length;
+    const cursorTime = decodedCursor?.createdAt ? new Date(decodedCursor.createdAt).getTime() : NaN;
+    const remaining = decodedCursor && Number.isFinite(cursorTime) ? matches.filter((order) => timestamp(order) < cursorTime || timestamp(order) === cursorTime && order.id < decodedCursor.id) : matches;
+    const offset = decodedCursor || isAll ? 0 : (page - 1) * limit;
+    const orders = isAll ? remaining : remaining.slice(offset, offset + limit);
+    const hasMore = !isAll && offset + orders.length < remaining.length;
     const nextCursor = hasMore && orders.length > 0 ? encodeCursor({ id: orders[orders.length - 1].id, createdAt: orders[orders.length - 1].createdAt }) : null;
     const pagination = buildPaginationMeta({
       total,
@@ -20827,7 +20807,28 @@ app.get("/api/admin/custom-orders", requireAdminMiddleware, async (req, res) => 
     if (!isPaginated || req.query.format === "array") {
       return res.json(orders);
     }
+    const summary = { total: history.length, awaiting: 0, paid: 0, expired: 0, cancelled: 0, totalCollected: 0 };
+    let collectedPaise = 0;
+    for (const order of history) {
+      switch (order.paymentStatus) {
+        case "PAID":
+          summary.paid++;
+          collectedPaise += rupeesToPaise(order.finalPayableAmount ?? order.amount ?? 0);
+          break;
+        case "AWAITING_PAYMENT":
+          summary.awaiting++;
+          break;
+        case "EXPIRED":
+          summary.expired++;
+          break;
+        case "CANCELLED":
+          summary.cancelled++;
+          break;
+      }
+    }
+    summary.totalCollected = collectedPaise / 100;
     return res.json({
+      summary,
       customOrders: orders,
       orders,
       pagination,

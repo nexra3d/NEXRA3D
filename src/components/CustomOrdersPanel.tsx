@@ -127,6 +127,13 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
   const [activeTab, setActiveTab] = useState<'ORDERS' | 'REVIEWS'>('ORDERS');
   const [customOrders, setCustomOrders] = useState<CustomOrder[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [summary, setSummary] = useState({ total: 0, paid: 0, awaiting: 0, expired: 0, cancelled: 0, totalCollected: 0 });
+  const [page, setPage] = useState(1);
+  const [pagination, setPagination] = useState({ total: 0, limit: 20, hasMore: false });
+  const [refresh, setRefresh] = useState(0);
+  const fetchCustomOrders = () => setRefresh(n => n + 1);
+  const [reviewSearch, setReviewSearch] = useState('');
+  const [orderSearch, setOrderSearch] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | CustomOrderPaymentStatus>('ALL');
   const [isDeletingId, setIsDeletingId] = useState<string | null>(null);
@@ -274,11 +281,15 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
   }, []);
 
   // Fetch Custom Orders & saved customers directory
-  const fetchCustomOrders = async () => {
+  const loadOrders = async (signal: AbortSignal) => {
     setIsLoading(true);
     setFetchError(null);
     try {
-      const res = await fetch(`/api/admin/custom-orders?_t=${Date.now()}`, {
+      const params = new URLSearchParams({
+        format: 'object', page: String(page), status: statusFilter, search: orderSearch
+      });
+      const res = await fetch('/api/admin/custom-orders?' + params, {
+        signal,
         headers: {
           ...getAuthHeaders(),
           'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -289,15 +300,18 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
       });
       if (res.ok) {
         const data = await res.json();
-        const items: CustomOrder[] = Array.isArray(data)
-          ? data
-          : data?.customOrders || data?.orders || data?.data || [];
-        if (Array.isArray(items)) {
+        if (signal.aborted) return;
+        const items: CustomOrder[] = data.customOrders;
+        setSummary(data.summary);
+        setPagination(data.pagination);
+        if (page > 1 && !items.length) {
+          setPage(Math.max(1, Math.ceil(data.total / data.limit)));
+        } else {
           setCustomOrders(() => {
             const now = Date.now();
             return items.map((fetchedOrder: CustomOrder) => {
               const saved = recentlySavedRef.current.get(fetchedOrder.id);
-              if (saved && now - saved.timestamp < 30000) {
+              if (saved && saved.order.paymentStatus === fetchedOrder.paymentStatus && now - saved.timestamp < 30000) {
                 return { ...fetchedOrder, ...saved.order };
               }
               return fetchedOrder;
@@ -306,12 +320,12 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
         }
       } else {
         const errJson = await res.json().catch(() => ({}));
-        setFetchError(errJson.error || `Server responded with status ${res.status}`);
+        if (!signal.aborted) setFetchError(errJson.error || `Server responded with status ${res.status}`);
       }
     } catch (err: any) {
-      setFetchError(err.message || 'Error connecting to database');
+      if (!signal.aborted) setFetchError(err.message || 'Error connecting to database');
     } finally {
-      setIsLoading(false);
+      if (!signal.aborted) setIsLoading(false);
     }
   };
 
@@ -355,7 +369,22 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
   };
 
   useEffect(() => {
-    fetchCustomOrders();
+    const controller = new AbortController();
+    void loadOrders(controller.signal);
+    return () => controller.abort();
+  }, [page, orderSearch, statusFilter, refresh]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (searchQuery.trim() !== orderSearch) {
+        setPage(1);
+        setOrderSearch(searchQuery.trim());
+      }
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchQuery, orderSearch]);
+
+  useEffect(() => {
     fetchSavedCustomerDirectory();
     fetchReviews();
   }, []);
@@ -379,6 +408,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             if (updated && updated.paymentStatus !== activeQrOrder.paymentStatus) {
               setActiveQrOrder(updated);
               setCustomOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
+              fetchCustomOrders();
               if (updated.paymentStatus === 'PAID' && onOrderPaid) onOrderPaid();
             }
           }
@@ -887,6 +917,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             : `Custom order ${data.customOrder.id} & 1-hour Cashfree QR generated!`
         );
         setTimeout(() => setActionFeedback(null), 5000);
+        fetchCustomOrders();
         if (onOrdersChange) onOrdersChange();
       }
     } catch (err: any) {
@@ -919,6 +950,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
         if (activeQrOrder?.id === data.customOrder.id) setActiveQrOrder(data.customOrder);
         if (detailModalOrder?.id === data.customOrder.id) setDetailModalOrder(data.customOrder);
         setActionFeedback(data.message || 'New 1-hour Cashfree QR generated on same order.');
+        fetchCustomOrders();
         if (onOrdersChange) onOrdersChange();
       }
     } catch (err: any) {
@@ -1067,6 +1099,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
       setShowcaseModalOrder(null);
       setActionFeedback('Custom order updated successfully.');
       setTimeout(() => setActionFeedback(null), 4000);
+      fetchCustomOrders();
       if (onOrdersChange) onOrdersChange();
     } catch (err: any) {
       setUploadFeedback(`Save failed: ${err.message}`);
@@ -1112,6 +1145,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
         if (detailModalOrder?.id === data.customOrder.id) setDetailModalOrder(data.customOrder);
         setActionFeedback(data.message || 'Payment status checked.');
         if (data.customOrder.paymentStatus === 'PAID' && onOrderPaid) onOrderPaid();
+        fetchCustomOrders();
         if (onOrdersChange) onOrdersChange();
       } else {
         setActionFeedback(data.error || 'Payment has not been credited yet.');
@@ -1169,6 +1203,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
         if (activeQrOrder?.id === data.customOrder.id) setActiveQrOrder(data.customOrder);
         setActionFeedback('Manual offline payment recorded with audit log (MANUAL_OFFLINE).');
         if (onOrderPaid) onOrderPaid();
+        fetchCustomOrders();
         if (onOrdersChange) onOrdersChange();
       }
       setManualPayModal(null);
@@ -1195,6 +1230,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
           setCustomOrders((prev) => prev.map((o) => (o.id === data.customOrder.id ? data.customOrder : o)));
           if (activeQrOrder?.id === data.customOrder.id) setActiveQrOrder(data.customOrder);
           setActionFeedback('QR Code deactivated successfully.');
+          fetchCustomOrders();
           if (onOrdersChange) onOrdersChange();
         }
       }
@@ -1222,6 +1258,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             if (activeQrOrder?.id === orderId) setActiveQrOrder(null);
             if (detailModalOrder?.id === orderId) setDetailModalOrder(null);
             setActionFeedback(`Order ${orderId} deleted.`);
+            fetchCustomOrders();
             if (onOrdersChange) onOrdersChange();
             if (onOrderPaid) onOrderPaid();
           } else {
@@ -1295,26 +1332,8 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
     document.body.removeChild(link);
   };
 
-  const filteredOrders = customOrders.filter((ord) => {
-    const paymentStatus = (ord.paymentStatus || 'AWAITING_PAYMENT').toUpperCase();
-    const matchesStatus = statusFilter === 'ALL' || paymentStatus === statusFilter;
-    const q = searchQuery.toLowerCase().trim();
-    const matchesSearch =
-      !q ||
-      String(ord.customerName || '').toLowerCase().includes(q) ||
-      String(ord.phone || '').includes(q) ||
-      String(ord.email || '').toLowerCase().includes(q) ||
-      String(ord.id || '').toLowerCase().includes(q) ||
-      String(ord.customOrderName || '').toLowerCase().includes(q) ||
-      String(ord.description || '').toLowerCase().includes(q);
-    return matchesStatus && matchesSearch;
-  });
-
-  const totalOrders = customOrders.length;
-  const awaitingCount = customOrders.filter((o) => o.paymentStatus === 'AWAITING_PAYMENT').length;
-  const paidOrders = customOrders.filter((o) => o.paymentStatus === 'PAID');
-  const paidCount = paidOrders.length;
-  const totalSettled = paidOrders.reduce((sum, o) => sum + Number(o.finalPayableAmount ?? o.amount ?? 0), 0);
+  const { total: totalOrders, awaiting: awaitingCount, paid: paidCount, totalCollected: totalSettled } = summary;
+  const pages = Math.max(1, Math.ceil(pagination.total / pagination.limit));
 
   return (
     <div className="space-y-5 text-xs text-slate-800">
@@ -1420,7 +1439,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
           }`}
         >
           <QrCode className="w-3.5 h-3.5" />
-          <span>Custom Orders & QR ({customOrders.length})</span>
+          <span>Custom Orders & QR ({totalOrders})</span>
         </button>
 
         <button
@@ -1466,12 +1485,12 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             <div className="bg-white border border-slate-200 p-3.5 rounded-2xl space-y-1 shadow-xs">
               <span className="text-[10px] font-bold text-emerald-600 uppercase tracking-wider block">Paid & Settled</span>
               <div className="text-xl font-extrabold text-emerald-600">{paidCount}</div>
-              <span className="text-[10px] text-slate-500">Verified Cashfree settlements</span>
+              <span className="text-[10px] text-slate-500">Orders marked paid</span>
             </div>
 
             <div className="bg-white border border-slate-200 p-3.5 rounded-2xl space-y-1 shadow-xs">
               <span className="text-[10px] font-bold text-indigo-600 uppercase tracking-wider block">Total Collected</span>
-              <div className="text-xl font-extrabold text-indigo-600">₹{totalSettled.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
+              <div className="text-xl font-extrabold text-indigo-600">₹{totalSettled.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
               <span className="text-[10px] text-slate-500">Paid orders inclusive of GST & shipping</span>
             </div>
           </div>
@@ -1495,18 +1514,18 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 return (
                   <button
                     key={status}
-                    onClick={() => setStatusFilter(status)}
+                    onClick={() => { setPage(1); setStatusFilter(status); }}
                     className={`px-3 py-1.5 rounded-xl font-semibold text-[11px] whitespace-nowrap cursor-pointer ${
                       isActive
                         ? 'bg-indigo-600 text-white shadow-xs'
                         : 'bg-slate-100 text-slate-600 hover:bg-slate-200 border border-slate-200'
                     }`}
                   >
-                    {status === 'ALL' && `All (${customOrders.length})`}
+                    {status === 'ALL' && `All (${totalOrders})`}
                     {status === 'AWAITING_PAYMENT' && `Awaiting (${awaitingCount})`}
                     {status === 'PAID' && `Paid (${paidCount})`}
-                    {status === 'EXPIRED' && `Expired (${customOrders.filter((o) => o.paymentStatus === 'EXPIRED').length})`}
-                    {status === 'CANCELLED' && `Cancelled (${customOrders.filter((o) => o.paymentStatus === 'CANCELLED').length})`}
+                    {status === 'EXPIRED' && `Expired (${summary.expired})`}
+                    {status === 'CANCELLED' && `Cancelled (${summary.cancelled})`}
                   </button>
                 );
               })}
@@ -1529,7 +1548,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {filteredOrders.length === 0 ? (
+                  {customOrders.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="p-8 text-center text-slate-500">
                         <div className="flex flex-col items-center justify-center space-y-2">
@@ -1542,7 +1561,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredOrders.map((order) => {
+                    customOrders.map((order) => {
                       const isPaid = order.paymentStatus === 'PAID';
                       const isPastExpiry = Boolean(order.expiresAt && new Date(order.expiresAt).getTime() <= Date.now());
                       const isExpired = order.paymentStatus === 'EXPIRED' || (order.paymentStatus === 'AWAITING_PAYMENT' && isPastExpiry);
@@ -1772,6 +1791,13 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                 </tbody>
               </table>
             </div>
+            <nav aria-label="Custom order pages" className="flex items-center justify-between gap-3 border-t p-3 text-xs">
+              <button className="rounded border px-3 py-2 disabled:opacity-40" disabled={isLoading || page === 1}
+                onClick={() => setPage(page - 1)}>Previous</button>
+              <span aria-live="polite">Page {page} of {pages} - {pagination.total} matching orders</span>
+              <button className="rounded border px-3 py-2 disabled:opacity-40" disabled={isLoading || !pagination.hasMore}
+                onClick={() => setPage(page + 1)}>Next</button>
+            </nav>
           </div>
         </>
       ) : (
@@ -1783,8 +1809,8 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
               <input
                 type="text"
                 placeholder="Search reviews..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                value={reviewSearch}
+                onChange={(e) => setReviewSearch(e.target.value)}
                 className="w-full bg-slate-50 border border-slate-300 rounded-xl pl-9 pr-3 py-2 text-xs"
               />
             </div>
