@@ -1,3 +1,4 @@
+import { registerCustomer, createAdmin } from './accounts';
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import crypto from 'crypto';
@@ -28,34 +29,28 @@ describe('NEXRA 3D — Post-Hardening Security Verification & Remediation Audit'
 
   beforeAll(async () => {
     // 1. Create Admin
-    const adminRes = await request(app)
-      .post('/api/auth/register')
-      .send({
-        name: 'SecOps Admin',
-        email: `secops_admin_${Date.now()}@nexra3d.in`,
-        password: 'AdminPassword123!Secure'
-      });
+    const adminRes = await createAdmin({
+      name: 'SecOps Admin',
+      email: `secops_admin_${Date.now()}@nexra3d.in`,
+      password: 'AdminPassword123!Secure'
+    });
     adminToken = adminRes.body.token;
 
     // 2. Create Customer A
-    const custARes = await request(app)
-      .post('/api/auth/register')
-      .send({
-        name: 'Alice Customer',
-        email: `alice_${Date.now()}@example.com`,
-        password: 'AlicePassword123!'
-      });
+    const custARes = await registerCustomer({
+      name: 'Alice Customer',
+      email: `alice_${Date.now()}@example.com`,
+      password: 'AlicePassword123!'
+    });
     customerAToken = custARes.body.token;
     customerAId = custARes.body.user?.id;
 
     // 3. Create Customer B
-    const custBRes = await request(app)
-      .post('/api/auth/register')
-      .send({
-        name: 'Bob Customer',
-        email: `bob_${Date.now()}@example.com`,
-        password: 'BobPassword123!'
-      });
+    const custBRes = await registerCustomer({
+      name: 'Bob Customer',
+      email: `bob_${Date.now()}@example.com`,
+      password: 'BobPassword123!'
+    });
     customerBToken = custBRes.body.token;
     customerBId = custBRes.body.user?.id;
 
@@ -119,13 +114,11 @@ describe('NEXRA 3D — Post-Hardening Security Verification & Remediation Audit'
 
     it('Should invalidate token on logout and reject subsequent requests', async () => {
       // 1. Create a temporary user token
-      const tempRes = await request(app)
-        .post('/api/auth/register')
-        .send({
-          name: 'Logout Test User',
-          email: `temp_logout_${Date.now()}@example.com`,
-          password: 'Password123!Secure'
-        });
+      const tempRes = await registerCustomer({
+        name: 'Logout Test User',
+        email: `temp_logout_${Date.now()}@example.com`,
+        password: 'Password123!Secure'
+      });
       const tempToken = tempRes.body.token;
       expect(tempToken).toBeDefined();
 

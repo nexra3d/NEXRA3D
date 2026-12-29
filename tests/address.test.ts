@@ -1,3 +1,4 @@
+import { registerCustomer } from './accounts';
 import { describe, it, expect } from 'vitest';
 import request from 'supertest';
 import app from '../app';
@@ -10,14 +11,12 @@ describe('4. Address CRUD & Checkout Address Selection Priority', () => {
   let address2Id = '';
 
   it('Setup: Create user for address testing', async () => {
-    const regRes = await request(app)
-      .post('/api/auth/register')
-      .send({
-        email: `addruser_${Date.now()}@example.com`,
-        password: 'Password123!',
-        name: 'Address Test User'
-      });
-    expect(regRes.status).toBe(201);
+    const regRes = await registerCustomer({
+      email: `addruser_${Date.now()}@example.com`,
+      password: 'Password123!',
+      name: 'Address Test User'
+    });
+    expect(regRes.status).toBe(200);
     userToken = regRes.body.token;
     userId = regRes.body.user.id;
   });

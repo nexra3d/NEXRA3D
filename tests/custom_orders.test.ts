@@ -26,6 +26,7 @@ describe('Custom Orders & Cashfree Dynamic QR REST API', () => {
         email: adminEmail,
         name: 'Custom Order Admin',
         password: passwordHash,
+        emailVerified: true,
         role: 'ADMIN'
       }
     });

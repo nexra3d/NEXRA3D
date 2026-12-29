@@ -70,7 +70,6 @@ interface SavedCustomCustomer {
   deliveryCity?: string;
   deliveryState?: string;
   deliveryPincode?: string;
-  lastUsed?: number;
 }
 
 interface ShippingQuoteState {
@@ -325,14 +324,8 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data?.customers)) {
-          setSavedCustomers((prev) => {
-            const map = new Map<string, SavedCustomCustomer>();
-            for (const c of prev) map.set(c.phone, c);
-            for (const c of data.customers) {
-              if (c.phone) map.set(c.phone, { ...map.get(c.phone), ...c });
-            }
-            return Array.from(map.values());
-          });
+          // Only the server directory has excluded blocked account contacts.
+          setSavedCustomers(data.customers);
         }
       }
     } catch {
@@ -405,43 +398,6 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
       }
     };
   }, [activeQrOrder, showcaseModalOrder, isSavingShowcase]);
-
-  // Sync saved customers from orders & localStorage
-  useEffect(() => {
-    try {
-      const stored = localStorage.getItem('nexra_admin_saved_custom_customers');
-      let parsed = stored ? JSON.parse(stored) : [];
-      if (!Array.isArray(parsed)) parsed = [];
-
-      const mergedMap = new Map<string, SavedCustomCustomer>();
-      for (const ord of customOrders) {
-        const cleanP = String(ord.phone || '').trim().replace(/\D/g, '').slice(-10);
-        if (cleanP.length === 10 && !mergedMap.has(cleanP)) {
-          mergedMap.set(cleanP, {
-            customerName: ord.customerName,
-            phone: cleanP,
-            email: ord.email || undefined,
-            deliveryType: ord.deliveryType || 'STORE_PICKUP',
-            deliveryAddressLine1: ord.deliveryAddressLine1 || undefined,
-            deliveryAddressLine2: ord.deliveryAddressLine2 || undefined,
-            deliveryLandmark: ord.deliveryLandmark || undefined,
-            deliveryCity: ord.deliveryCity || undefined,
-            deliveryState: ord.deliveryState || undefined,
-            deliveryPincode: ord.deliveryPincode || undefined
-          });
-        }
-      }
-      for (const c of parsed) {
-        if (c?.phone) {
-          mergedMap.set(c.phone, { ...mergedMap.get(c.phone), ...c });
-        }
-      }
-      const list = Array.from(mergedMap.values()).sort((a, b) => (b.lastUsed || 0) - (a.lastUsed || 0));
-      setSavedCustomers(list);
-    } catch {
-      // ignore
-    }
-  }, [customOrders]);
 
   // Background refresh every 20s
   useEffect(() => {
@@ -625,31 +581,6 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
       defaultPricingMode: gstMode
     });
   }, [quantity, unitPrice, discountAmount, gstRate, gstMode, deliveryType, shippingQuote, supplierState, deliveryState, productName, description]);
-
-  const saveCustomerDetails = (customer: SavedCustomCustomer) => {
-    try {
-      const cleanP = customer.phone.replace(/\D/g, '').slice(0, 10);
-      if (cleanP.length !== 10) return;
-
-      const newEntry: SavedCustomCustomer = {
-        ...customer,
-        phone: cleanP,
-        lastUsed: Date.now()
-      };
-
-      setSavedCustomers((prev) => {
-        const updated = [newEntry, ...prev.filter((c) => c.phone !== cleanP)];
-        try {
-          localStorage.setItem('nexra_admin_saved_custom_customers', JSON.stringify(updated.slice(0, 100)));
-        } catch {
-          // ignore
-        }
-        return updated;
-      });
-    } catch {
-      // ignore
-    }
-  };
 
   const applySavedCustomerProfile = (matched: SavedCustomCustomer) => {
     setCustomerName(matched.customerName || '');
@@ -929,18 +860,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
       }
 
       if (data.customOrder) {
-        saveCustomerDetails({
-          customerName: customerName.trim(),
-          phone: cleanPhone,
-          email: email.trim() || undefined,
-          deliveryType,
-          deliveryAddressLine1: deliveryType === 'HOME_DELIVERY' ? deliveryAddressLine1.trim() : undefined,
-          deliveryAddressLine2: deliveryType === 'HOME_DELIVERY' ? deliveryAddressLine2.trim() : undefined,
-          deliveryLandmark: deliveryType === 'HOME_DELIVERY' ? deliveryLandmark.trim() : undefined,
-          deliveryCity: deliveryType === 'HOME_DELIVERY' ? deliveryCity.trim() : undefined,
-          deliveryState: deliveryType === 'HOME_DELIVERY' ? deliveryState.trim() : undefined,
-          deliveryPincode: deliveryType === 'HOME_DELIVERY' ? deliveryPincode.trim() : undefined
-        });
+        void fetchSavedCustomerDirectory();
 
         setCustomOrders((prev) => [data.customOrder, ...prev.filter((o) => o.id !== data.customOrder.id)]);
         resetCreateForm();

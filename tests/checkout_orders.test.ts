@@ -1,3 +1,4 @@
+import { registerCustomer } from './accounts';
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import app from '../app';
@@ -15,25 +16,21 @@ describe('Checkout, COD Order, Cashfree Order, 10 Consecutive Orders & Order Iso
 
   beforeAll(async () => {
     user1Email = `orderuser1_${Date.now()}@example.com`;
-    const reg1 = await request(app)
-      .post('/api/auth/register')
-      .send({
-        email: user1Email,
-        password: 'Password123!',
-        name: 'Order User 1'
-      });
-    expect(reg1.status).toBe(201);
+    const reg1 = await registerCustomer({
+      email: user1Email,
+      password: 'Password123!',
+      name: 'Order User 1'
+    });
+    expect(reg1.status).toBe(200);
     user1Token = reg1.body.token;
     user1Id = reg1.body.user.id;
 
-    const reg2 = await request(app)
-      .post('/api/auth/register')
-      .send({
-        email: `orderuser2_${Date.now()}@example.com`,
-        password: 'Password123!',
-        name: 'Order User 2'
-      });
-    expect(reg2.status).toBe(201);
+    const reg2 = await registerCustomer({
+      email: `orderuser2_${Date.now()}@example.com`,
+      password: 'Password123!',
+      name: 'Order User 2'
+    });
+    expect(reg2.status).toBe(200);
     user2Token = reg2.body.token;
     user2Id = reg2.body.user.id;
 

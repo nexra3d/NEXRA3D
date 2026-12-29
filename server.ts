@@ -2,7 +2,7 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 
-dotenv.config();
+if (!process.env.VITEST && !process.env.VITEST_WORKER_ID && process.env.NODE_ENV !== 'test') dotenv.config();
 
 try {
   const devEnvPath = path.resolve('/app/.dev.env.json');

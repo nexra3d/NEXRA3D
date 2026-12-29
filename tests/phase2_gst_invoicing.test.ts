@@ -27,7 +27,7 @@ function buildValidTestGstin(prefix14: string): string {
   return prefix14 + computeGstinCheckDigit(prefix14);
 }
 
-const SAMPLE_OUT_DIR = '/.aistudio/artifacts/brain/bea6f3ca-095e-4159-bfad-ebee01e7caa8/phase2_samples';
+const SAMPLE_OUT_DIR = path.join(process.env.TEST_RUNTIME_DIR!, 'samples');
 
 // Clearly synthetic checksum-valid test GSTINs (NOT real business GSTINs)
 const TEST_SUPPLIER_GSTIN = buildValidTestGstin('36AAACT0000A1Z');
@@ -64,10 +64,11 @@ describe('Phase 2: GST Invoicing, HSN/SAC, Credit Notes & Reports', () => {
         email: `p2admin_${ts}@example.com`,
         name: 'Phase2 Admin',
         password: 'hash',
+        emailVerified: true,
         role: 'ADMIN'
       }
     });
-    adminToken = jwt.sign({ id: adminUser.id, email: adminUser.email, role: 'ADMIN' }, JWT_SECRET, { expiresIn: '2h' });
+    adminToken = jwt.sign({ userId: adminUser.id, email: adminUser.email, role: 'ADMIN' }, JWT_SECRET, { expiresIn: '2h' });
 
     // Create Customer A & Customer B
     const custA = await prisma.user.create({
@@ -76,11 +77,12 @@ describe('Phase 2: GST Invoicing, HSN/SAC, Credit Notes & Reports', () => {
         name: 'Customer A (B2B Buyer)',
         phone: '9876543210',
         password: 'hash',
+        emailVerified: true,
         role: 'CUSTOMER'
       }
     });
     customerAId = custA.id;
-    customerAToken = jwt.sign({ id: custA.id, email: custA.email, role: 'CUSTOMER' }, JWT_SECRET, { expiresIn: '2h' });
+    customerAToken = jwt.sign({ userId: custA.id, email: custA.email, role: 'CUSTOMER' }, JWT_SECRET, { expiresIn: '2h' });
 
     const custB = await prisma.user.create({
       data: {
@@ -88,11 +90,12 @@ describe('Phase 2: GST Invoicing, HSN/SAC, Credit Notes & Reports', () => {
         name: 'Customer B (Unrelated)',
         phone: '9876543211',
         password: 'hash',
+        emailVerified: true,
         role: 'CUSTOMER'
       }
     });
     customerBId = custB.id;
-    customerBToken = jwt.sign({ id: custB.id, email: custB.email, role: 'CUSTOMER' }, JWT_SECRET, { expiresIn: '2h' });
+    customerBToken = jwt.sign({ userId: custB.id, email: custB.email, role: 'CUSTOMER' }, JWT_SECRET, { expiresIn: '2h' });
 
     const cat = await prisma.category.create({
       data: { name: `Phase2 Cat ${ts}`, slug: `p2-cat-${ts}` }

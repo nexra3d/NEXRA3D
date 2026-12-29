@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import request from 'supertest';
 import bcrypt from 'bcryptjs';
+import { blockedCustomerIds } from '../src/lib/authSecurity';
 import app from '../app';
 import { prisma } from '../src/lib/prisma';
 
@@ -17,6 +18,7 @@ describe('10. Admin Orders, 11. Dashboard Analytics & 12. Shipments', () => {
         email: adminEmail,
         name: 'System Test Admin',
         password: passwordHash,
+        emailVerified: true,
         role: 'ADMIN'
       }
     });
@@ -100,9 +102,31 @@ describe('10. Admin Orders, 11. Dashboard Analytics & 12. Shipments', () => {
 
     // Verify shipment label endpoint
     const labelRes = await request(app)
-      .get(`/api/shipments/${shipRes.body.id}/label`);
+      .get(`/api/shipments/${shipRes.body.id}/label`)
+      .set('Authorization', `Bearer ${adminToken}`);
 
     expect(labelRes.status).toBe(200);
     expect(labelRes.body).toHaveProperty('shipmentId', shipRes.body.id);
+  });
+  it('excludes blocked accounts from counts, pagination and saved contacts while retaining admins', async () => {
+    const baseline = await prisma.user.count();
+    expect(blockedCustomerIds).toHaveLength(24);
+    const email = 'blocked@example.invalid';
+    const phone = '9876500123';
+    await prisma.user.create({ data: {
+      id: blockedCustomerIds[0], name: 'Blocked', email, phone, password: 'unused'
+    } });
+    await (prisma as any).customOrder.create({ data: { customerName: 'Blocked', phone, email } });
+    const get = (route: string) => request(app).get('/api/admin/' + route)
+      .set('Authorization', 'Bearer ' + adminToken).expect(200);
+    const list = (await get('customers?all=true')).body;
+    expect(list.total).toBe(baseline);
+    expect(list.customers.map((c: any) => c.id)).toContain(adminUserId);
+    expect(list.customers.map((c: any) => c.id)).not.toContain(blockedCustomerIds[0]);
+    const analytics = (await get('analytics')).body;
+    expect(analytics.totalUsers).toBe(baseline);
+    expect(analytics.totalCustomers).toBe(baseline);
+    const contacts = (await get('custom-orders/customers')).body.customers;
+    expect(contacts.map((c: any) => c.phone)).not.toContain(phone);
   });
 });

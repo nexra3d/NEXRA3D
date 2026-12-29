@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import path from 'path';
-import { execSync } from 'child_process';
+import { createInterface } from 'node:readline';
+import { spawn } from 'child_process';
 import { PGlite } from '@electric-sql/pglite';
 
 const MIGRATIONS_DIR = path.resolve('prisma/migrations');
@@ -17,18 +18,42 @@ const ALL_MIGRATIONS = fs
   .filter((f) => fs.statSync(path.join(MIGRATIONS_DIR, f)).isDirectory())
   .sort();
 
-function generateCanonicalPrismaSql(): string {
-  const bin = path.resolve('node_modules/.bin/prisma');
-  return execSync(
-    `${bin} migrate diff --from-empty --to-schema-datamodel prisma/schema.prisma --script`,
-    {
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        DATABASE_URL: 'postgresql://dummy:dummy@localhost:5432/dummy'
+async function generateCanonicalPrismaSql(): Promise<string> {
+  // Invoke Prisma's local schema engine directly, bypassing CLI dotenv
+  // discovery. Diff only the datamodel, with no database URL or credentials.
+  const engines = path.resolve('node_modules/@prisma/engines');
+  const binary = fs.readdirSync(engines).find(name => name.startsWith('schema-engine-'));
+  if (!binary) throw new Error('Missing local Prisma schema engine');
+  const content = fs.readFileSync('prisma/schema.prisma', 'utf8');
+  const request = { jsonrpc: '2.0', id: 1, method: 'diff', params: {
+    from: { tag: 'empty' },
+    to: { tag: 'schemaDatamodel', files: [{ path: 'schema.prisma', content }] },
+    filters: { externalTables: [], externalEnums: [] },
+    script: true, exitCode: false, shadowDatabaseUrl: null
+  } };
+  const engine = spawn(path.join(engines, binary), [], {
+    cwd: process.env.TEST_RUNTIME_DIR!, timeout: 10000, windowsHide: true,
+    env: { SystemRoot: process.env.SystemRoot }
+  });
+  const lines = createInterface({ input: engine.stdout });
+  let sql = '';
+  try {
+    engine.stdin.write(JSON.stringify(request) + '\n');
+    for await (const line of lines) {
+      const message = JSON.parse(line);
+      if (message.error) throw new Error(message.error.message);
+      if (message.method === 'print') {
+        sql += message.params.content;
+        engine.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }) + '\n');
+      } else if (message.id === request.id && message.result && sql) {
+        return sql;
       }
     }
-  );
+    throw new Error('Offline schema diff ended without SQL');
+  } finally {
+    lines.close();
+    engine.kill();
+  }
 }
 
 async function buildPreMigrationBaseline(pg: PGlite, canonicalSql: string) {
@@ -84,7 +109,7 @@ async function buildPreMigrationBaseline(pg: PGlite, canonicalSql: string) {
 
 describe('PostgreSQL Schema & Prisma Migration Chain Audit (PGlite)', () => {
   it('reproduces the missing quantity column error before pending migrations and fixes all 45 tables / 786 columns / 39 FKs after migration', async () => {
-    const canonicalSql = generateCanonicalPrismaSql();
+    const canonicalSql = await generateCanonicalPrismaSql();
 
     // Reference DB directly from prisma/schema.prisma
     const refDb = new PGlite();

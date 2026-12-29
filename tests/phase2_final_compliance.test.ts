@@ -40,7 +40,7 @@ import { generateGstDocumentPdf } from '../src/lib/invoicePdf';
 import { sendInvoiceEmail, sendInvoiceWhatsappOrSms } from '../src/lib/notifications';
 import { getGstSalesRegister, exportGstReportCsv, exportGstReportExcel, getMissingHsnClassificationReport, GST_REPORT_DISCLAIMER } from '../src/lib/gstReports';
 
-const SAMPLE_OUT_DIR = '/.aistudio/artifacts/brain/bea6f3ca-095e-4159-bfad-ebee01e7caa8/phase2_samples';
+const SAMPLE_OUT_DIR = path.join(process.env.TEST_RUNTIME_DIR!, 'samples');
 
 function buildValidTestGstin(prefix14: string): string {
   return prefix14 + computeGstinCheckDigit(prefix14);
@@ -66,10 +66,11 @@ describe('Phase 2 Final GST Compliance & Production-Readiness Corrections', () =
         email: `p2final_admin_${ts}@example.com`,
         name: 'Compliance Admin',
         password: 'hash',
+        emailVerified: true,
         role: 'ADMIN'
       }
     });
-    adminToken = jwt.sign({ id: admin.id, email: admin.email, role: 'ADMIN' }, JWT_SECRET, { expiresIn: '2h' });
+    adminToken = jwt.sign({ userId: admin.id, email: admin.email, role: 'ADMIN' }, JWT_SECRET, { expiresIn: '2h' });
 
     const cust = await prisma.user.create({
       data: {
@@ -77,11 +78,12 @@ describe('Phase 2 Final GST Compliance & Production-Readiness Corrections', () =
         name: 'Compliance Customer',
         phone: '9876500001',
         password: 'hash',
+        emailVerified: true,
         role: 'CUSTOMER'
       }
     });
     customerId = cust.id;
-    customerToken = jwt.sign({ id: cust.id, email: cust.email, role: 'CUSTOMER' }, JWT_SECRET, { expiresIn: '2h' });
+    customerToken = jwt.sign({ userId: cust.id, email: cust.email, role: 'CUSTOMER' }, JWT_SECRET, { expiresIn: '2h' });
 
     const cat = await prisma.category.create({
       data: { name: `P2 Final Cat ${ts}`, slug: `p2-final-cat-${ts}` }

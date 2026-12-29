@@ -91,7 +91,7 @@ class MemoryStore {
   }
 
   loadFromSnapshot() {
-    if (process.env.VITEST || process.env.NODE_ENV === 'test') return;
+    if (process.env.VITEST_WORKER_ID || process.env.VITEST || process.env.NODE_ENV === 'test') return;
     try {
       if (fs.existsSync(this.snapshotFilePath)) {
         const raw = fs.readFileSync(this.snapshotFilePath, 'utf8');
@@ -125,7 +125,7 @@ class MemoryStore {
   }
 
   persistToSnapshot() {
-    if (process.env.VITEST || process.env.NODE_ENV === 'test') return;
+    if (process.env.VITEST_WORKER_ID || process.env.VITEST || process.env.NODE_ENV === 'test') return;
     try {
       const dirPath = path.dirname(this.snapshotFilePath);
       if (!fs.existsSync(dirPath)) {

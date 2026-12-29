@@ -166,6 +166,7 @@ import {
   validateRasterImageBuffer,
   verifyUserToken,
   isBlockedAccount,
+  blockedCustomerIds,
   revokeToken
 } from './src/lib/authSecurity.js';
 import {
@@ -3266,7 +3267,7 @@ app.get('/api/admin/privacy/stats', requireAdminMiddleware, async (req: Request,
     const pendingRequests = await (prisma as any).privacyRequest.count({ where: { status: 'PENDING' } }).catch(() => 0);
     const completedRequests = await (prisma as any).privacyRequest.count({ where: { status: 'COMPLETED' } }).catch(() => 0);
     const totalConsents = await (prisma as any).consentRecord.count().catch(() => 0);
-    const anonymizedUsers = await prisma.user.count({ where: { isAnonymized: true } as any }).catch(() => 0);
+    const anonymizedUsers = await prisma.user.count({ where: { isAnonymized: true, id: { notIn: [...blockedCustomerIds] } } as any }).catch(() => 0);
     const securityEventsCount = await (prisma as any).securityEvent.count().catch(() => 0);
 
     return res.json({
@@ -8819,7 +8820,7 @@ app.get('/api/admin/analytics', requireAdminMiddleware, async (req: Request, res
     ] = await Promise.all([
       prisma.order.count(),
       prisma.product.count(),
-      prisma.user.count(),
+      prisma.user.count({ where: { id: { notIn: [...blockedCustomerIds] } } }),
       prisma.quoteRequest.count(),
       prisma.order.findMany({
         orderBy: { createdAt: 'desc' },
@@ -9019,8 +9020,9 @@ app.get('/api/admin/customers', requireAdminMiddleware, async (req: Request, res
     const isAll = req.query.all === 'true';
 
     const [total, customers] = await Promise.all([
-      prisma.user.count(),
+      prisma.user.count({ where: { id: { notIn: [...blockedCustomerIds] } } }),
       prisma.user.findMany({
+        where: { id: { notIn: [...blockedCustomerIds] } },
         include: { addresses: true, _count: { select: { orders: true } } },
         orderBy: { createdAt: 'desc' },
         skip: isAll ? undefined : skip,
@@ -9901,16 +9903,32 @@ app.get('/api/admin/custom-orders/customers', requireAdminMiddleware, async (_re
       take: 250
     });
 
+    // Historical custom orders have no account FK. Email takes precedence.
+    const blocked = await prisma.user.findMany({
+      where: { id: { in: [...blockedCustomerIds] } },
+      select: { email: true, phone: true }
+    });
+    const phone = (value?: string | null) => (value || '').replace(/\D/g, '').slice(-10);
+    const emails = new Set(blocked.map(u => u.email.trim().toLowerCase()).filter(Boolean));
+    const phones = new Set(blocked.map(u => phone(u.phone)).filter(p => p.length === 10));
+    if (phones.size) {
+      const genuine = await prisma.user.findMany({
+        where: { id: { notIn: [...blockedCustomerIds] } }, select: { phone: true }
+      });
+      for (const user of genuine) phones.delete(phone(user.phone));
+    }
     const customerMap = new Map<string, any>();
     for (const o of orders || []) {
       const phoneKey = String(o.phone || '').replace(/\D/g, '').slice(-10);
-      if (!phoneKey) continue;
+      const email = o.email?.trim().toLowerCase();
+      if (!phoneKey || (email ? emails.has(email) : phones.has(phoneKey))) continue;
       const existing = customerMap.get(phoneKey);
       const hasAddress = Boolean(o.deliveryAddressLine1 || o.deliveryPincode);
       if (!existing) {
         customerMap.set(phoneKey, {
           customerName: o.customerName,
           phone: phoneKey,
+          deliveryType: o.deliveryType,
           email: o.email || '',
           deliveryAddressLine1: o.deliveryAddressLine1 || '',
           deliveryAddressLine2: o.deliveryAddressLine2 || '',

@@ -2138,9 +2138,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const overviewAvgOrderValue = (analytics && typeof analytics.averageOrderValue === 'number' && analytics.averageOrderValue > 0)
     ? analytics.averageOrderValue
     : (overviewOrdersCount > 0 ? Math.round(overviewRevenue / overviewOrdersCount) : 0);
-  const overviewCustomersCount = (analytics && typeof analytics.totalCustomers === 'number' && analytics.totalCustomers > 0)
-    ? analytics.totalCustomers
-    : (customersList.length > 0 ? customersList.length : 10);
+  const overviewCustomersCount = analytics?.totalCustomers ?? customersList.length;
 
   return (
     <div className="fixed inset-0 z-50 overflow-hidden bg-slate-900/60 backdrop-blur-md flex items-center justify-center p-2 sm:p-6 animate-in fade-in">

@@ -1,3 +1,4 @@
+import { registerCustomer } from './accounts';
 import { describe, it, expect } from 'vitest';
 import request from 'supertest';
 import app from '../app';
@@ -10,14 +11,12 @@ describe('Products, Categories, Cart, and Wishlist Integration Tests', () => {
   let categoryId = '';
 
   it('Setup: create user and get auth token', async () => {
-    const regRes = await request(app)
-      .post('/api/auth/register')
-      .send({
-        email: `shopuser_${Date.now()}@example.com`,
-        password: 'Password123!',
-        name: 'Shop Test User'
-      });
-    expect(regRes.status).toBe(201);
+    const regRes = await registerCustomer({
+      email: `shopuser_${Date.now()}@example.com`,
+      password: 'Password123!',
+      name: 'Shop Test User'
+    });
+    expect(regRes.status).toBe(200);
     userToken = regRes.body.token;
     userId = regRes.body.user.id;
   });

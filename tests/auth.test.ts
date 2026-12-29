@@ -1,3 +1,4 @@
+import { registerCustomer } from './accounts';
 import { describe, it, expect } from 'vitest';
 import request from 'supertest';
 import app from '../app';
@@ -9,16 +10,14 @@ describe('1. Registration, 2. Login & 3. JWT Authentication', () => {
   let userToken = '';
   let userId = '';
 
-  it('1. Should successfully register a new user and return JWT token', async () => {
-    const res = await request(app)
-      .post('/api/auth/register')
-      .send({
-        email: testEmail,
-        password: testPassword,
-        name: 'Test Auth User'
-      });
+  it('1. Should successfully issue a JWT only after registration and OTP verification', async () => {
+    const res = await registerCustomer({
+      email: testEmail,
+      password: testPassword,
+      name: 'Test Auth User'
+    });
 
-    expect(res.status).toBe(201);
+    expect(res.status).toBe(200);
     expect(res.body).toHaveProperty('token');
     expect(res.body.user).toHaveProperty('id');
     expect(res.body.user.email).toBe(testEmail.toLowerCase());

@@ -27,6 +27,7 @@ describe('NEXRA 3D — Centralized GST, Delhivery Custom Calculator, 1-Hr QR, No
         email: adminEmail,
         name: 'GST Admin',
         password: hash,
+        emailVerified: true,
         role: 'ADMIN'
       }
     });
@@ -36,6 +37,7 @@ describe('NEXRA 3D — Centralized GST, Delhivery Custom Calculator, 1-Hr QR, No
         name: 'GST Customer',
         phone: '9876543210',
         password: hash,
+        emailVerified: true,
         role: 'CUSTOMER'
       }
     });

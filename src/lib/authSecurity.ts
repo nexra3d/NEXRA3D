@@ -136,6 +136,8 @@ const blockedAccountIds = new Set([
   '81032d11-0e50-4d88-a5ce-3a89d6e4bddb',
 ]);
 
+export const blockedCustomerIds = Object.freeze([...blockedAccountIds]);
+
 export function isBlockedAccount(id: string): boolean {
   return blockedAccountIds.has(id.toLowerCase());
 }

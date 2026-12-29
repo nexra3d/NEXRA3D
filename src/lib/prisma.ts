@@ -2,19 +2,22 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 
-dotenv.config();
+const testing = Boolean(process.env.VITEST_WORKER_ID || process.env.VITEST || process.env.NODE_ENV === 'test');
+if (!testing) {
+  dotenv.config();
 
-try {
-  const devEnvPath = path.resolve('/app/.dev.env.json');
-  if (fs.existsSync(devEnvPath)) {
-    const raw = JSON.parse(fs.readFileSync(devEnvPath, 'utf8'));
-    for (const [k, v] of Object.entries(raw)) {
-      if (!process.env[k] && typeof v === 'string') {
-        process.env[k] = v;
+  try {
+    const devEnvPath = path.resolve('/app/.dev.env.json');
+    if (fs.existsSync(devEnvPath)) {
+      const raw = JSON.parse(fs.readFileSync(devEnvPath, 'utf8'));
+      for (const [k, v] of Object.entries(raw)) {
+        if (!process.env[k] && typeof v === 'string') {
+          process.env[k] = v;
+        }
       }
     }
-  }
-} catch (_) {}
+  } catch (_) {}
+}
 
 import { PrismaClient } from '@prisma/client';
 import { memoryStore } from './memoryDb.js';
@@ -51,6 +54,8 @@ const rawDbUrl = (
   process.env.SUPABASE_DB_URL ||
   ''
 ).trim();
+
+if (testing && rawDbUrl) throw new Error('Database URLs are forbidden in tests');
 
 const isPlaceholderDbUrl =
   !rawDbUrl ||
@@ -122,7 +127,7 @@ export async function getDatabaseStatus(): Promise<{
 
 let rawPrisma: any;
 try {
-  rawPrisma =
+  rawPrisma = testing ? {} :
     globalForPrisma.prisma ??
     new PrismaClient({
       datasources: hasDatabaseUrl ? { db: { url: dbUrl } } : undefined,

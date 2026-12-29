@@ -24,7 +24,7 @@ import {
 import { generateGstDocumentPdf, type PdfSupplierInfo } from '../src/lib/invoicePdf';
 import { sendInvoiceEmail } from '../src/lib/notifications';
 
-const SAMPLE_OUT_DIR = '/.aistudio/artifacts/brain/bea6f3ca-095e-4159-bfad-ebee01e7caa8/phase2_samples';
+const SAMPLE_OUT_DIR = path.join(process.env.TEST_RUNTIME_DIR!, 'samples');
 
 const refSupplier: PdfSupplierInfo = {
   legalName: 'VL AEROSPACE PRIVATE LIMITED',
@@ -63,10 +63,11 @@ describe('Exact Reference Company Invoice Format (N3D/001/2026-27)', () => {
         email: `ref_inv_admin_${ts}@nexra3d.in`,
         password: 'hash',
         name: 'Ref Invoice Admin',
+        emailVerified: true,
         role: 'ADMIN'
       }
     });
-    adminToken = jwt.sign({ id: admin.id, email: admin.email, role: 'ADMIN' }, JWT_SECRET, { expiresIn: '1h' });
+    adminToken = jwt.sign({ userId: admin.id, email: admin.email, role: 'ADMIN' }, JWT_SECRET, { expiresIn: '1h' });
 
     customerEmail = `ref_inv_buyer_${ts}@example.com`;
     const customer = await prisma.user.create({
@@ -75,11 +76,12 @@ describe('Exact Reference Company Invoice Format (N3D/001/2026-27)', () => {
         password: 'hash',
         name: 'Ref Invoice Buyer',
         phone: '9000000099',
+        emailVerified: true,
         role: 'CUSTOMER'
       }
     });
     customerId = customer.id;
-    customerToken = jwt.sign({ id: customer.id, email: customer.email, role: 'CUSTOMER' }, JWT_SECRET, { expiresIn: '1h' });
+    customerToken = jwt.sign({ userId: customer.id, email: customer.email, role: 'CUSTOMER' }, JWT_SECRET, { expiresIn: '1h' });
   });
 
   it('formats invoice numbers as PREFIX/001/YYYY-YY with FY rollover and safe filenames', () => {
@@ -372,7 +374,7 @@ describe('Exact Reference Company Invoice Format (N3D/001/2026-27)', () => {
     expect(['SENT', 'SIMULATED', 'SKIPPED', 'FAILED']).toContain(res.status);
   });
 
-  it('confirms all 8 watermarked reference sample PDFs exist and are valid PDFs', () => {
+  it('confirms all 8 watermarked reference sample PDFs exist and are valid PDFs', async () => {
     const expectedFiles = [
       '01_b2b_interstate_single_product.pdf',
       '02_b2c_intrastate_single_product.pdf',
@@ -383,7 +385,41 @@ describe('Exact Reference Company Invoice Format (N3D/001/2026-27)', () => {
       '07_multipage_invoice.pdf',
       '08_credit_note.pdf'
     ];
-    for (const f of expectedFiles) {
+    // Build fresh samples without relying on another suite or developer artifacts.
+    fs.mkdirSync(SAMPLE_OUT_DIR, { recursive: true });
+    for (const [index, f] of expectedFiles.entries()) {
+      const interstate = f.includes('interstate');
+      const credit = f.includes('credit_note');
+      const rates = f.includes('multipage') ? Array(32).fill(18) as number[]
+        : f.includes('multi_hsn') ? [18, 12] : [18];
+      const items = rates.map((rate, i) => ({
+        name: 'Sample print ' + (i + 1), hsnSacCode: rate === 18 ? '39269099' : '950300',
+        quantity: 1, unitPrice: 100, grossAmount: 100, discountAmount: 0, taxableAmount: 100,
+        gstRate: rate, totalGstAmount: rate, lineTotal: 100 + rate,
+        cgstRate: interstate ? 0 : rate / 2, cgstAmount: interstate ? 0 : rate / 2,
+        sgstRate: interstate ? 0 : rate / 2, sgstAmount: interstate ? 0 : rate / 2,
+        igstRate: interstate ? rate : 0, igstAmount: interstate ? rate : 0
+      }));
+      const tax = rates.reduce((sum, rate) => sum + rate, 0);
+      const subtotal = 100 * items.length;
+      const state = interstate ? 'Uttar Pradesh' : 'Telangana';
+      const sample = await generateGstDocumentPdf({
+        isSample: true, documentKind: credit ? 'CREDIT_NOTE' : 'TAX_INVOICE',
+        documentNumber: (credit ? 'CN' : 'N3D') + '/00' + (index + 1) + '/2026-27',
+        originalInvoiceNumber: credit ? 'N3D/002/2026-27' : undefined,
+        issueDate: '2026-11-14T06:00:00Z', financialYear: '2026-27',
+        supplier: refSupplier, customer: { name: 'Sample Buyer', billingState: state,
+          billingType: interstate ? 'B2B' : 'B2C', gstin: interstate ? '09ABCDE1234F1Z5' : undefined },
+        supplyType: interstate ? 'B2B' : 'B2C', isIntraState: !interstate,
+        placeOfSupplyState: state, placeOfSupplyCode: interstate ? '09' : '36',
+        gstMode: 'EXCLUSIVE', items, hsnSummary: [], subtotalAmount: subtotal,
+        taxableAmount: subtotal, discountAmount: 0, deliveryCharges: 0,
+        cgstAmount: interstate ? 0 : tax / 2, sgstAmount: interstate ? 0 : tax / 2,
+        igstAmount: interstate ? tax : 0, totalGstAmount: tax, totalAmount: subtotal + tax,
+        amountInWords: numberToIndianCurrencyWords(subtotal + tax),
+        notes: f.slice(3, -4).replaceAll('_', ' ')
+      });
+      fs.writeFileSync(path.join(SAMPLE_OUT_DIR, f), sample.buffer);
       const fullPath = path.join(SAMPLE_OUT_DIR, f);
       expect(fs.existsSync(fullPath)).toBe(true);
       const buf = fs.readFileSync(fullPath);

@@ -1,3 +1,4 @@
+import { registerCustomer, createAdmin } from './accounts';
 import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import app from '../app';
@@ -12,24 +13,20 @@ describe('NEXRA 3D — Product Image Upload Flag & Schema Audit', () => {
   let testCategoryId = 'cat-lamps';
 
   beforeAll(async () => {
-    // 1. Register admin user
-    const adminRes = await request(app)
-      .post('/api/auth/register')
-      .send({
-        name: 'Admin Auditor',
-        email: `admin_auditor_${Date.now()}@nexra3d.in`,
-        password: 'AdminPassword123!'
-      });
+    // 1. Create verified admin fixture
+    const adminRes = await createAdmin({
+      name: 'Admin Auditor',
+      email: `admin_auditor_${Date.now()}@nexra3d.in`,
+      password: 'AdminPassword123!'
+    });
     adminToken = adminRes.body.token;
 
     // 2. Register customer user
-    const custRes = await request(app)
-      .post('/api/auth/register')
-      .send({
-        name: 'Customer Test',
-        email: `customer_auditor_${Date.now()}@example.com`,
-        password: 'CustPassword123!'
-      });
+    const custRes = await registerCustomer({
+      name: 'Customer Test',
+      email: `customer_auditor_${Date.now()}@example.com`,
+      password: 'CustPassword123!'
+    });
     customerToken = custRes.body.token;
   });
 

@@ -763,7 +763,7 @@ var MemoryStore = class {
     this.loadFromSnapshot();
   }
   loadFromSnapshot() {
-    if (process.env.VITEST || process.env.NODE_ENV === "test") return;
+    if (process.env.VITEST_WORKER_ID || process.env.VITEST || process.env.NODE_ENV === "test") return;
     try {
       if (fs.existsSync(this.snapshotFilePath)) {
         const raw = fs.readFileSync(this.snapshotFilePath, "utf8");
@@ -795,7 +795,7 @@ var MemoryStore = class {
     }
   }
   persistToSnapshot() {
-    if (process.env.VITEST || process.env.NODE_ENV === "test") return;
+    if (process.env.VITEST_WORKER_ID || process.env.VITEST || process.env.NODE_ENV === "test") return;
     try {
       const dirPath = path.dirname(this.snapshotFilePath);
       if (!fs.existsSync(dirPath)) {
@@ -2016,18 +2016,21 @@ if (typeof window !== "undefined") {
 }
 
 // src/lib/prisma.ts
-dotenv.config();
-try {
-  const devEnvPath = path2.resolve("/app/.dev.env.json");
-  if (fs2.existsSync(devEnvPath)) {
-    const raw = JSON.parse(fs2.readFileSync(devEnvPath, "utf8"));
-    for (const [k, v] of Object.entries(raw)) {
-      if (!process.env[k] && typeof v === "string") {
-        process.env[k] = v;
+var testing = Boolean(process.env.VITEST_WORKER_ID || process.env.VITEST || process.env.NODE_ENV === "test");
+if (!testing) {
+  dotenv.config();
+  try {
+    const devEnvPath = path2.resolve("/app/.dev.env.json");
+    if (fs2.existsSync(devEnvPath)) {
+      const raw = JSON.parse(fs2.readFileSync(devEnvPath, "utf8"));
+      for (const [k, v] of Object.entries(raw)) {
+        if (!process.env[k] && typeof v === "string") {
+          process.env[k] = v;
+        }
       }
     }
+  } catch (_) {
   }
-} catch (_) {
 }
 var globalForPrisma = globalThis;
 function sanitizeDbError(message) {
@@ -2043,6 +2046,7 @@ function normalizeDatabaseUrl(rawUrl) {
   return trimmed;
 }
 var rawDbUrl = (process.env.DATABASE_URL || process.env.DIRECT_URL || process.env.POSTGRES_URL || process.env.POSTGRES_PRISMA_URL || process.env.SUPABASE_DB_URL || "").trim();
+if (testing && rawDbUrl) throw new Error("Database URLs are forbidden in tests");
 var isPlaceholderDbUrl = !rawDbUrl || rawDbUrl.includes("user:password") || rawDbUrl.startsWith("file:") || rawDbUrl.includes("sample");
 var hasDatabaseUrl = !isPlaceholderDbUrl;
 var dbUrl = hasDatabaseUrl ? normalizeDatabaseUrl(rawDbUrl) : "";
@@ -2092,7 +2096,7 @@ async function getDatabaseStatus() {
 }
 var rawPrisma;
 try {
-  rawPrisma = globalForPrisma.prisma ?? new PrismaClient({
+  rawPrisma = testing ? {} : globalForPrisma.prisma ?? new PrismaClient({
     datasources: hasDatabaseUrl ? { db: { url: dbUrl } } : void 0,
     log: ["error"]
   });
@@ -12164,6 +12168,7 @@ var blockedAccountIds = /* @__PURE__ */ new Set([
   "350e4eaf-025c-4010-9137-f3c5438eaf88",
   "81032d11-0e50-4d88-a5ce-3a89d6e4bddb"
 ]);
+var blockedCustomerIds = Object.freeze([...blockedAccountIds]);
 function isBlockedAccount(id) {
   return blockedAccountIds.has(id.toLowerCase());
 }
@@ -15073,7 +15078,7 @@ app.get("/api/admin/privacy/stats", requireAdminMiddleware, async (req, res) => 
     const pendingRequests = await prisma.privacyRequest.count({ where: { status: "PENDING" } }).catch(() => 0);
     const completedRequests = await prisma.privacyRequest.count({ where: { status: "COMPLETED" } }).catch(() => 0);
     const totalConsents = await prisma.consentRecord.count().catch(() => 0);
-    const anonymizedUsers = await prisma.user.count({ where: { isAnonymized: true } }).catch(() => 0);
+    const anonymizedUsers = await prisma.user.count({ where: { isAnonymized: true, id: { notIn: [...blockedCustomerIds] } } }).catch(() => 0);
     const securityEventsCount = await prisma.securityEvent.count().catch(() => 0);
     return res.json({
       success: true,
@@ -19899,7 +19904,7 @@ app.get("/api/admin/analytics", requireAdminMiddleware, async (req, res) => {
     ] = await Promise.all([
       prisma.order.count(),
       prisma.product.count(),
-      prisma.user.count(),
+      prisma.user.count({ where: { id: { notIn: [...blockedCustomerIds] } } }),
       prisma.quoteRequest.count(),
       prisma.order.findMany({
         orderBy: { createdAt: "desc" },
@@ -20076,8 +20081,9 @@ app.get("/api/admin/customers", requireAdminMiddleware, async (req, res) => {
     const { page, limit, skip } = parseOffsetPagination(req.query, 20);
     const isAll = req.query.all === "true";
     const [total, customers] = await Promise.all([
-      prisma.user.count(),
+      prisma.user.count({ where: { id: { notIn: [...blockedCustomerIds] } } }),
       prisma.user.findMany({
+        where: { id: { notIn: [...blockedCustomerIds] } },
         include: { addresses: true, _count: { select: { orders: true } } },
         orderBy: { createdAt: "desc" },
         skip: isAll ? void 0 : skip,
@@ -20843,16 +20849,32 @@ app.get("/api/admin/custom-orders/customers", requireAdminMiddleware, async (_re
       orderBy: { createdAt: "desc" },
       take: 250
     });
+    const blocked = await prisma.user.findMany({
+      where: { id: { in: [...blockedCustomerIds] } },
+      select: { email: true, phone: true }
+    });
+    const phone = (value) => (value || "").replace(/\D/g, "").slice(-10);
+    const emails = new Set(blocked.map((u) => u.email.trim().toLowerCase()).filter(Boolean));
+    const phones = new Set(blocked.map((u) => phone(u.phone)).filter((p) => p.length === 10));
+    if (phones.size) {
+      const genuine = await prisma.user.findMany({
+        where: { id: { notIn: [...blockedCustomerIds] } },
+        select: { phone: true }
+      });
+      for (const user of genuine) phones.delete(phone(user.phone));
+    }
     const customerMap = /* @__PURE__ */ new Map();
     for (const o of orders || []) {
       const phoneKey = String(o.phone || "").replace(/\D/g, "").slice(-10);
-      if (!phoneKey) continue;
+      const email = o.email?.trim().toLowerCase();
+      if (!phoneKey || (email ? emails.has(email) : phones.has(phoneKey))) continue;
       const existing = customerMap.get(phoneKey);
       const hasAddress = Boolean(o.deliveryAddressLine1 || o.deliveryPincode);
       if (!existing) {
         customerMap.set(phoneKey, {
           customerName: o.customerName,
           phone: phoneKey,
+          deliveryType: o.deliveryType,
           email: o.email || "",
           deliveryAddressLine1: o.deliveryAddressLine1 || "",
           deliveryAddressLine2: o.deliveryAddressLine2 || "",
