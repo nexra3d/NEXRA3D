@@ -1,3 +1,4 @@
+import { checkoutAccess } from '../src/lib/customPayAccess';
 import { describe, it, expect, vi, afterEach, beforeAll } from 'vitest';
 import crypto from 'crypto';
 import request from 'supertest';
@@ -695,7 +696,7 @@ describe('NEXRA 3D — Centralized GST, Delhivery Custom Calculator, 1-Hr QR, No
       const cfOrderId = order.cashfreeOrderId || order.razorpayOrderId;
 
       // Active QR PNG endpoint returns 200 with private no-store
-      const activeQrRes = await request(app).get(`/api/custom-orders/${order.id}/qr.png`);
+      const activeQrRes = await request(app).get(`/api/custom-orders/${order.id}/qr.png`).query({ access: checkoutAccess(order.id) });
       expect(activeQrRes.status).toBe(200);
       expect(String(activeQrRes.headers['cache-control'] || '')).toContain('no-store');
 
@@ -773,7 +774,7 @@ describe('NEXRA 3D — Centralized GST, Delhivery Custom Calculator, 1-Hr QR, No
       expect(retryRes.body.duplicate).toBe(true);
 
       // Paid order QR PNG must return 410 Gone with no-store
-      const paidQrRes = await request(app).get(`/api/custom-orders/${order.id}/qr.png`);
+      const paidQrRes = await request(app).get(`/api/custom-orders/${order.id}/qr.png`).query({ access: checkoutAccess(order.id) });
       expect(paidQrRes.status).toBe(410);
       expect(String(paidQrRes.headers['cache-control'] || '')).toContain('no-store');
     });

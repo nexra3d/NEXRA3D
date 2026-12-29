@@ -69,6 +69,8 @@ class MemoryStore {
     customerUpload: [],
     privacyRequest: [],
     securityEvent: [],
+    collectionAttempt: [],
+    collectionReceipt: [],
     customOrder: [],
     customOrderReview: [],
     cashfreeWebhookEvent: [],

@@ -67,7 +67,7 @@ export async function enqueueInvoiceJob(params: {
         status: 'PENDING',
         attempts: 0,
         maxAttempts: Math.max(1, Math.min(10, Number(params.maxAttempts ?? 5))),
-        nextAttemptAt: new Date()
+        nextRetryAt: new Date()
       }
     });
     return { job, created: true };
@@ -100,14 +100,13 @@ export async function claimAndProcessInvoiceJob(
     where: {
       id: jobId,
       OR: [
-        { status: { in: ['PENDING', 'RETRY_PENDING'] }, nextAttemptAt: { lte: now } },
+        { status: { in: ['PENDING', 'RETRY_PENDING'] }, nextRetryAt: { lte: now } },
         { status: 'PROCESSING', leaseExpiresAt: { lt: now } }
       ]
     },
     data: {
       status: 'PROCESSING',
-      lockedBy: workerId,
-      lockedAt: now,
+      claimedBy: workerId,
       leaseExpiresAt,
       attempts: Number(jobSnapshot.attempts || 0) + 1
     }
@@ -144,7 +143,7 @@ export async function claimAndProcessInvoiceJob(
         status: 'COMPLETED',
         invoiceId,
         completedAt: new Date(),
-        lockedBy: null,
+        claimedBy: null,
         leaseExpiresAt: null,
         lastError: res.skippedReason || null
       }
@@ -162,9 +161,9 @@ export async function claimAndProcessInvoiceJob(
         data: {
           status: exhausted ? 'FAILED' : 'RETRY_PENDING',
           lastError: errMsg,
-          lockedBy: null,
+          claimedBy: null,
           leaseExpiresAt: null,
-          nextAttemptAt: exhausted ? now : getNextRetryDate(nextAttemptCount)
+          nextRetryAt: exhausted ? now : getNextRetryDate(nextAttemptCount)
         }
       })
       .catch(() => {});
@@ -205,7 +204,7 @@ export async function processDueInvoiceJobs(options: { limit?: number; workerId?
       .findMany({
         where: {
           OR: [
-            { status: { in: ['PENDING', 'RETRY_PENDING'] }, nextAttemptAt: { lte: now } },
+            { status: { in: ['PENDING', 'RETRY_PENDING'] }, nextRetryAt: { lte: now } },
             { status: 'PROCESSING', leaseExpiresAt: { lt: now } }
           ]
         },
@@ -230,8 +229,8 @@ export async function retryInvoiceJob(jobId: string, actorEmail?: string) {
     where: { id: jobId },
     data: {
       status: 'PENDING',
-      nextAttemptAt: new Date(),
-      lockedBy: null,
+      nextRetryAt: new Date(),
+      claimedBy: null,
       leaseExpiresAt: null,
       maxAttempts: Math.max(Number(job.maxAttempts || 5), Number(job.attempts || 0) + 1)
     }
@@ -258,7 +257,7 @@ export async function recoverStaleAndReconcilePaidOrders(options: { publicOrigin
   const staleRes = await (prisma as any).invoiceGenerationJob
     .updateMany({
       where: { status: 'PROCESSING', leaseExpiresAt: { lt: now } },
-      data: { status: 'RETRY_PENDING', lockedBy: null, leaseExpiresAt: null, nextAttemptAt: now }
+      data: { status: 'RETRY_PENDING', claimedBy: null, leaseExpiresAt: null, nextRetryAt: now }
     })
     .catch(() => ({ count: 0 }));
 

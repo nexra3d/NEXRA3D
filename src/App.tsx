@@ -898,7 +898,9 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('nexra_current_view', currentView);
     const targetPath = getPathForView(currentView);
-    const search = window.location.search;
+    const params = new URLSearchParams(window.location.search);
+    if (window.location.pathname.startsWith('/custom-pay/')) params.delete('access');
+    const search = params.size ? '?' + params.toString() : '';
     if (
       window.location.pathname !== targetPath &&
       currentView !== 'service-detail' &&

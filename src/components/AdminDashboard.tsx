@@ -2430,8 +2430,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       ₹{Number(analytics?.customOrdersBreakdown?.totalCollected ?? analytics?.customOrdersRevenue ?? 0).toLocaleString('en-IN')}
                     </div>
                     <span className="text-[10px] text-emerald-600">
-                      {analytics?.customOrdersBreakdown?.successfulPaymentsCount ?? analytics?.customOrdersPaidCount ?? 0} successful payments
+                      {analytics?.customOrdersBreakdown?.successfulPaymentsCount ?? analytics?.customOrdersPaidCount ?? 0} fully paid orders
                     </span>
+                    <div className="text-xs">Booked ₹{analytics?.customOrdersBreakdown?.booked?.toLocaleString('en-IN')} · Outstanding ₹{analytics?.customOrdersBreakdown?.outstanding?.toLocaleString('en-IN')}</div>
                   </div>
 
                   <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl space-y-1">

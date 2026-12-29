@@ -374,6 +374,9 @@ export interface SalesReport {
   customOrdersAwaitingCount?: number;
   customOrdersCancelledCount?: number;
   customOrdersBreakdown?: {
+    booked?: number;
+    outstanding?: number;
+    partial?: number;
     productRevenue: number;
     shippingCollected: number;
     gstCollected: number;
@@ -491,10 +494,15 @@ export interface SiteSetting {
 }
 
 export type CustomOrderDeliveryType = 'STORE_PICKUP' | 'HOME_DELIVERY' | 'COURIER_DELIVERY';
-export type CustomOrderPaymentStatus = 'AWAITING_PAYMENT' | 'PAID' | 'CANCELLED' | 'EXPIRED';
+export type CustomOrderPaymentStatus = 'PARTIALLY_PAID' | 'AWAITING_PAYMENT' | 'PAID' | 'CANCELLED' | 'EXPIRED';
 export type CustomOrderNotificationStatus = 'PENDING' | 'SENT' | 'DELIVERED' | 'FAILED';
 
 export interface CustomOrder {
+  ledger?: {
+    received: number; balance: number; request: number; reserved: boolean; excess: number;
+    history: Array<{ id: string; kind: string; requestedPaise: number; status: string; expiresAt: string;
+      cashfreeOrderId: string; receipts: Array<{ id: string; verifiedPaise: number; review?: string; paidAt: string }> }>;
+  };
   id: string;
   customerName: string;
   phone: string;

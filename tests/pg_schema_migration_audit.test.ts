@@ -6,11 +6,12 @@ import { spawn } from 'child_process';
 import { PGlite } from '@electric-sql/pglite';
 
 const MIGRATIONS_DIR = path.resolve('prisma/migrations');
-const PENDING_FOUR_MIGRATIONS = [
+const PENDING_MIGRATIONS = [
   '20261218000000_custom_orders_gst_delhivery_notifications',
   '20261218010000_db_idempotency_unique_constraints',
   '20261222000000_phase2_gst_invoicing_hsn_credit_notes',
-  '20261222010000_phase2_gst_compliance_hardening'
+  '20261222010000_phase2_gst_compliance_hardening',
+  '20261229000000_custom_payment_ledger'
 ];
 
 const ALL_MIGRATIONS = fs
@@ -60,6 +61,7 @@ async function buildPreMigrationBaseline(pg: PGlite, canonicalSql: string) {
   await pg.exec(canonicalSql);
 
   const tablesCreatedByMigrations = [
+    'collection_receipts', 'collection_attempts',
     'invoice_audit_logs',
     'invoice_access_tokens',
     'invoice_generation_jobs',
@@ -108,7 +110,7 @@ async function buildPreMigrationBaseline(pg: PGlite, canonicalSql: string) {
 }
 
 describe('PostgreSQL Schema & Prisma Migration Chain Audit (PGlite)', () => {
-  it('reproduces the missing quantity column error before pending migrations and fixes all 45 tables / 786 columns / 39 FKs after migration', async () => {
+  it('reproduces the missing quantity column error before pending migrations and fixes the complete schema after migration', async () => {
     const canonicalSql = await generateCanonicalPrismaSql();
 
     // Reference DB directly from prisma/schema.prisma
@@ -120,7 +122,7 @@ describe('PostgreSQL Schema & Prisma Migration Chain Audit (PGlite)', () => {
     await buildPreMigrationBaseline(migDb, canonicalSql);
 
     // Apply only pre-2026-12-18 migrations first (simulating current production state)
-    const olderMigrations = ALL_MIGRATIONS.filter((m) => !PENDING_FOUR_MIGRATIONS.includes(m));
+    const olderMigrations = ALL_MIGRATIONS.filter((m) => !PENDING_MIGRATIONS.includes(m));
     for (const folder of olderMigrations) {
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, folder, 'migration.sql'), 'utf8');
       await migDb.exec(sql);
@@ -156,14 +158,14 @@ describe('PostgreSQL Schema & Prisma Migration Chain Audit (PGlite)', () => {
       `)
     ).rejects.toThrow(/quantity.*does not exist/i);
 
-    // 2. Apply all 4 pending migrations in order (non-destructive)
-    for (const folder of PENDING_FOUR_MIGRATIONS) {
+    // 2. Apply all pending migrations in order (non-destructive)
+    for (const folder of PENDING_MIGRATIONS) {
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, folder, 'migration.sql'), 'utf8');
       await migDb.exec(sql);
     }
 
-    // 3. Verify idempotency: re-running all 4 pending migrations succeeds without error
-    for (const folder of PENDING_FOUR_MIGRATIONS) {
+    // 3. Verify idempotency: re-running all pending migrations succeeds without error
+    for (const folder of PENDING_MIGRATIONS) {
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, folder, 'migration.sql'), 'utf8');
       await migDb.exec(sql);
     }
@@ -296,6 +298,23 @@ describe('PostgreSQL Schema & Prisma Migration Chain Audit (PGlite)', () => {
         "id","customerName","phone","amount","quantity","deliveryType","deliveryCharges","paymentStatus"
       ) VALUES ('N3D-CO-PG-PICKUP','Pickup Buyer','9876500114',800.00,2,'STORE_PICKUP',0.00,'PENDING_QR')
     `);
+
+    // Ledger constraints must work on migrated historical data without a backfill.
+    expect((await migDb.query('SELECT * FROM collection_attempts')).rows).toHaveLength(0);
+    expect((await migDb.query('SELECT * FROM collection_receipts')).rows).toHaveLength(0);
+    const reserve = (id: string) => migDb.query(`
+      INSERT INTO collection_attempts ("id","customOrderId","requestedPaise","kind","status","cashfreeOrderId","expiresAt")
+      VALUES ($1,'N3D-CO-PG-PICKUP',10000,'ADVANCE','RESERVED',$2,now()+interval '1 hour')`, [id, 'synthetic-' + id]);
+    await reserve('first');
+    await expect(reserve('second')).rejects.toMatchObject({ code: '23505' });
+    await migDb.exec("UPDATE collection_attempts SET status='EXPIRED' WHERE id='first'");
+    await reserve('second');
+    const receive = (attempt: string) => migDb.query(`
+      INSERT INTO collection_receipts ("id","attemptId","verifiedPaise","paidAt","source","acknowledgement")
+      VALUES ('test-pay',$1,10000,now(),'WEBHOOK','fixture')`, [attempt]);
+    await expect(receive('missing')).rejects.toMatchObject({ code: '23503' });
+    await receive('first');
+    await expect(receive('second')).rejects.toMatchObject({ code: '23505' });
 
     // 9. Verify migration_lock.toml exists and targets postgresql
     const lockPath = path.join(MIGRATIONS_DIR, 'migration_lock.toml');

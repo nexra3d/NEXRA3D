@@ -41,6 +41,8 @@ interface CustomPaySessionData {
   deliveryType: string;
   delhiveryEstimatedText?: string | null;
   paymentStatus: string;
+  collection?: { received: number; request: number; balance: number;
+    payments: Array<{ verifiedPaise: number; paidAt: string }> };
   expiresAt?: string | null;
   paidAt?: string | null;
   paymentLink?: string | null;
@@ -103,15 +105,19 @@ export const CustomOrderPayPage: React.FC<CustomOrderPayPageProps> = ({
     });
   };
 
+  const access = new URLSearchParams(window.location.search).get('access') || '';
   const loadSession = async () => {
     setIsLoading(true);
     setError(null);
     try {
       const res = await fetch(`/api/custom-orders/${encodeURIComponent(orderId)}/checkout-session?_t=${Date.now()}`, {
-        cache: 'no-store'
+        headers: { 'X-Checkout-Access': access }, cache: 'no-store'
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (!access && res.status === 404) {
+          throw new Error('Using an older link? Sign in with the verified email on the order and reopen this link, or ask NEXRA 3D to resend the link for this same order. Do not place another order.');
+        }
         throw new Error(data.error || 'Unable to load payment details.');
       }
       setSession(data);
@@ -127,9 +133,14 @@ export const CustomOrderPayPage: React.FC<CustomOrderPayPageProps> = ({
     try {
       const res = await fetch(`/api/custom-orders/${encodeURIComponent(orderId)}/verify-payment`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
+        headers: { 'Content-Type': 'application/json', 'X-Checkout-Access': access }
       });
       const data = await res.json().catch(() => ({}));
+      if (res.ok && session?.collection) {
+        await loadSession();
+        if (!silent) setStatusMessage(data.isPaid ? 'Fully paid' : 'Verified payment history refreshed.');
+        return;
+      }
       if (res.ok && data.isPaid) {
         setSession((prev) =>
           prev
@@ -254,7 +265,16 @@ export const CustomOrderPayPage: React.FC<CustomOrderPayPageProps> = ({
                   {session.deliveryType === 'HOME_DELIVERY' ? 'Home Delivery (Delhivery)' : 'Store Pickup (Pragati Nagar Studio)'}
                   {session.delhiveryEstimatedText ? ` • ${session.delhiveryEstimatedText}` : ''}
                 </p>
-                {session.expiresAt && session.paymentStatus === 'AWAITING_PAYMENT' && (
+                {session.collection && <div className="rounded-xl bg-indigo-50 p-3 text-sm space-y-1">
+                  <p>Original order value shown above</p>
+                  {session.collection.payments.map((p, i) => <p key={i}>
+                    {new Date(p.paidAt).toLocaleDateString('en-IN')} · Received ₹{(p.verifiedPaise / 100).toFixed(2)}
+                  </p>)}
+                  <p>Total received ₹{(session.collection.received / 100).toFixed(2)}</p>
+                  <p>Outstanding ₹{(session.collection.balance / 100).toFixed(2)}</p>
+                  <strong>Current request ₹{(session.collection.request / 100).toFixed(2)}</strong>
+                </div>}
+                {session.expiresAt && (session.collection ? session.collection.request > 0 : session.paymentStatus === 'AWAITING_PAYMENT') && (
                   <p className="text-[11px] text-amber-700 font-semibold">
                     1-Hour QR Validity • Expires at {new Date(session.expiresAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
                   </p>
@@ -327,6 +347,8 @@ export const CustomOrderPayPage: React.FC<CustomOrderPayPageProps> = ({
                     </a>
                   )}
                 </div>
+              ) : session.collection && !session.collection.request && session.paymentStatus !== 'CANCELLED' ? (
+                <p className="text-center text-sm">No active payment request. Please contact NEXRA 3D for a new QR.</p>
               ) : session.paymentStatus === 'CANCELLED' || isExpired ? (
                 <div className="bg-rose-50 border border-rose-200 rounded-2xl p-4 text-center space-y-1.5">
                   <Clock className="w-8 h-8 text-rose-500 mx-auto" />
@@ -366,7 +388,7 @@ export const CustomOrderPayPage: React.FC<CustomOrderPayPageProps> = ({
                     ) : (
                       <>
                         <CreditCard className="w-4 h-4" />
-                        <span>Pay ₹{Number(session.amount).toLocaleString('en-IN')} with Cashfree</span>
+                        <span>Pay ₹{Number(session.collection ? session.collection.request / 100 : session.amount).toLocaleString('en-IN')} with Cashfree</span>
                         {!session.paymentSessionId && <ExternalLink className="w-4 h-4" />}
                       </>
                     )}

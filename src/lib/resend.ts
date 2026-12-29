@@ -41,6 +41,7 @@ export interface SendEmailOptions {
 }
 
 export async function sendEmail(options: SendEmailOptions) {
+  if (process.env.NEXRA_LOCAL_STAGE === '1') return { success: false, simulated: true, error: 'Staging delivery suppressed.' };
   const cleanTo = Array.isArray(options.to)
     ? options.to.map((e) => cleanNormalizeEmail(e)).filter(Boolean)
     : cleanNormalizeEmail(options.to);

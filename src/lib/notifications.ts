@@ -44,6 +44,8 @@ export function formatIndianE164Phone(phone?: string | null): string | null {
   return null;
 }
 
+import { checkoutAccess, checkoutReference } from './customPayAccess.js';
+
 export function buildCustomOrderPayUrl(order: any, publicOrigin?: string): string {
   const link = String(order?.paymentLink || '').trim();
   const cleanOrigin = (
@@ -55,16 +57,17 @@ export function buildCustomOrderPayUrl(order: any, publicOrigin?: string): strin
     .trim()
     .replace(/\/$/, '');
 
-  if (/^https?:\/\//i.test(link)) {
+  // Re-sign internal links on resend, including links created before checkout authorization.
+  if (/^https?:\/\//i.test(link) && !/\/custom-pay\//i.test(link)) {
     return link;
   }
-  return `${cleanOrigin}/custom-pay/${encodeURIComponent(String(order?.id || ''))}`;
+  return `${cleanOrigin}/custom-pay/${encodeURIComponent(String(order?.id || ''))}?access=${checkoutAccess(order.id, checkoutReference(order))}`;
 }
 
 export function buildCustomOrderSmsMessage(order: any, publicOrigin?: string): string {
   const customerName = String(order?.customerName || 'Customer').trim();
   const orderId = String(order?.id || '');
-  const finalAmountNum = Number(order?.finalPayableAmount ?? order?.amount ?? 0);
+  const finalAmountNum = Number(order?.ledger ? order.ledger.request / 100 : order?.finalPayableAmount ?? order?.amount ?? 0);
   const finalAmountStr = finalAmountNum.toLocaleString('en-IN', {
     minimumFractionDigits: finalAmountNum % 1 === 0 ? 0 : 2,
     maximumFractionDigits: 2
@@ -104,7 +107,7 @@ export function buildCustomOrderEmailHtml(order: any, publicOrigin?: string): st
 
   const logoUrl = `${cleanOrigin}/assets/aistudio/Nexra_3D_logo_68e61069.jpeg`;
   const payUrl = buildCustomOrderPayUrl(order, cleanOrigin);
-  const qrEndpointUrl = `${cleanOrigin}/api/custom-orders/${encodeURIComponent(String(order?.id || ''))}/qr.png`;
+  const qrEndpointUrl = `${cleanOrigin}/api/custom-orders/${encodeURIComponent(String(order?.id || ''))}/qr.png?access=${checkoutAccess(order.id, checkoutReference(order))}`;
   const qrImgSrc =
     order?.qrImageUrl && /^https?:\/\//i.test(String(order.qrImageUrl))
       ? String(order.qrImageUrl)
@@ -132,7 +135,7 @@ export function buildCustomOrderEmailHtml(order: any, publicOrigin?: string): st
   const igstAmount = Number(order?.igstAmount ?? 0);
   const totalGstAmount = Number(order?.totalGstAmount ?? (cgstAmount + sgstAmount + igstAmount));
   const gstRate = Number(order?.gstRate ?? 0);
-  const finalPayable = Number(order?.finalPayableAmount ?? order?.amount ?? 0);
+  const finalPayable = Number(order?.ledger ? order.ledger.request / 100 : order?.finalPayableAmount ?? order?.amount ?? 0);
   const isIntraState = cgstAmount > 0 || sgstAmount > 0 || igstAmount === 0;
 
   const addressLines = isHomeDelivery
@@ -230,8 +233,11 @@ export function buildCustomOrderEmailHtml(order: any, publicOrigin?: string): st
               <td style="padding: 4px 0; color: #64748b;">Total GST (Place of Supply: ${escapeHtml(order?.placeOfSupplyState || 'Telangana')}):</td>
               <td style="padding: 4px 0; text-align: right; font-weight: 600;">${formatInr(totalGstAmount)}</td>
             </tr>
+            ${order?.ledger ? `<tr><td>Order value</td><td style="text-align:right">${formatInr(order.finalPayableAmount)}</td></tr>
+              <tr><td>Received</td><td style="text-align:right">${formatInr(order.ledger.received / 100)}</td></tr>
+              <tr><td>Outstanding</td><td style="text-align:right">${formatInr(order.ledger.balance / 100)}</td></tr>` : ''}
             <tr style="border-top: 2px solid #cbd5e1;">
-              <td style="padding: 10px 0 0 0; font-size: 15px; font-weight: 800; color: #0f172a;">Final Payable Amount:</td>
+              <td style="padding: 10px 0 0 0; font-size: 15px; font-weight: 800; color: #0f172a;">${order?.ledger ? 'Current payment request' : 'Final Payable Amount'}:</td>
               <td style="padding: 10px 0 0 0; text-align: right; font-size: 18px; font-weight: 900; color: #4f46e5;">${formatInr(finalPayable)}</td>
             </tr>
           </table>
@@ -273,7 +279,7 @@ export async function sendCustomOrderConfirmationEmail(
     };
   }
 
-  const subject = `NEXRA 3D Custom Order ${order.id} — Payment Request (₹${Number(order.finalPayableAmount ?? order.amount ?? 0).toLocaleString('en-IN')})`;
+  const subject = `NEXRA 3D Custom Order ${order.id} — Payment Request (₹${Number(order.ledger ? order.ledger.request / 100 : order.finalPayableAmount ?? order.amount ?? 0).toLocaleString('en-IN')})`;
   const html = buildCustomOrderEmailHtml(order, publicOrigin);
   const res: any = await sendEmail({
     to: email,
@@ -304,6 +310,7 @@ export async function sendCustomOrderSmsOrWhatsapp(
   order: any,
   publicOrigin?: string
 ): Promise<NotificationAttemptResult> {
+  if (process.env.NEXRA_LOCAL_STAGE === '1') return { success: false, status: 'FAILED', error: 'Staging delivery suppressed.' };
   const e164Phone = formatIndianE164Phone(order?.phone);
   if (!e164Phone) {
     return {
@@ -318,7 +325,7 @@ export async function sendCustomOrderSmsOrWhatsapp(
   const payUrl = buildCustomOrderPayUrl(order, publicOrigin);
   const customerName = String(order?.customerName || 'Customer').trim();
   const orderId = String(order?.id || '');
-  const finalAmountNum = Number(order?.finalPayableAmount ?? order?.amount ?? 0);
+  const finalAmountNum = Number(order?.ledger ? order.ledger.request / 100 : order?.finalPayableAmount ?? order?.amount ?? 0);
   const finalAmountStr = finalAmountNum.toLocaleString('en-IN', {
     minimumFractionDigits: finalAmountNum % 1 === 0 ? 0 : 2,
     maximumFractionDigits: 2

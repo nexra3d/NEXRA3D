@@ -216,6 +216,14 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
   // Order Preview Confirmation Modal State
   const [isBuildingPreview, setIsBuildingPreview] = useState(false);
   const [showPreviewModal, setShowPreviewModal] = useState(false);
+  const [advanceEnabled, setAdvanceEnabled] = useState(false);
+  const [collectionType, setCollectionType] = useState('FULL');
+  const [advance, setAdvance] = useState('');
+  const [metrics, setMetrics] = useState({ booked: 0, outstanding: 0, partial: 0, excess: 0 });
+  const [nextAmount, setNextAmount] = useState('');
+  const [collectionError, setCollectionError] = useState('');
+  const [collecting, setCollecting] = useState(false);
+  const collection = { type: collectionType, value: advance };
   const [previewPayload, setPreviewPayload] = useState<any | null>(null);
   const [previewApprovalHash, setPreviewApprovalHash] = useState<string | null>(null);
   const [previewIdempotencyKey, setPreviewIdempotencyKey] = useState<string | null>(null);
@@ -303,6 +311,9 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
         if (signal.aborted) return;
         const items: CustomOrder[] = data.customOrders;
         setSummary(data.summary);
+        setMetrics(data.metrics);
+        setAdvanceEnabled(data.advanceEnabled === true);
+        if (!data.advanceEnabled) { setCollectionType('FULL'); setAdvance(''); }
         setPagination(data.pagination);
         if (page > 1 && !items.length) {
           setPage(Math.max(1, Math.ceil(data.total / data.limit)));
@@ -311,7 +322,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             const now = Date.now();
             return items.map((fetchedOrder: CustomOrder) => {
               const saved = recentlySavedRef.current.get(fetchedOrder.id);
-              if (saved && saved.order.paymentStatus === fetchedOrder.paymentStatus && now - saved.timestamp < 30000) {
+              if (!fetchedOrder.ledger && saved && saved.order.paymentStatus === fetchedOrder.paymentStatus && now - saved.timestamp < 30000) {
                 return { ...fetchedOrder, ...saved.order };
               }
               return fetchedOrder;
@@ -391,7 +402,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
 
   // Poll active QR modal every 4 seconds when AWAITING_PAYMENT
   useEffect(() => {
-    if (activeQrOrder && activeQrOrder.paymentStatus === 'AWAITING_PAYMENT' && !showcaseModalOrder && !isSavingShowcase) {
+    if (activeQrOrder && (activeQrOrder.paymentStatus === 'AWAITING_PAYMENT' || activeQrOrder.ledger?.request) && !showcaseModalOrder && !isSavingShowcase) {
       pollIntervalRef.current = setInterval(async () => {
         try {
           const res = await fetch(`/api/admin/custom-orders/${activeQrOrder.id}?_t=${Date.now()}`, {
@@ -405,8 +416,8 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
           });
           if (res.ok) {
             const updated = await res.json();
-            if (updated && updated.paymentStatus !== activeQrOrder.paymentStatus) {
-              setActiveQrOrder(updated);
+            if (updated && (updated.paymentStatus !== activeQrOrder.paymentStatus || updated.ledger?.received !== activeQrOrder.ledger?.received)) {
+              setActiveQrOrder(updated.ledger && !updated.ledger.request ? null : updated);
               setCustomOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
               fetchCustomOrders();
               if (updated.paymentStatus === 'PAID' && onOrderPaid) onOrderPaid();
@@ -643,6 +654,8 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
   };
 
   const resetCreateForm = () => {
+    setCollectionType('FULL');
+    setAdvance('');
     setCustomerName('');
     setPhone('');
     setEmail('');
@@ -783,6 +796,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
           email: email.trim() || undefined,
           customOrderName: productName.trim(),
           description: description.trim() || undefined,
+          collection,
           quantity: qtyNum,
           unitPrice: priceNum,
           discountAmount: Math.max(0, Number(discountAmount) || 0),
@@ -848,6 +862,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
         body: JSON.stringify({
           workflow: 'ENHANCED',
           previewConfirmed: true,
+          collection,
           previewApprovalHash,
           previewExpiresAt: previewPayload.previewExpiresAt,
           idempotencyKey: previewIdempotencyKey || previewApprovalHash,
@@ -929,6 +944,36 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
   };
 
   // Regenerate Expired QR Code on SAME CustomOrder record
+  const requestNext = async (order: CustomOrder) => {
+    setCollecting(true);
+    setCollectionError('');
+    try {
+      const res = await fetch('/api/admin/custom-orders/' + encodeURIComponent(order.id) + '/collection', {
+        method: 'POST', headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ amount: nextAmount || undefined, reference: order.cashfreeOrderId,
+          received: order.ledger?.received })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      setDetailModalOrder(null);
+      setActiveQrOrder(data.customOrder);
+    } catch (e: any) { setCollectionError(e.message); }
+    finally { setCollecting(false); fetchCustomOrders(); }
+  };
+
+  const downloadReceipt = async (order: CustomOrder, payment: string) => {
+    try {
+      const res = await fetch('/api/admin/custom-orders/' + encodeURIComponent(order.id) +
+        '/acknowledgements/' + encodeURIComponent(payment), { headers: getAuthHeaders() });
+      if (!res.ok) throw new Error('Could not load payment acknowledgement.');
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(await res.blob());
+      link.download = 'acknowledgement-' + payment + '.pdf';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    } catch (e: any) { setCollectionError(e.message); }
+  };
+
   const handleRegenerateExpiredQr = async (order: CustomOrder) => {
     setIsRegeneratingId(order.id);
     try {
@@ -1082,7 +1127,8 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
         notes: editNotes.trim() || undefined,
         createdAt: showcaseModalOrder.createdAt
       };
-      if (editAmount && !isNaN(Number(editAmount))) payload.amount = Number(editAmount);
+      if (showcaseModalOrder.ledger) delete payload.paymentStatus;
+      if (!showcaseModalOrder.ledger && editAmount && !isNaN(Number(editAmount))) payload.amount = Number(editAmount);
 
       const res = await fetch(`/api/admin/custom-orders/${encodeURIComponent(showcaseModalOrder.id)}`, {
         method: 'PATCH',
@@ -1491,7 +1537,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             <div className="bg-white border border-slate-200 p-3.5 rounded-2xl space-y-1 shadow-xs">
               <span className="text-[10px] font-bold text-indigo-600 uppercase tracking-wider block">Total Collected</span>
               <div className="text-xl font-extrabold text-indigo-600">₹{totalSettled.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-              <span className="text-[10px] text-slate-500">Paid orders inclusive of GST & shipping</span>
+              <span className="text-[10px] text-slate-500">Verified receipts including advances</span>
             </div>
           </div>
 
@@ -1509,7 +1555,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
-              {(['ALL', 'AWAITING_PAYMENT', 'PAID', 'EXPIRED', 'CANCELLED'] as const).map((status) => {
+              {(['ALL', 'AWAITING_PAYMENT', 'PARTIALLY_PAID', 'PAID', 'EXPIRED', 'CANCELLED'] as const).map((status) => {
                 const isActive = statusFilter === status;
                 return (
                   <button
@@ -1523,6 +1569,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   >
                     {status === 'ALL' && `All (${totalOrders})`}
                     {status === 'AWAITING_PAYMENT' && `Awaiting (${awaitingCount})`}
+                    {status === 'PARTIALLY_PAID' && `Partially paid (${metrics.partial})`}
                     {status === 'PAID' && `Paid (${paidCount})`}
                     {status === 'EXPIRED' && `Expired (${summary.expired})`}
                     {status === 'CANCELLED' && `Cancelled (${summary.cancelled})`}
@@ -1532,6 +1579,9 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             </div>
           </div>
 
+          <div className="text-xs font-semibold text-slate-600">Booked {formatInr(metrics.booked)} · Outstanding {formatInr(metrics.outstanding)}
+            {metrics.excess > 0 && <span className="text-rose-700"> · Excess for review {formatInr(metrics.excess)}</span>}
+          </div>
           {/* Orders Table (compact, fits viewport without forced horizontal dragging on desktop) */}
           <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm">
             <div className="overflow-x-auto">
@@ -1567,7 +1617,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                       const isExpired = order.paymentStatus === 'EXPIRED' || (order.paymentStatus === 'AWAITING_PAYMENT' && isPastExpiry);
                       const isCancelled = order.paymentStatus === 'CANCELLED';
                       const isAwaiting = order.paymentStatus === 'AWAITING_PAYMENT' && !isPastExpiry;
-                      const canBeDeleted = isCancelled || isExpired;
+                      const canBeDeleted = !order.ledger && (isCancelled || isExpired);
                       const payableAmount = Number(order.finalPayableAmount ?? order.amount ?? 0);
 
                       return (
@@ -1618,6 +1668,8 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
 
                           <td className="py-2.5 px-2.5 whitespace-nowrap">
                             <div className="text-xs font-black text-slate-900">{formatInr(payableAmount)}</div>
+                            <div>Received {formatInr(order.ledger ? order.ledger.received / 100 : isPaid ? payableAmount : 0)}</div>
+                            <div>Due {formatInr(isCancelled ? 0 : order.ledger ? order.ledger.balance / 100 : isPaid ? 0 : payableAmount)}</div>
                             {Number(order.deliveryCharges || 0) > 0 && (
                               <div className="text-[10px] text-slate-500">
                                 Ship: ₹{Number(order.deliveryCharges).toFixed(0)}
@@ -1658,6 +1710,8 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                           </td>
 
                           <td className="py-2.5 px-2.5 whitespace-nowrap">
+                            {order.paymentStatus === 'PARTIALLY_PAID' && <strong className="text-indigo-700">Partially paid</strong>}
+                            {order.ledger?.history.some(a => a.receipts.some(r => r.review)) && <div className="text-rose-700">Review receipts</div>}
                             {isPaid && (
                               <span className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-full text-[10px] font-bold">
                                 <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
@@ -1694,15 +1748,16 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                           <td className="py-2.5 px-3 text-right">
                             <div className="flex flex-wrap items-center justify-end gap-1">
                               <button
-                                onClick={() => setDetailModalOrder(order)}
+                                onClick={() => { setNextAmount(''); setCollectionError(''); setDetailModalOrder(order); }}
                                 className="p-1 px-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-md cursor-pointer flex items-center gap-0.5 text-[10px] font-semibold"
                                 title="View full Order, Package & Shipping Details"
                               >
                                 <FileText className="w-3 h-3 text-indigo-600" />
-                                <span>Details</span>
+                                <span>{order.ledger ? 'Details & payments' : 'Details'}</span>
                               </button>
 
                               <button
+                                disabled={!!order.ledger && !order.ledger.request}
                                 onClick={() => setActiveQrOrder(order)}
                                 className="p-1 px-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-md cursor-pointer flex items-center gap-0.5 text-[10px] font-bold"
                                 title="View Cashfree QR"
@@ -1711,7 +1766,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                                 <span>QR</span>
                               </button>
 
-                              {isExpired && (
+                              {isExpired && (!order.ledger || advanceEnabled) && (
                                 <button
                                   onClick={() => handleRegenerateExpiredQr(order)}
                                   disabled={isRegeneratingId === order.id}
@@ -1740,7 +1795,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                                 <Pencil className="w-3 h-3 text-cyan-600" />
                               </button>
 
-                              {(isAwaiting || isExpired) && (
+                              {(isAwaiting || isExpired || order.paymentStatus === 'PARTIALLY_PAID') && (
                                 <>
                                   <button
                                     onClick={() => handleVerifyStatus(order.id)}
@@ -1753,7 +1808,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                                   </button>
 
                                   <button
-                                    onClick={() => handleMarkAsPaid(order.id)}
+                                    hidden={!!order.ledger} onClick={() => handleMarkAsPaid(order.id)}
                                     className="p-1 px-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-md cursor-pointer"
                                     title="Mark Paid manually"
                                   >
@@ -1762,7 +1817,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                                 </>
                               )}
 
-                              {isAwaiting && (
+                              {(order.ledger ? !order.ledger.reserved && !order.ledger.received && !isCancelled : isAwaiting) && (
                                 <button
                                   onClick={() => handleCancelOrder(order.id)}
                                   className="p-1 px-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-md cursor-pointer"
@@ -2668,6 +2723,21 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                       </div>
                     </div>
 
+                    {advanceEnabled && <div className="space-y-2 text-sm">
+                      <label>Payment collection type
+                        <select className="block rounded-lg bg-white text-slate-900 w-full p-2" value={collectionType}
+                          onChange={e => { setCollectionType(e.target.value); setAdvance(''); invalidatePreview(); }}>
+                          <option value="FULL">Full Payment</option>
+                          <option value="FIXED">Advance Payment · INR</option>
+                          <option value="PERCENT">Advance Payment · % of final total</option>
+                        </select>
+                      </label>
+                      {collectionType !== 'FULL' && <label>Advance {collectionType === 'PERCENT' ? '(%)' : '(INR)'}
+                        <input required type="number" min="0.01" step="0.01" className="block rounded-lg bg-white text-slate-900 w-full p-2"
+                          value={advance} onChange={e => { setAdvance(e.target.value); invalidatePreview(); }} />
+                      </label>}
+                      <div>Received ₹0.00 · Outstanding {formatInr(liveGst.finalPayableAmount)}</div>
+                    </div>}
                     <div className="bg-amber-500/15 border border-amber-400/30 rounded-xl p-2.5 text-[11px] text-amber-200 flex items-start gap-2">
                       <Clock className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
                       <span>
@@ -2862,6 +2932,9 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   <span className="text-sm font-black text-slate-900">Final Payable Amount</span>
                   <span className="text-xl font-black text-indigo-700">{formatInr(previewPayload.finalPayableAmount)}</span>
                 </div>
+                {previewPayload.advancePaise > 0 && <div className="font-semibold">
+                  Advance requested {formatInr(previewPayload.advancePaise / 100)} · Received ₹0.00 · Outstanding {formatInr(previewPayload.finalPayableAmount)}
+                </div>}
               </div>
 
               <div className="bg-amber-50 border border-amber-200 rounded-xl p-2.5 text-[11px] text-amber-900 flex items-center gap-2">
@@ -2955,11 +3028,12 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
 
               <div>
                 <div className="text-3xl font-black text-slate-900">
-                  {formatInr(activeQrOrder.finalPayableAmount ?? activeQrOrder.amount)}
+                  {formatInr(activeQrOrder.ledger ? activeQrOrder.ledger.request / 100 : activeQrOrder.finalPayableAmount ?? activeQrOrder.amount)}
                 </div>
                 <div className="text-[11px] text-slate-500 mt-0.5">
                   Order <strong className="text-amber-600 font-mono">{activeQrOrder.id}</strong> • {activeQrOrder.customerName}
                 </div>
+                {activeQrOrder.ledger && <p className="text-xs">Current request · Order {formatInr(activeQrOrder.finalPayableAmount)} · Received {formatInr(activeQrOrder.ledger.received / 100)} · Due {formatInr(activeQrOrder.ledger.balance / 100)}</p>}
                 {Number(activeQrOrder.totalGstAmount || 0) > 0 && (
                   <div className="text-[10px] text-slate-500 mt-0.5">
                     Taxable: {formatInr(activeQrOrder.taxableAmount)} + GST: {formatInr(activeQrOrder.totalGstAmount)}
@@ -3055,7 +3129,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                   </button>
                 </div>
 
-                {(activeQrOrder.paymentStatus === 'EXPIRED' ||
+                {!activeQrOrder.ledger && (activeQrOrder.paymentStatus === 'EXPIRED' ||
                   (activeQrOrder.paymentStatus === 'AWAITING_PAYMENT' &&
                     activeQrOrder.expiresAt &&
                     new Date(activeQrOrder.expiresAt).getTime() <= Date.now())) && (
@@ -3081,7 +3155,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                       <span>Verify Cashfree Status</span>
                     </button>
                     <button
-                      onClick={() => handleMarkAsPaid(activeQrOrder.id)}
+                      hidden={!!activeQrOrder.ledger} onClick={() => handleMarkAsPaid(activeQrOrder.id)}
                       className="text-xs text-emerald-600 hover:underline font-semibold cursor-pointer"
                     >
                       Mark Paid (Cash/Direct)
@@ -3119,6 +3193,29 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             </div>
 
             <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              {detailModalOrder.ledger && <section className="rounded-xl border border-indigo-200 bg-indigo-50 p-4 space-y-3">
+                <h3 className="font-bold">Payment history</h3>
+                <p>Order {formatInr(detailModalOrder.finalPayableAmount ?? detailModalOrder.amount)} · Received {formatInr(detailModalOrder.ledger.received / 100)} · Balance {formatInr(detailModalOrder.ledger.balance / 100)}</p>
+                {detailModalOrder.ledger.history.map(a => <div key={a.id} className="border-t pt-2 break-all">
+                  {a.kind} · {formatInr(a.requestedPaise / 100)} · {a.status} · {a.cashfreeOrderId}
+                  <div>QR expiry {new Date(a.expiresAt).toLocaleString('en-IN')}</div>
+                  {a.receipts.map(r => <div key={r.id}>
+                    {new Date(r.paidAt).toLocaleString('en-IN')} · {formatInr(r.verifiedPaise / 100)} · {r.id}
+                    <strong className="text-rose-700"> {r.review}</strong>
+                    <button className="ml-2 text-indigo-700 underline" onClick={() => downloadReceipt(detailModalOrder, r.id)}>Download acknowledgement</button>
+                  </div>)}
+                </div>)}
+                {advanceEnabled && detailModalOrder.ledger.balance > 0 && detailModalOrder.paymentStatus !== 'CANCELLED' &&
+                  (detailModalOrder.ledger.reserved ? <p>Request reserved until {new Date(detailModalOrder.expiresAt!).toLocaleString('en-IN')}</p> :
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input aria-label="Partial amount INR" placeholder="INR · blank for full balance" type="number" min="1" step="0.01"
+                      value={nextAmount} onChange={e => setNextAmount(e.target.value)} className="rounded border p-2 bg-white" />
+                    <button disabled={collecting} onClick={() => requestNext(detailModalOrder)} className="bg-indigo-700 text-white p-2 rounded">
+                      {nextAmount ? 'Generate Partial QR' : 'Generate Balance QR'}
+                    </button>
+                  </div>)}
+                {collectionError && <p role="alert" className="text-rose-700">{collectionError}</p>}
+              </section>}
               {/* Customer & Payment Gateways */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1">
@@ -3285,7 +3382,7 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
             </div>
 
             <div className="p-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
-              {detailModalOrder.paymentStatus === 'EXPIRED' && (
+              {detailModalOrder.paymentStatus === 'EXPIRED' && (!detailModalOrder.ledger || advanceEnabled) && (
                 <button
                   type="button"
                   onClick={() => handleRegenerateExpiredQr(detailModalOrder)}
@@ -3433,15 +3530,18 @@ export const CustomOrdersPanel: React.FC<CustomOrdersPanelProps> = ({
                     <input
                       type="number"
                       step="0.01"
+                      disabled={!!showcaseModalOrder.ledger}
                       value={editAmount}
                       onChange={(e) => setEditAmount(e.target.value)}
                       className="bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-bold"
                     />
                     <select
+                      disabled={!!showcaseModalOrder.ledger}
                       value={editPaymentStatus}
                       onChange={(e) => setEditPaymentStatus(e.target.value as CustomOrderPaymentStatus)}
                       className="bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-bold"
                     >
+                      {showcaseModalOrder.ledger && <option value="PARTIALLY_PAID">PARTIALLY_PAID</option>}
                       <option value="PAID">PAID</option>
                       <option value="AWAITING_PAYMENT">AWAITING_PAYMENT</option>
                       <option value="EXPIRED">EXPIRED</option>

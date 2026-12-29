@@ -1,3 +1,4 @@
+import { checkoutAccess } from '../src/lib/customPayAccess';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import request from 'supertest';
 import bcrypt from 'bcryptjs';
@@ -322,7 +323,7 @@ describe('Custom Orders & Cashfree Dynamic QR REST API', () => {
   });
 
   it('10. Public /api/custom-orders/:id/checkout-session returns sanitized session data without leaking phone/email PII', async () => {
-    const res = await request(app).get(`/api/custom-orders/${createdOrderId}/checkout-session`);
+    const res = await request(app).get(`/api/custom-orders/${createdOrderId}/checkout-session`).set('X-Checkout-Access', checkoutAccess(createdOrderId));
     expect(res.status).toBe(200);
     expect(res.body.id).toBe(createdOrderId);
     expect(res.body.customerFirstName).toBe('Aarav');

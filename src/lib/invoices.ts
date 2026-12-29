@@ -13,6 +13,7 @@
  */
 
 import crypto from 'crypto';
+import { withLedger } from './collections.js';
 import { prisma } from './prisma.js';
 import {
   calculateGstBreakdown,
@@ -1604,6 +1605,10 @@ export async function generateInvoiceForCustomOrder(
   if (!co) {
     throw new Error(`Custom order '${customOrderId}' not found.`);
   }
+  const { ledger } = await withLedger(co);
+  if (ledger && (co.paymentStatus !== 'PAID' || ledger.balance !== 0 || !ledger.payments.length)) {
+    return { invoice: null, created: false, skippedReason: 'Full verified settlement required for advance orders.' };
+  }
   if (co.paymentStatus !== 'PAID' && options.trigger !== 'ADMIN_MANUAL') {
     return { invoice: null, created: false, skippedReason: 'Invoice requires verified payment before issuance.' };
   }
@@ -1861,7 +1866,9 @@ export async function generateInvoiceForCustomOrder(
     roundOffAmount,
     totalAmount: finalTotal,
     amountInWords,
-    notes: customNotes
+    notes: customNotes,
+    settlement: ledger,
+    isSample: process.env.NODE_ENV === 'test' && process.env.NEXRA_SAMPLE === '1'
   };
 
   const pdfResult = await generateGstDocumentPdf(pdfData);

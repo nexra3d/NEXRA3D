@@ -146,6 +146,7 @@ export interface GstPdfDocumentData {
   isIntraState: boolean;
   gstMode: string;
   isSample?: boolean;
+  settlement?: { received: number; balance: number; payments: Array<{ id: string; paidAt: Date; verifiedPaise: number }> };
   supplier: PdfSupplierInfo;
   customer: PdfCustomerInfo;
   items: PdfLineItem[];
@@ -1322,6 +1323,28 @@ export async function generateGstDocumentPdf(
   // =========================================================================
   // 7. FOOTER + OPTIONAL SAMPLE WATERMARK ON EVERY PAGE
   // =========================================================================
+  // Keep the statutory pages intact. The payment schedule is part of the
+  // initial immutable PDF, including when a long ledger spans several pages.
+  if (data.settlement) {
+    const { payments, received, balance } = data.settlement;
+    for (let start = 0; start < payments.length; start += 16) {
+      doc.addPage();
+      doc.fillColor('#142341').font(FONT_BOLD).fontSize(21).text('NEXRA 3D  /  Verified payments', 42, 54);
+      doc.font(FONT_REGULAR).fontSize(12).text('Invoice ' + data.documentNumber + '     Order ' + data.referenceOrderNumber, 42, 92);
+      doc.font(FONT_BOLD).text('Date (UTC)                 Cashfree payment reference', 42, 144);
+      doc.text('INR', 440, 144, { width: 108, align: 'right' });
+      payments.slice(start, start + 16).forEach((p, index) => {
+        const y = 172 + index * 28;
+        doc.font(FONT_REGULAR).text(new Date(p.paidAt).toISOString().slice(0,10), 42, y);
+        doc.text(p.id, 162, y, { width: 270 });
+        doc.text((p.verifiedPaise / 100).toFixed(2), 440, y, { width: 108, align: 'right' });
+      });
+      doc.moveTo(42, 630).lineTo(548, 630).stroke();
+      doc.font(FONT_BOLD).text('Order value   INR ' + Number(data.totalAmount).toFixed(2), 42, 654);
+      doc.text('Total received   INR ' + (received / 100).toFixed(2), 42, 678);
+      doc.text('Balance due   INR ' + (balance / 100).toFixed(2), 42, 702);
+    }
+  }
   const range = doc.bufferedPageRange();
   for (let i = range.start; i < range.start + range.count; i++) {
     doc.switchToPage(i);

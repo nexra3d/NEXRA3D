@@ -3,6 +3,8 @@ import QRCode from 'qrcode';
 
 export type CashfreeEnvironment = 'PRODUCTION' | 'SANDBOX';
 
+import { checkoutAccess } from './customPayAccess.js';
+
 export interface CashfreeConfig {
   appId: string;
   secretKey: string;
@@ -37,6 +39,13 @@ export function getCashfreeConfig(): CashfreeConfig {
     environment = 'PRODUCTION';
   }
 
+  if (process.env.NEXRA_LOCAL_STAGE === '1') {
+    if (environment !== 'SANDBOX' || explicitEnv !== 'SANDBOX' || process.env.VITE_CASHFREE_ENV !== 'sandbox' ||
+        ((appId || secretKey) && (!/^TEST[A-Za-z0-9_-]+$/.test(appId) ||
+          !/^(cfsk_ma_test_|TEST)[A-Za-z0-9_-]+$/.test(secretKey) || webhookSecret !== secretKey))) {
+      throw new Error('Staging requires explicitly marked Cashfree sandbox credentials.');
+    }
+  }
   const baseUrl = environment === 'PRODUCTION' ? 'https://api.cashfree.com/pg' : 'https://sandbox.cashfree.com/pg';
   const isConfigured = Boolean(
     appId &&
@@ -56,7 +65,7 @@ export function getCashfreeConfig(): CashfreeConfig {
   };
 }
 
-function getCashfreeHeaders(cfg: CashfreeConfig): Record<string, string> {
+export function getCashfreeHeaders(cfg: CashfreeConfig): Record<string, string> {
   return {
     'Content-Type': 'application/json',
     'x-api-version': cfg.apiVersion,
@@ -118,6 +127,7 @@ export interface CreateCashfreeOrderResult {
 }
 
 export async function createCashfreeOrder(params: {
+  merchantReference?: string;
   dbOrderId?: string;
   orderNumber?: string;
   amount: number;
@@ -135,7 +145,7 @@ export async function createCashfreeOrder(params: {
   const cfg = getCashfreeConfig();
   const amountNum = Number(Number(params.amount || 0).toFixed(2));
   const currency = params.currency || 'INR';
-  const cfMerchantOrderId = sanitizeCashfreeId(params.orderNumber || params.dbOrderId || 'order', 'cf');
+  const cfMerchantOrderId = params.merchantReference || sanitizeCashfreeId(params.orderNumber || params.dbOrderId || 'order', 'cf');
 
   if (!cfg.isConfigured) {
     return {
@@ -418,6 +428,8 @@ async function generateQrDataUrlFromString(content: string): Promise<string> {
     });
   } catch (qrErr) {
     console.error('[QRCode] Failed to generate data URL:', qrErr);
+    // Never hand a signed checkout capability to a third-party QR service.
+    if (process.env.NEXRA_LOCAL_STAGE === '1' || content.includes('/custom-pay/')) throw qrErr;
     return `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(content)}`;
   }
 }
@@ -449,6 +461,7 @@ export async function generateCustomOrderQrPngBuffer(content: string): Promise<B
 }
 
 export async function generateCashfreeCustomOrderQr(params: {
+  attempt?: { reference: string; expiresAt: Date };
   orderDbId: string;
   customerName: string;
   phone: string;
@@ -473,7 +486,7 @@ export async function generateCashfreeCustomOrderQr(params: {
 
   const cfg = getCashfreeConfig();
   const safeValidityMins = Number.isFinite(Number(validityMinutes)) && Number(validityMinutes) > 0 ? Number(validityMinutes) : 60;
-  const expiresAt = new Date(Date.now() + safeValidityMins * 60 * 1000);
+  const expiresAt = params.attempt?.expiresAt ?? new Date(Date.now() + safeValidityMins * 60 * 1000);
   const cleanAmount = Number(Number(amount).toFixed(2));
   const cleanPhone = sanitizeCustomerPhone(phone);
   const cleanEmail = isValidEmail(email) ? String(email).trim() : undefined;
@@ -482,6 +495,13 @@ export async function generateCashfreeCustomOrderQr(params: {
     .replace(/\/$/, '');
 
   if (!cfg.isConfigured) {
+    if (process.env.NEXRA_LOCAL_STAGE === '1') throw new Error('Sandbox credentials required for QR generation.');
+    if (params.attempt) {
+      if (process.env.NODE_ENV !== 'test') throw new Error('Cashfree credentials required');
+      const link = 'https://offline.invalid/' + params.attempt.reference;
+      return { orderId: params.attempt.reference, qrOrLinkId: params.attempt.reference,
+        qrImageUrl: await generateQrDataUrlFromString(link), paymentLink: link, isSimulated: true, expiresAt };
+    }
     const upiPayUri = `upi://pay?pa=nexra3d@icici&pn=NEXRA%203D&am=${cleanAmount.toFixed(2)}&cu=INR&tn=${encodeURIComponent(
       `Custom Order ${orderDbId} - ${customerName}`
     )}`;
@@ -498,8 +518,9 @@ export async function generateCashfreeCustomOrderQr(params: {
 
   const errors: string[] = [];
   const notifyUrlCandidate = cleanOrigin ? `${cleanOrigin}/api/payments/cashfree/webhook` : undefined;
+  const access = checkoutAccess(orderDbId, params.attempt?.reference);
   const returnUrlCandidate = cleanOrigin
-    ? `${cleanOrigin}/custom-pay/${encodeURIComponent(orderDbId)}`
+    ? `${cleanOrigin}/custom-pay/${encodeURIComponent(orderDbId)}?access=${access}`
     : undefined;
   const notifyUrl = isSafeCallbackUrl(notifyUrlCandidate, cfg.environment) ? notifyUrlCandidate : undefined;
   const returnUrl = isSafeCallbackUrl(returnUrlCandidate, cfg.environment) ? returnUrlCandidate : undefined;
@@ -509,6 +530,7 @@ export async function generateCashfreeCustomOrderQr(params: {
   // Tier 1: PG Order + S2S UPI QR / Intent via POST /pg/orders/sessions (2023-08-01)
   try {
     pgOrderResult = await createCashfreeOrder({
+      merchantReference: params.attempt?.reference,
       dbOrderId: orderDbId,
       orderNumber: orderDbId,
       amount: cleanAmount,
@@ -526,6 +548,17 @@ export async function generateCashfreeCustomOrderQr(params: {
       note: description || `Custom Order ${orderDbId}`
     });
 
+    if (params.attempt && (pgOrderResult.orderId !== params.attempt.reference ||
+        pgOrderResult.currency !== 'INR' || Math.round(pgOrderResult.amount * 100) !== Math.round(cleanAmount * 100))) {
+      pgOrderResult = null;
+      throw new Error('Cashfree order does not match the reserved payment');
+    }
+    // Staging QR codes must lead to the signed sandbox checkout, never a UPI intent.
+    if (process.env.NEXRA_LOCAL_STAGE === '1' && pgOrderResult && returnUrl) {
+      return { orderId: pgOrderResult.orderId, qrOrLinkId: pgOrderResult.orderId,
+        qrImageUrl: await generateQrDataUrlFromString(returnUrl), paymentLink: returnUrl,
+        isSimulated: false, expiresAt };
+    }
     if (pgOrderResult && pgOrderResult.paymentSessionId) {
       const sessionHeaders = {
         ...getCashfreeHeaders(cfg),
@@ -561,8 +594,8 @@ export async function generateCashfreeCustomOrderQr(params: {
 
         if (normalizedQr || (rawQrContent && /^upi:\/\//i.test(String(rawQrContent)))) {
           const fallbackPayPage = cleanOrigin
-            ? `${cleanOrigin}/custom-pay/${encodeURIComponent(orderDbId)}`
-            : `/custom-pay/${encodeURIComponent(orderDbId)}`;
+            ? `${cleanOrigin}/custom-pay/${encodeURIComponent(orderDbId)}?access=${access}`
+            : `/custom-pay/${encodeURIComponent(orderDbId)}?access=${access}`;
           const finalQr =
             normalizedQr || (await generateQrDataUrlFromString(String(rawQrContent)));
           const finalLink =
@@ -616,12 +649,13 @@ export async function generateCashfreeCustomOrderQr(params: {
       }
     }
   } catch (orderErr: any) {
+    if (process.env.NEXRA_LOCAL_STAGE === '1') throw new Error('Sandbox order unavailable. Check the sandbox dashboard before retrying.');
     errors.push(`PG Order: ${orderErr?.message || String(orderErr)}`);
     console.warn('[Cashfree Custom QR] PG Order/S2S step warning:', orderErr?.message || orderErr);
   }
 
-  // Tier 2: Cashfree Payment Links API (POST /pg/links)
-  try {
+  // A ledger reservation may expose only one payable PG order, never a second link.
+  if (!params.attempt) try {
     const linkId = sanitizeCashfreeId(orderDbId, 'cflink');
     const now = Date.now();
     const linkMaxMs = now + 179 * 24 * 60 * 60 * 1000;
@@ -718,7 +752,7 @@ export async function generateCashfreeCustomOrderQr(params: {
 
   // Tier 3: PG Order Cashfree Checkout Fallback (/custom-pay/:id)
   if (pgOrderResult && pgOrderResult.paymentSessionId && cleanOrigin) {
-    const checkoutUrl = `${cleanOrigin}/custom-pay/${encodeURIComponent(orderDbId)}`;
+    const checkoutUrl = `${cleanOrigin}/custom-pay/${encodeURIComponent(orderDbId)}?access=${access}`;
     const qrImageUrl = await generateQrDataUrlFromString(checkoutUrl);
     console.log(
       `[Cashfree Custom QR] Using PG Checkout fallback (${checkoutUrl}) for custom order ${orderDbId} (Order: ${pgOrderResult.orderId})`

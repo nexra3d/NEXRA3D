@@ -827,7 +827,38 @@ model SecurityEvent {
   @@map("security_events")
 }
 
+model CollectionAttempt {
+  id             String @id
+  customOrderId  String
+  customOrder    CustomOrder @relation(fields: [customOrderId], references: [id], onDelete: Restrict)
+  requestedPaise Decimal @db.Decimal(16,0)
+  kind           String
+  status         String
+  cashfreeOrderId String @unique
+  cashfreeLinkId String? @unique
+  createdAt      DateTime @default(now())
+  expiresAt      DateTime
+  receipts       CollectionReceipt[]
+  @@index([customOrderId])
+  @@map("collection_attempts")
+}
+
+model CollectionReceipt {
+  id               String @id
+  attemptId        String
+  attempt          CollectionAttempt @relation(fields: [attemptId], references: [id], onDelete: Restrict)
+  acknowledgement  String
+  verifiedPaise    Decimal @db.Decimal(16,0)
+  source           String
+  paidAt           DateTime
+  recordedAt       DateTime @default(now())
+  review           String?
+  @@index([attemptId])
+  @@map("collection_receipts")
+}
+
 model CustomOrder {
+  attempts CollectionAttempt[]
   id                     String              @id @default(uuid())
   customerName           String
   phone                  String
