@@ -106,41 +106,23 @@ export async function signInWithGoogle() {
   return data;
 }
 
-// Forgot Password Email via Supabase Auth
 export async function sendForgotPasswordEmail(email: string) {
-  if (!isSupabaseConfigured) {
-    await ensureSupabaseConfig();
-  }
-  if (!isSupabaseConfigured) {
-    throw new Error('Supabase is not configured. Please set SUPABASE_URL and SUPABASE_ANON_KEY environment variables.');
-  }
-  const sb = await getSupabaseClient();
-  if (!sb) {
-    throw new Error('Failed to initialize Supabase client.');
-  }
-  const redirectTo = window.location.origin + '/reset-password';
-  const { data, error } = await sb.auth.resetPasswordForEmail(email, {
-    redirectTo
+  const response = await fetch('/api/auth/forgot-password', {
+    method: 'POST', redirect: 'error',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email })
   });
-  if (error) throw error;
-  return data;
+  if (!response.ok) throw new Error('Password recovery unavailable.');
 }
 
-// Update User Password via Supabase Auth
-export async function updateSupabasePassword(newPassword: string) {
-  if (!isSupabaseConfigured) {
-    await ensureSupabaseConfig();
-  }
-  if (!isSupabaseConfigured) {
-    throw new Error('Supabase is not configured. Please set SUPABASE_URL and SUPABASE_ANON_KEY environment variables.');
-  }
+export async function updateSupabasePassword(password: string) {
   const sb = await getSupabaseClient();
-  if (!sb) {
-    throw new Error('Failed to initialize Supabase client.');
-  }
-  const { data, error } = await sb.auth.updateUser({
-    password: newPassword
+  const token = (await sb?.auth.getSession())?.data.session?.access_token;
+  if (!token) throw new Error('Recovery session required.');
+  const response = await fetch('/api/auth/reset-password', {
+    method: 'POST', redirect: 'error',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+    body: JSON.stringify({ password })
   });
-  if (error) throw error;
-  return data;
+  if (!response.ok) throw new Error('Unable to reset password.');
 }

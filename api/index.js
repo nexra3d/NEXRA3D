@@ -12138,6 +12138,47 @@ function isTokenRevoked(token) {
   }
   return true;
 }
+var blockedAccountIds = /* @__PURE__ */ new Set([
+  "ecdb9624-8175-470f-b872-50eb7d79b892",
+  "4c9a250b-6a40-41f7-a9d6-6e76ef6af907",
+  "5ada6248-b8f1-4c0a-9c34-a57ab0eaab2a",
+  "0717eda5-39d5-4f46-bf47-932d55618f66",
+  "342fed63-cb2f-4cb9-89fc-2b4624f740af",
+  "cd1d7090-4cd2-4c72-b1af-3fc2f88b0a46",
+  "04e6a155-6861-4703-87ec-057d11a4dee3",
+  "5921e694-b50d-4c63-a7b5-102bb35824f3",
+  "73fafc4a-0137-4cfb-90dc-63d3793fd0e1",
+  "c75e8384-e147-45c6-a803-b8546de1ce92",
+  "d8c39426-968c-435b-9f58-9332b9bb1ce1",
+  "2037686e-a084-462a-86f5-7d8fbd6b9740",
+  "a4908b0e-f16c-48e4-81a5-ca4f42dd6ed5",
+  "39b812d5-bf74-4796-8be0-374bb3dff6d7",
+  "94375143-f287-4b8b-a39e-f79ed9fe4180",
+  "a0bc95c0-a7b8-4bc2-a205-69e59031a109",
+  "76aefb5c-c2c2-4003-b5f4-296a2799e1f6",
+  "675e7927-79fa-4586-afe3-0324c9b07a1c",
+  "ad079634-b481-4fad-98f9-1cc64e816460",
+  "f87c3523-0787-4fdc-adb1-23498f27d57b",
+  "fdd2b2ad-35a1-41d7-97dd-2080367ada9d",
+  "00d73e26-45a7-4e72-a13a-41c0d3ef34d3",
+  "350e4eaf-025c-4010-9137-f3c5438eaf88",
+  "81032d11-0e50-4d88-a5ce-3a89d6e4bddb"
+]);
+function isBlockedAccount(id) {
+  return blockedAccountIds.has(id.toLowerCase());
+}
+async function verifyUserToken(token, lookup) {
+  try {
+    if (!token || typeof token !== "string" || isTokenRevoked(token)) return null;
+    const claims = jwt.verify(token, JWT_SECRET, { algorithms: ["HS256"] });
+    if (typeof claims === "string" || typeof claims.exp !== "number" || typeof claims.userId !== "string" || !claims.userId || isBlockedAccount(claims.userId) || typeof claims.email !== "string" || !claims.email) return null;
+    const user = await lookup(claims.userId);
+    if (!user || user.id !== claims.userId || user.email !== claims.email || user.isAnonymized || !user.emailVerified) return null;
+    return user;
+  } catch {
+    return null;
+  }
+}
 function hashToken(token) {
   return crypto5.createHash("sha256").update(token).digest("hex");
 }
@@ -12639,7 +12680,7 @@ function setPaginationHeaders(res, meta) {
 }
 
 // app.ts
-var BCRYPT_SALT_ROUNDS = process.env.NODE_ENV === "test" || process.env.VITEST ? 1 : 10;
+var BCRYPT_SALT_ROUNDS = 10;
 var keyLockQueues = /* @__PURE__ */ new Map();
 async function withKeyLock(key, fn) {
   const prev = keyLockQueues.get(key) || Promise.resolve();
@@ -13604,8 +13645,8 @@ async function getFormattedWishlist(userId) {
     productIds: items.map((i) => i.productId)
   };
 }
-async function requireAuthMiddleware(req, res, next) {
-  let token = req.cookies?.auth_token;
+function sessionToken(req) {
+  let token = req.cookies?.auth_token || req.cookies?.token;
   if (!token) {
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith("Bearer ")) {
@@ -13617,34 +13658,18 @@ async function requireAuthMiddleware(req, res, next) {
   if (!token && req.headers["x-auth-token"]) {
     token = req.headers["x-auth-token"];
   }
-  if (!token) {
-    return res.status(401).json({ error: "Authentication required. Please log in." });
-  }
-  try {
-    if (isTokenRevoked(token)) {
-      return res.status(401).json({ error: "Session has been invalidated. Please log in again." });
-    }
-    const decoded = jwt2.verify(token, JWT_SECRET);
-    if (!decoded || !decoded.userId && !decoded.email) {
-      return res.status(401).json({ error: "Invalid authentication token." });
-    }
-    let user = decoded.userId ? await prisma.user.findUnique({
-      where: { id: decoded.userId }
-    }) : null;
-    if (!user && decoded.email) {
-      user = await prisma.user.findUnique({
-        where: { email: decoded.email }
-      });
-    }
-    if (!user) {
-      return res.status(401).json({ error: "Invalid or expired session. Please log in again." });
-    }
-    req.user = user;
-    req.authUser = user;
-    next();
-  } catch (err) {
-    return res.status(401).json({ error: "Invalid or expired token. Please log in again." });
-  }
+  return token;
+}
+function sessionUser(token) {
+  return verifyUserToken(token, (id) => prisma.user.findUnique({ where: { id } }));
+}
+async function requireAuthMiddleware(req, res, next) {
+  const token = sessionToken(req);
+  const user = token && await sessionUser(token);
+  if (!user) return res.status(401).json({ error: "Invalid or expired session." });
+  req.user = user;
+  req.authUser = user;
+  next();
 }
 async function requireAdminMiddleware(req, res, next) {
   await requireAuthMiddleware(req, res, () => {
@@ -13974,63 +13999,14 @@ app.post(
   }
 );
 app.get(["/api/auth/me", "/api/user/profile"], async (req, res) => {
-  let token = req.cookies?.auth_token || req.cookies?.token;
-  if (!token) {
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      token = authHeader.substring(7);
-    } else if (authHeader) {
-      token = authHeader;
-    }
-  }
-  if (!token && req.headers["x-auth-token"]) {
-    token = req.headers["x-auth-token"];
-  }
-  if (!token) {
-    return res.json({ user: null });
-  }
-  if (isTokenRevoked(token)) {
-    return res.status(401).json({ user: null, error: "Session has been invalidated. Please log in again." });
-  }
+  const token = sessionToken(req);
+  if (!token) return res.json({ user: null });
   try {
-    const decoded = jwt2.verify(token, JWT_SECRET);
-    if (!decoded || !decoded.userId && !decoded.email) {
-      return res.json({ user: null });
-    }
-    let user = decoded.userId ? await prisma.user.findUnique({
-      where: { id: decoded.userId },
+    const user = await verifyUserToken(token, (id) => prisma.user.findUnique({
+      where: { id },
       include: { addresses: true }
-    }) : null;
-    if (!user && decoded.email) {
-      user = await prisma.user.findUnique({
-        where: { email: decoded.email },
-        include: { addresses: true }
-      });
-    }
-    if (!user && (decoded.email || decoded.userId)) {
-      try {
-        const defaultPasswordHash = bcrypt3.hashSync("password123", 10);
-        const emailToUse = decoded.email || "varunmanurani@gmail.com";
-        user = await prisma.user.create({
-          data: {
-            id: decoded.userId || `usr-${Date.now()}`,
-            email: emailToUse,
-            name: emailToUse.split("@")[0] || "User",
-            password: defaultPasswordHash,
-            role: decoded.role || "CUSTOMER"
-          },
-          include: { addresses: true }
-        });
-      } catch (e) {
-        user = await prisma.user.findFirst({
-          where: { email: "varunmanurani@gmail.com" },
-          include: { addresses: true }
-        }) || await prisma.user.findFirst({ include: { addresses: true } });
-      }
-    }
-    if (!user) {
-      return res.json({ user: null });
-    }
+    }));
+    if (!user) return res.status(401).json({ user: null });
     const formattedUser = await formatUserResponse(user);
     return res.json({ success: true, token, user: formattedUser });
   } catch (err) {
@@ -14049,10 +14025,12 @@ app.post("/api/auth/register", registrationRateLimiter.middleware(), async (req,
   const { name, email, password } = parseResult.data;
   const normalizedEmail = cleanNormalizeEmail(email);
   try {
-    const existingUser = await prisma.user.findUnique({
-      where: { email: normalizedEmail }
+    const existingUser = await prisma.user.findMany({
+      where: { email: { equals: normalizedEmail, mode: "insensitive" } },
+      select: { id: true },
+      take: 1
     });
-    if (existingUser && existingUser.emailVerified) {
+    if (existingUser.length) {
       return res.status(409).json({
         success: false,
         message: "Email already registered. Please sign in instead.",
@@ -14060,52 +14038,9 @@ app.post("/api/auth/register", registrationRateLimiter.middleware(), async (req,
       });
     }
     const hashedPassword = await bcrypt3.hash(password, BCRYPT_SALT_ROUNDS);
-    const isOwnerOrAdmin = normalizedEmail.includes("admin") || normalizedEmail.includes("nexra") || normalizedEmail.includes("owner");
-    const roleToAssign = isOwnerOrAdmin ? "ADMIN" : "CUSTOMER";
-    const initialEmailVerified = roleToAssign === "ADMIN" || process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
-    let userToUse = existingUser;
-    if (existingUser) {
-      userToUse = await prisma.user.update({
-        where: { id: existingUser.id },
-        data: {
-          name,
-          password: hashedPassword,
-          role: roleToAssign,
-          emailVerified: initialEmailVerified
-        }
-      });
-    } else {
-      userToUse = await prisma.user.create({
-        data: {
-          name,
-          email: normalizedEmail,
-          password: hashedPassword,
-          role: roleToAssign,
-          emailVerified: initialEmailVerified
-        }
-      });
-    }
-    if (initialEmailVerified) {
-      const token = jwt2.sign(
-        { userId: userToUse.id, email: userToUse.email, role: userToUse.role },
-        JWT_SECRET,
-        { expiresIn: "7d" }
-      );
-      const isProd = process.env.NODE_ENV === "production";
-      res.cookie("auth_token", token, {
-        httpOnly: true,
-        secure: isProd,
-        sameSite: isProd ? "none" : "lax",
-        maxAge: 7 * 24 * 60 * 60 * 1e3
-      });
-      const formattedUser = await formatUserResponse(userToUse);
-      return res.status(201).json({
-        success: true,
-        message: "Registration successful!",
-        token,
-        user: formattedUser
-      });
-    }
+    const user = await prisma.user.create({
+      data: { name, email: normalizedEmail, password: hashedPassword, role: "CUSTOMER", emailVerified: false }
+    });
     const recentOtp = await prisma.emailVerificationOTP.findFirst({
       where: {
         email: normalizedEmail,
@@ -14133,7 +14068,7 @@ app.post("/api/auth/register", registrationRateLimiter.middleware(), async (req,
       });
     }
     const rawOtp = String(crypto6.randomInt(1e5, 1e6));
-    const otpHash = crypto6.createHash("sha256").update(rawOtp).digest("hex");
+    const otpHash = crypto6.createHash("sha256").update(user.id + ":" + rawOtp).digest("hex");
     const expiresAt = new Date(Date.now() + 10 * 60 * 1e3);
     await prisma.emailVerificationOTP.updateMany({
       where: { email: normalizedEmail, usedAt: null },
@@ -14225,10 +14160,10 @@ app.post("/api/auth/resend-otp", async (req, res) => {
     const user = await prisma.user.findUnique({
       where: { email: normalizedEmail }
     });
-    if (user && user.emailVerified) {
+    if (!user || isBlockedAccount(user.id) || user.isAnonymized || user.emailVerified) {
       return res.status(400).json({
         success: false,
-        message: "This email account is already verified. Please sign in."
+        message: "Email verification unavailable."
       });
     }
     const recentOtp = await prisma.emailVerificationOTP.findFirst({
@@ -14256,7 +14191,7 @@ app.post("/api/auth/resend-otp", async (req, res) => {
       });
     }
     const rawOtp = String(crypto6.randomInt(1e5, 1e6));
-    const otpHash = crypto6.createHash("sha256").update(rawOtp).digest("hex");
+    const otpHash = crypto6.createHash("sha256").update(user.id + ":" + rawOtp).digest("hex");
     const expiresAt = new Date(Date.now() + 10 * 60 * 1e3);
     await prisma.emailVerificationOTP.updateMany({
       where: { email: normalizedEmail, usedAt: null },
@@ -14347,7 +14282,7 @@ app.post("/api/auth/verify-email-otp", async (req, res) => {
     const user = await prisma.user.findUnique({
       where: { email: normalizedEmail }
     });
-    if (!user) {
+    if (!user || isBlockedAccount(user.id) || user.isAnonymized || user.emailVerified) {
       return res.status(404).json({
         success: false,
         message: "No account registration found for this email. Please register again."
@@ -14383,7 +14318,7 @@ app.post("/api/auth/verify-email-otp", async (req, res) => {
         message: "Too many failed attempts. Please request a new code."
       });
     }
-    const incomingHash = crypto6.createHash("sha256").update(cleanOtp).digest("hex");
+    const incomingHash = crypto6.createHash("sha256").update(user.id + ":" + cleanOtp).digest("hex");
     let isMatch = false;
     try {
       isMatch = crypto6.timingSafeEqual(
@@ -14396,11 +14331,8 @@ app.post("/api/auth/verify-email-otp", async (req, res) => {
     if (!isMatch) {
       const newAttempts = otpRecord.attempts + 1;
       await prisma.emailVerificationOTP.update({
-        where: { id: otpRecord.id },
-        data: {
-          attempts: newAttempts,
-          usedAt: newAttempts >= 5 ? /* @__PURE__ */ new Date() : null
-        }
+        where: { id: otpRecord.id, usedAt: null, attempts: { lt: 5 } },
+        data: { attempts: { increment: 1 } }
       });
       if (newAttempts >= 5) {
         return res.status(400).json({
@@ -14414,11 +14346,11 @@ app.post("/api/auth/verify-email-otp", async (req, res) => {
       });
     }
     await prisma.emailVerificationOTP.update({
-      where: { id: otpRecord.id },
+      where: { id: otpRecord.id, usedAt: null, expiresAt: { gt: /* @__PURE__ */ new Date() }, attempts: { lt: 5 } },
       data: { usedAt: /* @__PURE__ */ new Date() }
     });
     const updatedUser = await prisma.user.update({
-      where: { id: user.id },
+      where: { id: user.id, email: normalizedEmail, emailVerified: false, isAnonymized: false },
       data: { emailVerified: true }
     });
     const token = jwt2.sign(
@@ -14463,7 +14395,7 @@ app.post("/api/auth/login", loginRateLimiter2.middleware(), async (req, res) => 
     const user = await prisma.user.findUnique({
       where: { email: normalizedEmail }
     });
-    if (!user) {
+    if (!user || isBlockedAccount(user.id) || user.isAnonymized) {
       return res.status(404).json({
         success: false,
         message: "Please create an account first.",
@@ -14478,7 +14410,7 @@ app.post("/api/auth/login", loginRateLimiter2.middleware(), async (req, res) => 
         error: "Invalid email or password"
       });
     }
-    if (user.role === "CUSTOMER" && user.emailVerified === false) {
+    if (!user.emailVerified) {
       return res.status(200).json({
         success: false,
         requiresEmailVerification: true,
@@ -14520,39 +14452,91 @@ app.get("/api/auth/supabase-config", (req, res) => {
     supabaseAnonKey: configured ? anonKey : ""
   });
 });
-app.post(["/api/auth/supabase-sync", "/api/auth/google-sync"], async (req, res) => {
-  const { email, name, avatar } = req.body || {};
-  if (!email || typeof email !== "string") {
-    return res.status(400).json({ success: false, message: "Email is required for session synchronization." });
-  }
-  const normalizedEmail = cleanNormalizeEmail(email);
-  const displayName = name || normalizedEmail.split("@")[0] || "User";
+function serverSupabaseConfig() {
+  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
+  const key = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+  if (!url || !key || new URL(url).protocol !== "https:") throw new Error("Supabase unavailable");
+  return { url, key };
+}
+async function serverSupabase() {
+  const { createClient } = await import("@supabase/supabase-js");
+  const { url, key } = serverSupabaseConfig();
+  return createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+  });
+}
+async function verifiedIdentity(req) {
+  const accessToken = /^Bearer (\S+)$/i.exec(req.headers.authorization || "")?.[1];
+  if (!accessToken) return null;
+  const supabase2 = await serverSupabase();
+  const { data: { user }, error } = await supabase2.auth.getUser(accessToken);
+  if (error || !user?.id || !user.email_confirmed_at || !user.email || user.is_anonymous || isBlockedAccount(user.id)) return null;
+  const email = user.email.trim().toLowerCase();
+  if (!email || email !== cleanNormalizeEmail(email)) return null;
+  if (req.path.toLowerCase().includes("google-sync") && !user.identities?.some((identity) => identity.provider === "google" && identity.identity_data?.email?.toLowerCase() === email && identity.identity_data?.email_verified === true)) return null;
+  const id = "supabase-" + user.id;
+  const matches = await prisma.user.findMany({
+    where: { OR: [{ id }, { email: { equals: email, mode: "insensitive" } }] },
+    include: { addresses: true },
+    take: 2
+  });
+  const account = matches[0];
+  if (matches.length > 1 || account && (isBlockedAccount(account.id) || account.id !== id || account.email !== email || !account.emailVerified || account.isAnonymized)) return null;
+  return { id, email, account, accessToken };
+}
+app.post("/api/auth/forgot-password", passwordResetRateLimiter.middleware(), async (req, res) => {
   try {
-    let user = await prisma.user.findUnique({
-      where: { email: normalizedEmail },
+    const email = cleanNormalizeEmail(req.body?.email);
+    const account = email && await prisma.user.findUnique({ where: { email } });
+    if (account && !isBlockedAccount(account.id) && !account.isAnonymized && account.emailVerified && account.id.startsWith("supabase-")) {
+      const origin = process.env.FRONTEND_URL || process.env.APP_URL || "https://nexra3d.in";
+      const supabase2 = await serverSupabase();
+      const { error } = await supabase2.auth.resetPasswordForEmail(email, {
+        redirectTo: new URL("/reset-password", origin).href
+      });
+      if (error) throw error;
+    }
+    return res.json({ success: true });
+  } catch {
+    return res.sendStatus(503);
+  }
+});
+app.post("/api/auth/reset-password", passwordResetRateLimiter.middleware(), async (req, res) => {
+  try {
+    const identity = await verifiedIdentity(req);
+    if (!identity?.account) return res.sendStatus(401);
+    const password = req.body?.password;
+    if (typeof password !== "string" || password.length < 6) return res.sendStatus(400);
+    const { url, key } = serverSupabaseConfig();
+    const result = await fetch(new URL("/auth/v1/user", url), {
+      method: "PUT",
+      redirect: "error",
+      headers: { apikey: key, Authorization: "Bearer " + identity.accessToken, "Content-Type": "application/json" },
+      body: JSON.stringify({ password })
+    });
+    if (!result.ok) return res.sendStatus(400);
+    return res.json({ success: true });
+  } catch {
+    return res.sendStatus(503);
+  }
+});
+app.post(["/api/auth/supabase-sync", "/api/auth/google-sync"], async (req, res) => {
+  try {
+    if (Object.keys(req.body || {}).length) return res.sendStatus(400);
+    const identity = await verifiedIdentity(req);
+    if (!identity) return res.status(401).json({ error: "Unable to verify linked account." });
+    const { email, id } = identity;
+    const user = identity.account || await prisma.user.create({
+      data: {
+        id,
+        email,
+        name: email.split("@")[0],
+        password: await bcrypt3.hash(crypto6.randomBytes(32).toString("hex"), BCRYPT_SALT_ROUNDS),
+        role: "CUSTOMER",
+        emailVerified: true
+      },
       include: { addresses: true }
     });
-    if (!user) {
-      const isOwnerOrAdmin = normalizedEmail.includes("admin") || normalizedEmail.includes("nexra") || normalizedEmail.includes("owner");
-      const randomPasswordHash = await bcrypt3.hash(`supabase-${Date.now()}-${Math.random()}`, 10);
-      user = await prisma.user.create({
-        data: {
-          name: displayName,
-          email: normalizedEmail,
-          password: randomPasswordHash,
-          role: isOwnerOrAdmin ? "ADMIN" : "CUSTOMER",
-          emailVerified: true,
-          avatar: avatar || null
-        },
-        include: { addresses: true }
-      });
-    } else if (avatar && !user.avatar) {
-      user = await prisma.user.update({
-        where: { id: user.id },
-        data: { avatar },
-        include: { addresses: true }
-      });
-    }
     const token = jwt2.sign(
       { userId: user.id, email: user.email, role: user.role },
       JWT_SECRET,
@@ -14572,12 +14556,8 @@ app.post(["/api/auth/supabase-sync", "/api/auth/google-sync"], async (req, res) 
       token,
       user: formattedUser
     });
-  } catch (error) {
-    console.error("Supabase sync error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "Failed to synchronize account session: " + (error?.message || String(error))
-    });
+  } catch {
+    return res.status(503).json({ success: false, message: "Account synchronization unavailable." });
   }
 });
 app.post("/api/auth/logout", (req, res) => {
@@ -20249,19 +20229,15 @@ app.post("/api/products/:id/reviews", async (req, res) => {
     let userId = null;
     let reviewerName = userName || "Verified Customer";
     let guestUser = null;
-    const token = req.cookies?.token || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
-    if (token && !isTokenRevoked(token)) {
-      try {
-        const decoded = jwt2.verify(token, JWT_SECRET);
-        if (decoded?.id) {
-          userId = decoded.id;
-          if (!userName && decoded.name) reviewerName = decoded.name;
-        }
-      } catch (e) {
-      }
+    const token = sessionToken(req);
+    if (token) {
+      const user = await sessionUser(token);
+      if (!user) return res.status(401).json({ error: "Invalid session." });
+      userId = user.id;
+      if (!userName) reviewerName = user.name;
     }
     if (!userId) {
-      guestUser = await prisma.user.findFirst({
+      guestUser = await prisma.user.findUnique({
         where: { email: "guest@nexra3d.com" }
       });
       if (!guestUser) {
@@ -20274,6 +20250,7 @@ app.post("/api/products/:id/reviews", async (req, res) => {
           }
         });
       }
+      if (isBlockedAccount(guestUser.id) || guestUser.isAnonymized) return res.sendStatus(403);
       userId = guestUser.id;
     }
     let isVerifiedPurchase = false;
@@ -20498,17 +20475,7 @@ app.post("/api/admin/orders/:id/shipments", requireAdminMiddleware, async (req, 
       }
     });
     if (!order) {
-      let adminUser = await prisma.user.findFirst({ where: { role: "ADMIN" } }) || await prisma.user.findFirst();
-      if (!adminUser) {
-        adminUser = await prisma.user.create({
-          data: {
-            email: "admin@store.com",
-            name: "Store Administrator",
-            password: "hash",
-            role: "ADMIN"
-          }
-        });
-      }
+      const adminUser = req.user;
       order = await prisma.order.create({
         data: {
           orderNumber: targetId.startsWith("ORD-") ? targetId : `ORD-${targetId}`,
@@ -20620,7 +20587,7 @@ app.put("/api/admin/shipments/:id/status", requireAdminMiddleware, async (req, r
     return res.status(500).json({ error: "Failed to update shipment status" });
   }
 });
-app.get("/api/shipments/:id/label", async (req, res) => {
+app.get("/api/shipments/:id/label", requireAuthMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
     const shipment = await prisma.shipment.findFirst({
@@ -20628,16 +20595,8 @@ app.get("/api/shipments/:id/label", async (req, res) => {
       include: { order: true }
     });
     if (!shipment) return res.status(404).json({ error: "Shipment not found" });
-    const token = req.cookies?.auth_token || req.cookies?.token || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
-    if (token && !isTokenRevoked(token)) {
-      try {
-        const decoded = jwt2.verify(token, JWT_SECRET);
-        const isUserAdmin = decoded?.role === "ADMIN" || decoded?.isAdmin;
-        if (!isUserAdmin && shipment.order?.userId && shipment.order.userId !== decoded?.id) {
-          return res.status(403).json({ error: "Forbidden: You do not have permission to view this shipping label" });
-        }
-      } catch {
-      }
+    if (req.user.role !== "ADMIN" && shipment.order?.userId !== req.user.id) {
+      return res.status(403).json({ error: "Forbidden" });
     }
     return res.json({
       shipmentId: shipment.id,
@@ -23344,21 +23303,12 @@ async function syncDelhiveryOrderStatus(existingOrder, tracking) {
   }
   return updatedOrder;
 }
-function formatTrackingOrder(orderData, req) {
+async function formatTrackingOrder(orderData, req) {
   const formatted = formatOrder(orderData);
   if (!formatted) return null;
-  let isAuthorized = false;
-  const token = req.cookies?.auth_token || req.cookies?.token || (req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1] : null);
-  if (token && !isTokenRevoked(token)) {
-    try {
-      const decoded = jwt2.verify(token, JWT_SECRET);
-      if (decoded?.role === "ADMIN" || orderData.userId && decoded?.id === orderData.userId) {
-        isAuthorized = true;
-      }
-    } catch {
-    }
-  }
-  if (isAuthorized) {
+  const token = sessionToken(req);
+  const user = token && await sessionUser(token);
+  if (user && (user.role === "ADMIN" || user.id === orderData.userId)) {
     return formatted;
   }
   const rawAddr = formatted.shippingAddress || {};
@@ -23418,7 +23368,7 @@ app.get("/api/shipping/track/:awb", async (req, res) => {
     }
     return res.json({
       ...tracking,
-      order: updatedOrder ? formatTrackingOrder(updatedOrder, req) : null
+      order: updatedOrder ? await formatTrackingOrder(updatedOrder, req) : null
     });
   } catch (err) {
     return res.status(500).json({ error: "Failed to track shipment", details: err.message });
@@ -23476,7 +23426,7 @@ app.get("/api/orders/:id/track", async (req, res) => {
         estimatedDelivery: tracking.estimatedDelivery,
         lastUpdate: tracking.lastUpdate,
         scans: tracking.scans || [],
-        order: formatTrackingOrder(syncedOrder, req)
+        order: await formatTrackingOrder(syncedOrder, req)
       });
     }
     const initialScans = [
@@ -23508,7 +23458,7 @@ app.get("/api/orders/:id/track", async (req, res) => {
       estimatedDelivery: order.estimatedDelivery ? order.estimatedDelivery.toISOString().split("T")[0] : null,
       lastUpdate: order.updatedAt.toISOString(),
       scans: initialScans,
-      order: formatTrackingOrder(order, req)
+      order: await formatTrackingOrder(order, req)
     });
   } catch (err) {
     return res.status(500).json({ error: "Failed to retrieve order tracking", details: err.message });

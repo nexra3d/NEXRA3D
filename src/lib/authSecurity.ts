@@ -109,12 +109,50 @@ export function signUserToken(
   );
 }
 
-export function verifyUserToken(token: string): { userId: string; email: string; role: string } | null {
-  if (!token || isTokenRevoked(token)) return null;
+const blockedAccountIds = new Set([
+  'ecdb9624-8175-470f-b872-50eb7d79b892',
+  '4c9a250b-6a40-41f7-a9d6-6e76ef6af907',
+  '5ada6248-b8f1-4c0a-9c34-a57ab0eaab2a',
+  '0717eda5-39d5-4f46-bf47-932d55618f66',
+  '342fed63-cb2f-4cb9-89fc-2b4624f740af',
+  'cd1d7090-4cd2-4c72-b1af-3fc2f88b0a46',
+  '04e6a155-6861-4703-87ec-057d11a4dee3',
+  '5921e694-b50d-4c63-a7b5-102bb35824f3',
+  '73fafc4a-0137-4cfb-90dc-63d3793fd0e1',
+  'c75e8384-e147-45c6-a803-b8546de1ce92',
+  'd8c39426-968c-435b-9f58-9332b9bb1ce1',
+  '2037686e-a084-462a-86f5-7d8fbd6b9740',
+  'a4908b0e-f16c-48e4-81a5-ca4f42dd6ed5',
+  '39b812d5-bf74-4796-8be0-374bb3dff6d7',
+  '94375143-f287-4b8b-a39e-f79ed9fe4180',
+  'a0bc95c0-a7b8-4bc2-a205-69e59031a109',
+  '76aefb5c-c2c2-4003-b5f4-296a2799e1f6',
+  '675e7927-79fa-4586-afe3-0324c9b07a1c',
+  'ad079634-b481-4fad-98f9-1cc64e816460',
+  'f87c3523-0787-4fdc-adb1-23498f27d57b',
+  'fdd2b2ad-35a1-41d7-97dd-2080367ada9d',
+  '00d73e26-45a7-4e72-a13a-41c0d3ef34d3',
+  '350e4eaf-025c-4010-9137-f3c5438eaf88',
+  '81032d11-0e50-4d88-a5ce-3a89d6e4bddb',
+]);
+
+export function isBlockedAccount(id: string): boolean {
+  return blockedAccountIds.has(id.toLowerCase());
+}
+
+export async function verifyUserToken<T extends { id: string; email: string; isAnonymized: boolean; emailVerified: boolean }>(
+  token: string, lookup: (id: string) => Promise<T | null>
+): Promise<T | null> {
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as { userId: string; email: string; role: string };
-    if (!decoded || (!decoded.userId && !decoded.email)) return null;
-    return decoded;
+    if (!token || typeof token !== 'string' || isTokenRevoked(token)) return null;
+    const claims = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+    if (typeof claims === 'string' || typeof claims.exp !== 'number' ||
+        typeof claims.userId !== 'string' || !claims.userId || isBlockedAccount(claims.userId) ||
+        typeof claims.email !== 'string' || !claims.email) return null;
+    const user = await lookup(claims.userId);
+    if (!user || user.id !== claims.userId || user.email !== claims.email ||
+        user.isAnonymized || !user.emailVerified) return null;
+    return user;
   } catch {
     return null;
   }

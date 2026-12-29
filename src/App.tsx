@@ -975,16 +975,12 @@ export default function App() {
       if (!sb || !isMounted) return;
 
       const handleUserSession = async (session: any) => {
-        if (!session?.user?.email) return;
+        if (!session?.access_token) return;
         try {
           const syncRes = await fetch('/api/auth/supabase-sync', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              email: session.user.email,
-              name: session.user.user_metadata?.full_name || session.user.user_metadata?.name || session.user.email.split('@')[0],
-              avatar: session.user.user_metadata?.avatar_url
-            })
+            redirect: 'error',
+            headers: { Authorization: 'Bearer ' + session.access_token }
           });
           const syncData = await syncRes.json();
           if (syncRes.ok && syncData.user && isMounted) {
